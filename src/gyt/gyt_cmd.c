@@ -1,0 +1,474 @@
+#define _GNU_SOURCE
+#include "gyt.h"
+
+#include <time.h>    /* localtime_r, strftime */
+
+#define SHORT_HEX 10
+
+/* ------------------------------------------------------------------ */
+/* small helpers */
+
+internal String8 short_hex(Arena *arena, Hash h) {
+    return Str8Prefix(HashToHex(arena, h), SHORT_HEX);
+}
+
+internal String8 fmt_bytes(Arena *arena, u64 n) {
+    char const *units[] = { "B", "KiB", "MiB", "GiB", "TiB" };
+    f64 v = (f64)n;
+    u32 u = 0;
+    while (v >= 1024.0 && u + 1 < ArrayCount(units)) { v /= 1024.0; u++; }
+    return u == 0 ? Str8F(arena, "%llu B", (unsigned long long)n) : Str8F(arena, "%.1f %s", v, units[u]);
+}
+
+internal String8 fmt_time(Arena *arena, i64 t) {
+    time_t tt = (time_t)t;
+    struct tm tm;
+    char buf[64];
+    localtime_r(&tt, &tm);
+    usize n = strftime(buf, sizeof(buf), "%Y-%m-%d %H:%M:%S %z", &tm);
+    return Str8Copy(arena, Str8(buf, n));
+}
+
+internal String8 first_line(String8 s) {
+    usize nl = Str8FindByte(s, '\n');
+    return nl == STR8_NOT_FOUND ? s : Str8Prefix(s, nl);
+}
+
+internal FileRef *find_file(FileList l, String8 path) {
+    u64 lo = 0, hi = l.count;
+    while (lo < hi) {
+        u64 mid = lo + (hi - lo) / 2;
+        i32 c = Str8Cmp(l.v[mid].path, path);
+        if (c == 0) return &l.v[mid];
+        if (c < 0) lo = mid + 1; else hi = mid;
+    }
+    return 0;
+}
+
+internal b32 same_file(FileRef *a, FileRef *b) {
+    return HashMatch(a->content, b->content) && a->exec == b->exec;
+}
+
+/* merge-walk two sorted lists; returns number of differences */
+internal u64 diff_files(FileList from, FileList to, b32 print) {
+    u64 i = 0, j = 0, changes = 0;
+    while (i < from.count || j < to.count) {
+        i32 c = (i == from.count) ? 1 : (j == to.count) ? -1 : Str8Cmp(from.v[i].path, to.v[j].path);
+        if (c < 0) {
+            if (print) OS_PrintF("  deleted:  %.*s\n", Str8Expand(from.v[i].path));
+            i++; changes++;
+        } else if (c > 0) {
+            if (print) OS_PrintF("  added:    %.*s\n", Str8Expand(to.v[j].path));
+            j++; changes++;
+        } else {
+            if (!same_file(&from.v[i], &to.v[j])) {
+                if (print) OS_PrintF("  modified: %.*s\n", Str8Expand(to.v[j].path));
+                changes++;
+            }
+            i++; j++;
+        }
+    }
+    return changes;
+}
+
+internal FileList head_files(Repo *r, Head h) {
+    FileList empty = {0};
+    if (!h.has_commit) return empty;
+    Commit c = Repo_ReadCommit(r->arena, r, h.commit);
+    return Repo_FlattenTree(r, c.tree);
+}
+
+internal void print_head(Arena *arena, Head h) {
+    if (h.detached) OS_PrintF("HEAD detached at %.*s\n", Str8Expand(short_hex(arena, h.commit)));
+    else            OS_PrintF("On branch %.*s\n", Str8Expand(h.branch));
+}
+
+/* ------------------------------------------------------------------ */
+
+i32 Cmd_Init(Arena *arena, String8 *args, u32 count) {
+    String8 path = count > 0 ? args[0] : Str8Lit(".");
+    Repo_Init(arena, path);
+    OS_PrintF("Initialized empty gyt repository in %.*s/.gyt\n", Str8Expand(path));
+    return 0;
+}
+
+i32 Cmd_Commit(Arena *arena, String8 *args, u32 count) {
+    String8 message = {0};
+    b32 have_message = b_false;
+    for (u32 i = 0; i < count; i++) {
+        if ((Str8Match(args[i], Str8Lit("-m")) || Str8Match(args[i], Str8Lit("--message"))) && i + 1 < count) {
+            message = args[++i];
+            have_message = b_true;
+        } else {
+            OS_DieF("commit: unexpected argument '%.*s'", Str8Expand(args[i]));
+        }
+    }
+    if (!have_message || Str8Trim(message).size == 0) OS_Die(Str8Lit("commit: a message is required (-m \"...\")"));
+
+    Repo *r = Repo_Open(arena);
+    Head  h = Repo_Head(r);
+    u64 t0 = OS_TimeNs();
+    FileList files = Repo_ScanWorktree(r, b_true);
+    Hash tree = Repo_BuildTree(r, files);
+    Repo_SaveCache(r, files);
+
+    if (h.has_commit) {
+        Commit parent = Repo_ReadCommit(arena, r, h.commit);
+        if (HashMatch(parent.tree, tree)) {
+            print_head(arena, h);
+            OS_Print(Str8Lit("nothing to commit, working tree clean\n"));
+            return 1;
+        }
+    }
+
+    Commit c = {0};
+    c.tree         = tree;
+    c.parents      = &h.commit;
+    c.parent_count = h.has_commit ? 1 : 0;
+    c.author       = OS_GetEnv(Str8Lit("GYT_AUTHOR"));
+    if (!c.author.size) c.author = OS_GetEnv(Str8Lit("USER"));
+    if (!c.author.size) c.author = Str8Lit("unknown");
+    c.time         = OS_TimeUnix();
+    c.message      = Str8Trim(message);
+    Hash id = Store_Put(r, Obj_Commit, Commit_Encode(arena, &c));
+
+    if (h.detached) {
+        Repo_SetHeadDetached(r, id);
+        OS_Print(Str8Lit("warning: HEAD is detached; this commit is on no branch "
+                         "(use `gyt checkout -b <name>` to keep it)\n"));
+    } else {
+        Repo_WriteBranch(r, h.branch, id);
+    }
+
+    f64 secs = (f64)(OS_TimeNs() - t0) / 1e9;
+    OS_PrintF("[%.*s %.*s] %.*s\n",
+              Str8Expand(h.detached ? Str8Lit("detached") : h.branch),
+              Str8Expand(short_hex(arena, id)), Str8Expand(first_line(c.message)));
+    OS_PrintF("  %llu files, %llu read, %llu new chunks, %.*s new of %.*s chunked, %.2fs\n",
+              (unsigned long long)files.count, (unsigned long long)r->stats.files_hashed,
+              (unsigned long long)r->stats.chunks_new,
+              Str8Expand(fmt_bytes(arena, r->stats.bytes_new)),
+              Str8Expand(fmt_bytes(arena, r->stats.bytes_seen)), secs);
+    return 0;
+}
+
+i32 Cmd_Status(Arena *arena, String8 *args, u32 count) {
+    Unused(args);
+    if (count) OS_Die(Str8Lit("status takes no arguments"));
+    Repo *r = Repo_Open(arena);
+    Head  h = Repo_Head(r);
+    print_head(arena, h);
+    if (!h.has_commit) OS_Print(Str8Lit("No commits yet\n"));
+    FileList base = head_files(r, h);
+    FileList work = Repo_ScanWorktree(r, b_false);
+    Repo_SaveCache(r, work);
+    if (diff_files(base, work, b_false) == 0) {
+        OS_Print(Str8Lit("nothing to commit, working tree clean\n"));
+    } else {
+        OS_Print(Str8Lit("Changes:\n"));
+        diff_files(base, work, b_true);
+    }
+    return 0;
+}
+
+i32 Cmd_Log(Arena *arena, String8 *args, u32 count) {
+    u64 limit = ~0ull;
+    String8 rev = Str8Lit("HEAD");
+    for (u32 i = 0; i < count; i++) {
+        if (Str8Match(args[i], Str8Lit("-n")) && i + 1 < count) limit = Str8ToU64(args[++i], 10);
+        else rev = args[i];
+    }
+    Repo *r = Repo_Open(arena);
+    Head  h = Repo_Head(r);
+    if (Str8Match(rev, Str8Lit("HEAD")) && !h.has_commit) {
+        OS_Print(Str8Lit("No commits yet\n"));
+        return 0;
+    }
+
+    /* decorations */
+    String8List names = Repo_Branches(arena, r);
+    u64   nb = names.node_count, k = 0;
+    Hash *tips = PushArray(arena, Hash, nb);
+    String8 *tip_names = PushArray(arena, String8, nb);
+    for (String8Node *n = names.first; n; n = n->next, k++) {
+        tip_names[k] = n->string;
+        Repo_ReadBranch(r, n->string, &tips[k]);
+    }
+
+    Hash id = Repo_Resolve(r, rev);
+    for (u64 shown = 0; shown < limit; shown++) {
+        ArenaTemp scratch = ScratchGet(&arena, 1);
+        Commit c = Repo_ReadCommit(scratch.arena, r, id);
+        String8List deco = {0};
+        if (h.has_commit && HashMatch(h.commit, id)) {
+            Str8ListPush(scratch.arena, &deco, h.detached ? Str8Lit("HEAD")
+                         : Str8F(scratch.arena, "HEAD -> %.*s", Str8Expand(h.branch)));
+        }
+        for (u64 b = 0; b < nb; b++) {
+            if (!HashMatch(tips[b], id)) continue;
+            if (!h.detached && Str8Match(tip_names[b], h.branch) && h.has_commit && HashMatch(h.commit, id)) continue;
+            Str8ListPush(scratch.arena, &deco, tip_names[b]);
+        }
+        String8 d = deco.node_count
+            ? Str8F(scratch.arena, " (%.*s)", Str8Expand(Str8ListJoin(scratch.arena, &deco, Str8Lit(", "))))
+            : Str8Lit("");
+        OS_PrintF("commit %.*s%.*s\nAuthor: %.*s\nDate:   %.*s\n\n",
+                  Str8Expand(HashToHex(scratch.arena, id)), Str8Expand(d),
+                  Str8Expand(c.author), Str8Expand(fmt_time(scratch.arena, c.time)));
+        String8 msg = c.message;
+        while (msg.size) OS_PrintF("    %.*s\n", Str8Expand(Str8Eat(&msg, '\n')));
+        OS_Print(Str8Lit("\n"));
+        b32 more = c.parent_count > 0;
+        if (more) id = c.parents[0];
+        ScratchRelease(scratch);
+        if (!more) break;
+    }
+    return 0;
+}
+
+i32 Cmd_Branch(Arena *arena, String8 *args, u32 count) {
+    Repo *r = Repo_Open(arena);
+    Head  h = Repo_Head(r);
+    if (count == 0) {
+        String8List names = Repo_Branches(arena, r);
+        if (h.detached) OS_PrintF("* (HEAD detached at %.*s)\n", Str8Expand(short_hex(arena, h.commit)));
+        for (String8Node *n = names.first; n; n = n->next) {
+            b32 cur = !h.detached && Str8Match(n->string, h.branch);
+            OS_PrintF("%s %.*s\n", cur ? "*" : " ", Str8Expand(n->string));
+        }
+        if (!names.node_count && !h.detached) OS_PrintF("* %.*s (no commits yet)\n", Str8Expand(h.branch));
+        return 0;
+    }
+    if (count != 1) OS_Die(Str8Lit("usage: gyt branch [<name>]"));
+    String8 name = args[0];
+    Hash existing;
+    if (!Repo_ValidBranchName(name)) OS_DieF("'%.*s' is not a valid branch name", Str8Expand(name));
+    if (Repo_ReadBranch(r, name, &existing)) OS_DieF("branch '%.*s' already exists", Str8Expand(name));
+    if (!h.has_commit) OS_Die(Str8Lit("cannot create a branch before the first commit"));
+    Repo_WriteBranch(r, name, h.commit);
+    OS_PrintF("Created branch '%.*s' at %.*s\n", Str8Expand(name), Str8Expand(short_hex(arena, h.commit)));
+    return 0;
+}
+
+/* write one file from its manifest: tmp file next to it, verify, rename */
+internal void materialize(Repo *r, FileRef *f) {
+    ArenaTemp scratch = ScratchGet(0, 0);
+    String8 abs = Str8PathJoin(scratch.arena, r->root, f->path);
+    String8 dir = Str8PathDir(abs);
+    if (dir.size) OS_MkDirP(dir);
+    String8 tmp = Str8F(scratch.arena, "%.*s.gyt-tmp%d", Str8Expand(abs), OS_GetPid());
+    i32 fd = OS_FileCreate(tmp, f->exec ? 0755 : 0644);
+    if (fd < 0) OS_DieF("cannot write %.*s", Str8Expand(abs));
+
+    Manifest m = Repo_ReadManifest(scratch.arena, r, f->manifest);
+    ContentCtx ctx;
+    ContentBegin(&ctx, m.size);
+    for (u64 i = 0; i < m.chunk_count; i++) {
+        ArenaTemp t = ArenaTempBegin(scratch.arena);
+        String8 data = Store_GetKind(scratch.arena, r, m.chunks[i].id, Obj_Chunk);
+        if (data.size != m.chunks[i].len) OS_DieF("chunk length mismatch in %.*s", Str8Expand(f->path));
+        ContentUpdate(&ctx, data);
+        OS_WriteAll(fd, data);
+        ArenaTempEnd(t);
+    }
+    OS_Close(fd);
+    if (!HashMatch(ContentEnd(&ctx), m.content)) {
+        OS_FileDelete(tmp);
+        OS_DieF("content hash mismatch rebuilding %.*s", Str8Expand(f->path));
+    }
+    OS_Chmod(tmp, f->exec ? 0755 : 0644);
+    if (!OS_Rename(tmp, abs)) OS_DieF("cannot replace %.*s", Str8Expand(abs));
+    ScratchRelease(scratch);
+}
+
+internal void remove_file(Repo *r, String8 rel) {
+    ArenaTemp scratch = ScratchGet(0, 0);
+    OS_FileDelete(Str8PathJoin(scratch.arena, r->root, rel));
+    for (String8 dir = Str8PathDir(rel); dir.size; dir = Str8PathDir(dir)) {
+        if (!OS_RmDir(Str8PathJoin(scratch.arena, r->root, dir))) break;
+    }
+    ScratchRelease(scratch);
+}
+
+i32 Cmd_Checkout(Arena *arena, String8 *args, u32 count) {
+    b32 force = b_false, new_branch = b_false;
+    String8 target = {0};
+    for (u32 i = 0; i < count; i++) {
+        if      (Str8Match(args[i], Str8Lit("-f")) || Str8Match(args[i], Str8Lit("--force"))) force = b_true;
+        else if (Str8Match(args[i], Str8Lit("-b"))) new_branch = b_true;
+        else if (!target.size) target = args[i];
+        else OS_DieF("checkout: unexpected argument '%.*s'", Str8Expand(args[i]));
+    }
+    if (!target.size) OS_Die(Str8Lit("usage: gyt checkout [-f] [-b] <branch|commit>"));
+
+    Repo *r = Repo_Open(arena);
+    Head  h = Repo_Head(r);
+
+    if (new_branch) {
+        Hash existing;
+        if (!Repo_ValidBranchName(target)) OS_DieF("'%.*s' is not a valid branch name", Str8Expand(target));
+        if (Repo_ReadBranch(r, target, &existing)) OS_DieF("branch '%.*s' already exists", Str8Expand(target));
+        if (h.has_commit) Repo_WriteBranch(r, target, h.commit);
+        Repo_SetHeadBranch(r, target);
+        OS_PrintF("Switched to a new branch '%.*s'\n", Str8Expand(target));
+        return 0;
+    }
+
+    Hash id;
+    b32 is_branch = Repo_ValidBranchName(target) && Repo_ReadBranch(r, target, &id);
+    if (!is_branch) id = Repo_Resolve(r, target);
+
+    FileList base = head_files(r, h);
+    FileList work = Repo_ScanWorktree(r, b_false);
+    if (!force && diff_files(base, work, b_false) != 0) {
+        OS_Print(Str8Lit("Uncommitted changes:\n"));
+        diff_files(base, work, b_true);
+        OS_Die(Str8Lit("checkout would overwrite them; commit first or use -f to discard"));
+    }
+
+    Commit   c    = Repo_ReadCommit(arena, r, id);
+    FileList want = Repo_FlattenTree(r, c.tree);
+
+    u64 removed = 0, written = 0;
+    for (u64 i = 0; i < work.count; i++) {
+        if (!find_file(want, work.v[i].path)) { remove_file(r, work.v[i].path); removed++; }
+    }
+    for (u64 i = 0; i < want.count; i++) {
+        FileRef *w = find_file(work, want.v[i].path);
+        if (w && same_file(w, &want.v[i])) {
+            want.v[i].mtime_ns = w->mtime_ns;
+            continue;
+        }
+        materialize(r, &want.v[i]);
+        written++;
+        ArenaTemp scratch = ScratchGet(&arena, 1);
+        want.v[i].mtime_ns = OS_StatPath(Str8PathJoin(scratch.arena, r->root, want.v[i].path)).mtime_ns;
+        ScratchRelease(scratch);
+    }
+    Repo_SaveCache(r, want);
+
+    if (is_branch) {
+        Repo_SetHeadBranch(r, target);
+        OS_PrintF("Switched to branch '%.*s'", Str8Expand(target));
+    } else {
+        Repo_SetHeadDetached(r, id);
+        OS_PrintF("HEAD is now at %.*s %.*s", Str8Expand(short_hex(arena, id)), Str8Expand(first_line(c.message)));
+    }
+    OS_PrintF(" (%llu written, %llu removed)\n", (unsigned long long)written, (unsigned long long)removed);
+    return 0;
+}
+
+i32 Cmd_Stats(Arena *arena, String8 *args, u32 count) {
+    Unused(args);
+    if (count) OS_Die(Str8Lit("stats takes no arguments"));
+    Repo *r = Repo_Open(arena);
+    Head  h = Repo_Head(r);
+
+    /* every commit reachable from any branch or HEAD */
+    HashSet seen      = HashSetMake(arena, 4096);
+    HashSet manifests = HashSetMake(arena, 65536);
+    u64 stack_cap = 1 << 20, top = 0;
+    Hash *stack = PushArrayNoZero(arena, Hash, stack_cap);
+    if (h.has_commit) stack[top++] = h.commit;
+    String8List names = Repo_Branches(arena, r);
+    for (String8Node *n = names.first; n; n = n->next) {
+        if (Repo_ReadBranch(r, n->string, &stack[top])) top++;
+    }
+
+    u64 commits = 0, snapshot_bytes = 0, unique_bytes = 0;
+    while (top) {
+        Hash id = stack[--top];
+        if (!HashSetInsert(arena, &seen, id)) continue;
+        commits++;
+        ArenaTemp scratch = ScratchGet(&arena, 1);
+        Commit c = Repo_ReadCommit(scratch.arena, r, id);
+        for (u32 i = 0; i < c.parent_count && top < stack_cap; i++) stack[top++] = c.parents[i];
+        ScratchRelease(scratch);
+        FileList files = Repo_FlattenTree(r, c.tree);   /* on perm arena; fine for a report */
+        for (u64 i = 0; i < files.count; i++) {
+            snapshot_bytes += files.v[i].size;
+            if (HashSetInsert(arena, &manifests, files.v[i].manifest)) unique_bytes += files.v[i].size;
+        }
+    }
+
+    /* what's actually on disk */
+    u64 objects = 0, stored = 0;
+    String8 objdir = Str8PathJoin(arena, r->dir, Str8Lit("objects"));
+    OS_NameList fan = OS_DirList(arena, objdir);
+    for (u32 i = 0; i < fan.count; i++) {
+        ArenaTemp scratch = ScratchGet(&arena, 1);
+        String8 sub = Str8PathJoin(scratch.arena, objdir, fan.names[i]);
+        OS_NameList objs = OS_DirList(scratch.arena, sub);
+        for (u32 j = 0; j < objs.count; j++) {
+            OS_Stat st = OS_StatPath(Str8PathJoin(scratch.arena, sub, objs.names[j]));
+            if (st.kind != OS_Kind_File) continue;
+            objects++;
+            stored += st.size;
+        }
+        ScratchRelease(scratch);
+    }
+
+    OS_PrintF("commits:            %llu\n", (unsigned long long)commits);
+    OS_PrintF("all snapshots:      %.*s\n", Str8Expand(fmt_bytes(arena, snapshot_bytes)));
+    OS_PrintF("unique file bytes:  %.*s  (what storing each distinct file version whole would cost)\n",
+              Str8Expand(fmt_bytes(arena, unique_bytes)));
+    OS_PrintF("stored:             %.*s in %llu objects\n",
+              Str8Expand(fmt_bytes(arena, stored)), (unsigned long long)objects);
+    if (stored) {
+        OS_PrintF("dedup ratio:        %.2fx vs unique files, %.2fx vs all snapshots\n",
+                  (f64)unique_bytes / (f64)stored, (f64)snapshot_bytes / (f64)stored);
+    }
+    return 0;
+}
+
+i32 Cmd_Cat(Arena *arena, String8 *args, u32 count) {
+    if (count != 1) OS_Die(Str8Lit("usage: gyt cat <object-hash | rev>"));
+    Repo *r = Repo_Open(arena);
+    Hash id;
+    if (!HashFromHex(args[0], &id)) id = Repo_Resolve(r, args[0]);
+    ObjKind kind;
+    String8 payload = Store_Get(arena, r, id, &kind);
+    OS_Print(payload);
+    return 0;
+}
+
+/* chunk files without a repo: chunk-size distribution, throughput, and with
+ * two files, how many bytes of the second are already covered by the first */
+i32 Cmd_Chunk(Arena *arena, String8 *args, u32 count) {
+    if (count < 1 || count > 2) OS_Die(Str8Lit("usage: gyt chunk <file> [<other-version>]"));
+    CDC_Params p = CDC_MakeParams((u32)KB(16), (u32)KB(64), (u32)KB(256));
+    HashSet first = HashSetMake(arena, 1 << 16);
+    for (u32 f = 0; f < count; f++) {
+        OS_Map map = OS_FileMap(args[f]);
+        if (!map.ok) OS_DieF("cannot read %.*s", Str8Expand(args[f]));
+        String8 d = map.data;
+
+        u64 t0 = OS_TimeNs(), chunks = 0;
+        for (usize at = 0; at < d.size; chunks++) at += CDC_Cut(&p, d.str + at, d.size - at);
+        u64 t1 = OS_TimeNs();
+
+        u64 shared = 0;
+        for (usize at = 0; at < d.size;) {
+            usize n = CDC_Cut(&p, d.str + at, d.size - at);
+            Hash h = HashBytes(Str8(d.str + at, n));
+            if (f == 0)                       HashSetInsert(arena, &first, h);
+            else if (HashSetHas(&first, h))   shared += n;
+            at += n;
+        }
+        u64 t2 = OS_TimeNs();
+
+        f64 mb = (f64)d.size / (1024.0 * 1024.0);
+        OS_PrintF("%.*s: %.*s, %llu chunks, avg %.*s\n", Str8Expand(args[f]),
+                  Str8Expand(fmt_bytes(arena, d.size)), (unsigned long long)chunks,
+                  Str8Expand(fmt_bytes(arena, chunks ? d.size / chunks : 0)));
+        OS_PrintF("  cdc %.0f MiB/s, cdc+sha256 %.0f MiB/s\n",
+                  mb / ((f64)(t1 - t0) / 1e9 + 1e-9), mb / ((f64)(t2 - t1) / 1e9 + 1e-9));
+        if (f == 1) {
+            OS_PrintF("  shared with first: %.*s (%.1f%%), new: %.*s\n",
+                      Str8Expand(fmt_bytes(arena, shared)), d.size ? 100.0 * (f64)shared / (f64)d.size : 0.0,
+                      Str8Expand(fmt_bytes(arena, d.size - shared)));
+        }
+        OS_FileUnmap(map);
+    }
+    return 0;
+}

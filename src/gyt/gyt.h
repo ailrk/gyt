@@ -1,0 +1,169 @@
+#ifndef GYT_H
+#define GYT_H
+
+#include "../base/base_types.h"
+#include "../base/base_arena.h"
+#include "../base/base_string.h"
+#include "../base/base_hash.h"
+#include "../base/base_cdc.h"
+#include "../os/os.h"
+
+/*
+ * Data model (git's DAG, with files split into chunks):
+ *
+ *   ref -> Commit -> Tree -> { Tree | Manifest } ; Manifest -> [Chunk]
+ *
+ * Every object is stored once under .gyt/objects/ab/cdef..., keyed by
+ * SHA-256(kind_byte || payload). Manifests/trees/commits are line-based
+ * text so they're inspectable with `gyt cat`.
+ *
+ * Memory: a command runs on one permanent arena (repo->arena) and per-file
+ * scratch. Nothing is freed individually; the process exits.
+ */
+
+typedef enum {
+    Obj_Chunk    = 'C',
+    Obj_Manifest = 'M',
+    Obj_Tree     = 'T',
+    Obj_Commit   = 'K',
+} ObjKind;
+
+typedef struct { Hash id; u32 len; } ChunkRef;
+
+typedef struct {
+    String8   chunker;     /* id of the chunker that cut it, e.g. "whole" */
+    Hash      content;     /* hash of the whole file, chunker-independent */
+    u64       size;
+    ChunkRef *chunks;
+    u64       chunk_count;
+} Manifest;
+
+typedef enum {
+    Entry_File = 'f',
+    Entry_Exec = 'x',
+    Entry_Dir  = 'd',
+} EntryKind;
+
+typedef struct {
+    EntryKind kind;
+    Hash      id;          /* manifest (files) or tree (dirs) */
+    Hash      content;     /* zero for dirs */
+    u64       size;        /* zero for dirs */
+    String8   name;
+} TreeEntry;
+
+typedef struct { TreeEntry *entries; u64 count; } Tree;
+
+typedef struct {
+    Hash    tree;
+    Hash   *parents;
+    u32     parent_count;
+    String8 author;
+    i64     time;
+    String8 message;
+} Commit;
+
+/* a file as seen in a flattened tree or the working directory */
+typedef struct {
+    String8 path;          /* repo-relative, '/'-separated */
+    Hash    manifest;      /* zero if not known (working dir, not snapshotted) */
+    Hash    content;
+    u64     size;
+    u64     mtime_ns;      /* working dir only */
+    b32     exec;
+} FileRef;
+
+typedef struct { FileRef *v; u64 count; } FileList;
+
+typedef struct {
+    u64 files_hashed;      /* files we had to read (stat cache misses) */
+    u64 chunks_new;
+    u64 bytes_new;         /* stored payload bytes added */
+    u64 bytes_seen;        /* logical bytes chunked */
+} SnapStats;
+
+typedef struct StatCache StatCache;
+
+/* Whole-file content hash, independent of chunking:
+ *   H("gyt-content-1" || u64le size || H(block0) || H(block1) || ...)
+ * over 1 MiB blocks, so one huge file still hashes on every core. */
+#define CONTENT_BLOCK MB(1)
+typedef struct {
+    HashCtx outer;
+    HashCtx block;
+    u64     in_block;
+} ContentCtx;
+
+void ContentBegin(ContentCtx *c, u64 size);
+void ContentUpdate(ContentCtx *c, String8 data);
+Hash ContentEnd(ContentCtx *c);
+Hash ContentFromBlocks(u64 size, Hash *blocks, u64 count);
+
+typedef struct {
+    Arena     *arena;
+    String8    root;       /* working tree */
+    String8    dir;        /* root/.gyt */
+    CDC_Params cdc;
+    String8    cdc_id;
+    u64        whole_max;  /* files <= this are a single chunk */
+    StatCache *cache;
+    u32        threads;    /* worker threads for hashing/storing */
+    SnapStats  stats;      /* updated atomically */
+} Repo;
+
+typedef struct {
+    b32     detached;
+    String8 branch;        /* when !detached */
+    b32     has_commit;    /* false on an unborn branch */
+    Hash    commit;
+} Head;
+
+/* ---- store (gyt_store.c) ---- */
+b32      Store_Has(Repo *r, ObjKind kind, String8 payload, Hash *out_id);
+Hash     Store_Put(Repo *r, ObjKind kind, String8 payload);
+String8  Store_Get(Arena *arena, Repo *r, Hash id, ObjKind *out_kind); /* dies if missing/corrupt */
+String8  Store_GetKind(Arena *arena, Repo *r, Hash id, ObjKind want);
+b32      Store_Exists(Repo *r, Hash id);
+String8  Store_ObjPath(Arena *arena, Repo *r, Hash id);
+
+String8  Manifest_Encode(Arena *arena, Manifest *m);
+Manifest Manifest_Decode(Arena *arena, String8 s);
+String8  Tree_Encode(Arena *arena, Tree *t);
+Tree     Tree_Decode(Arena *arena, String8 s);
+String8  Commit_Encode(Arena *arena, Commit *c);
+Commit   Commit_Decode(Arena *arena, String8 s);
+
+Manifest Repo_ReadManifest(Arena *arena, Repo *r, Hash id);
+Tree     Repo_ReadTree(Arena *arena, Repo *r, Hash id);
+Commit   Repo_ReadCommit(Arena *arena, Repo *r, Hash id);
+
+/* ---- repo (gyt_repo.c) ---- */
+void     Repo_Init(Arena *arena, String8 path);
+Repo    *Repo_Open(Arena *arena);            /* discovers .gyt upward from cwd; dies if none */
+
+Head     Repo_Head(Repo *r);
+b32      Repo_ReadBranch(Repo *r, String8 name, Hash *out);
+void     Repo_WriteBranch(Repo *r, String8 name, Hash id);
+void     Repo_SetHeadBranch(Repo *r, String8 name);
+void     Repo_SetHeadDetached(Repo *r, Hash id);
+b32      Repo_ValidBranchName(String8 name);
+String8List Repo_Branches(Arena *arena, Repo *r);
+Hash     Repo_Resolve(Repo *r, String8 rev);  /* dies if not found */
+
+FileList Repo_ScanWorktree(Repo *r, b32 snapshot); /* snapshot: also store chunks/manifests */
+FileList Repo_FlattenTree(Repo *r, Hash tree);
+Hash     Repo_BuildTree(Repo *r, FileList files);
+void     Repo_SaveCache(Repo *r, FileList files);
+
+/* ---- commands (gyt_cmd.c) ---- */
+i32 Cmd_Init(Arena *arena, String8 *args, u32 count);
+i32 Cmd_Commit(Arena *arena, String8 *args, u32 count);
+i32 Cmd_Status(Arena *arena, String8 *args, u32 count);
+i32 Cmd_Log(Arena *arena, String8 *args, u32 count);
+i32 Cmd_Branch(Arena *arena, String8 *args, u32 count);
+i32 Cmd_Checkout(Arena *arena, String8 *args, u32 count);
+i32 Cmd_Stats(Arena *arena, String8 *args, u32 count);
+i32 Cmd_Cat(Arena *arena, String8 *args, u32 count);
+i32 Cmd_Chunk(Arena *arena, String8 *args, u32 count);
+
+#endif /* GYT_H */

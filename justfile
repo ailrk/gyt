@@ -1,0 +1,54 @@
+cc     := env_var_or_default("CC", "clang")
+warn   := "-pthread -std=c11 -Wall -Wextra -Wshadow -Wno-unused-function -Isrc"
+srcs   := "src/base/base_arena.c \
+           src/base/base_string.c \
+           src/base/base_hash.c \
+           src/base/base_cdc.c \
+           src/os/os_linux.c \
+           src/gyt/gyt_store.c \
+           src/gyt/gyt_repo.c \
+           src/gyt/gyt_cmd.c \
+           src/main.c"
+
+# list recipes
+default:
+    @just --list
+
+# optimized build for this machine (use this on real data)
+build:
+    mkdir -p dist
+    {{cc}} {{warn}} -O2 -g {{srcs}} -o dist/gyt
+
+alias release := build
+
+# -O0 + AddressSanitizer/UBSan: slow (10x+), for chasing bugs
+debug:
+    mkdir -p dist
+    {{cc}} {{warn}} -g -O0 -Wno-cpp -fsanitize=address,undefined -fno-omit-frame-pointer {{srcs}} -o dist/gyt
+
+# portable optimized build (what `nix build` uses)
+dist out="dist/gyt":
+    mkdir -p "$(dirname {{out}})"
+    {{cc}} {{warn}} -O2 {{srcs}} -o {{out}}
+
+# tests on the sanitizer build, then on the optimized build
+test: debug
+    sh tests/run.sh dist/gyt
+    just build
+    sh tests/run.sh dist/gyt
+
+# compile_commands.json for clangd
+compdb:
+    #!/bin/sh
+    printf '[\n' > compile_commands.json
+    first=1
+    for f in {{srcs}}; do
+        [ $first = 1 ] || printf ',\n' >> compile_commands.json
+        first=0
+        printf '  {"directory": "%s", "file": "%s", "command": "%s %s -c %s"}' \
+            "$PWD" "$f" "{{cc}}" "{{warn}}" "$f" >> compile_commands.json
+    done
+    printf '\n]\n' >> compile_commands.json
+
+clean:
+    rm -rf dist compile_commands.json

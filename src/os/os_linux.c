@@ -1,0 +1,267 @@
+#define _GNU_SOURCE
+#include "os.h"
+
+#include <unistd.h>
+#include <fcntl.h>
+#include <dirent.h>
+#include <errno.h>
+#include <stdlib.h>
+#include <time.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <pthread.h>
+#include <sched.h>
+#include <stdarg.h>
+#include <stdio.h>   /* vsnprintf only */
+
+/* the OS wants NUL-terminated paths; build them on scratch */
+#define WithCPath(var, path, body) do {                         \
+        ArenaTemp scratch_ = ScratchGet(0, 0);                  \
+        char *var = Str8CStr(scratch_.arena, (path));           \
+        body;                                                   \
+        ScratchRelease(scratch_);                               \
+    } while (0)
+
+void OS_WriteAll(i32 fd, String8 s) {
+    usize written = 0;
+    while (written < s.size) {
+        isize n = write(fd, s.str + written, s.size - written);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) break;
+        written += (usize)n;
+    }
+}
+
+void OS_Print(String8 s) { OS_WriteAll(OS_STDOUT, s); }
+
+void OS_Die(String8 msg) {
+    OS_WriteAll(OS_STDERR, Str8Lit("gyt: "));
+    OS_WriteAll(OS_STDERR, msg);
+    OS_WriteAll(OS_STDERR, Str8Lit("\n"));
+    _exit(1);
+}
+
+void OS_DieF(char const *fmt, ...) {
+    char buf[4096];
+    va_list args;
+    va_start(args, fmt);
+    int n = vsnprintf(buf, sizeof(buf), fmt, args);
+    va_end(args);
+    OS_Die(Str8(buf, Clamp(0, n, (int)sizeof(buf) - 1)));
+}
+
+void OS_PrintF(char const *fmt, ...) {
+    ArenaTemp scratch = ScratchGet(0, 0);
+    va_list args;
+    va_start(args, fmt);
+    va_list copy;
+    va_copy(copy, args);
+    int need = vsnprintf(0, 0, fmt, copy);
+    va_end(copy);
+    char *buf = (char*)ArenaPushAligned(scratch.arena, (usize)need + 1, 1);
+    vsnprintf(buf, (usize)need + 1, fmt, args);
+    va_end(args);
+    OS_WriteAll(OS_STDOUT, Str8(buf, need));
+    ScratchRelease(scratch);
+}
+
+OS_Stat OS_StatPath(String8 path) {
+    OS_Stat result = {0};
+    struct stat st;
+    int rc;
+    WithCPath(p, path, rc = lstat(p, &st));
+    if (rc != 0) return result;
+    if      (S_ISREG(st.st_mode)) result.kind = OS_Kind_File;
+    else if (S_ISDIR(st.st_mode)) result.kind = OS_Kind_Dir;
+    else                          result.kind = OS_Kind_Other;
+    result.size     = (u64)st.st_size;
+    result.mtime_ns = (u64)st.st_mtim.tv_sec * 1000000000ull + (u64)st.st_mtim.tv_nsec;
+    result.mode     = (u32)st.st_mode & 07777;
+    return result;
+}
+
+String8 OS_FileRead(Arena *arena, String8 path) {
+    String8 result = Str8(0, 0);
+    i32 fd;
+    WithCPath(p, path, fd = open(p, O_RDONLY | O_CLOEXEC));
+    if (fd < 0) return result;
+    struct stat st;
+    if (fstat(fd, &st) == 0) {
+        usize size = (usize)st.st_size;
+        u8   *buf  = (u8*)ArenaPushAligned(arena, size + 1, 1);
+        usize got  = 0;
+        while (got < size) {
+            isize n = read(fd, buf + got, size - got);
+            if (n < 0 && errno == EINTR) continue;
+            if (n <= 0) break;
+            got += (usize)n;
+        }
+        buf[got] = 0;
+        result = Str8(buf, got);
+    }
+    close(fd);
+    return result;
+}
+
+OS_Map OS_FileMap(String8 path) {
+    OS_Map m = {0};
+    i32 fd;
+    WithCPath(p, path, fd = open(p, O_RDONLY | O_CLOEXEC));
+    if (fd < 0) return m;
+    struct stat st;
+    if (fstat(fd, &st) == 0) {
+        usize size = (usize)st.st_size;
+        if (size == 0) {
+            m.ok = b_true;
+        } else {
+            void *mem = mmap(0, size, PROT_READ, MAP_PRIVATE, fd, 0);
+            if (mem != MAP_FAILED) {
+                madvise(mem, size, MADV_SEQUENTIAL);
+                m.data = Str8(mem, size);
+                m.ok   = b_true;
+            }
+        }
+    }
+    close(fd);
+    return m;
+}
+
+void OS_FileUnmap(OS_Map m) {
+    if (m.data.size) munmap(m.data.str, m.data.size);
+}
+
+i32 OS_FileCreate(String8 path, u32 mode) {
+    i32 fd;
+    WithCPath(p, path, fd = open(p, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, mode));
+    return fd;
+}
+
+void OS_Close(i32 fd) { close(fd); }
+
+b32 OS_Rename(String8 from, String8 to) {
+    ArenaTemp scratch = ScratchGet(0, 0);
+    int rc = rename(Str8CStr(scratch.arena, from), Str8CStr(scratch.arena, to));
+    ScratchRelease(scratch);
+    return rc == 0;
+}
+
+b32 OS_FileWriteAtomic(String8 path, String8 data, u32 mode) {
+    ArenaTemp scratch = ScratchGet(0, 0);
+    String8 tmp = Str8F(scratch.arena, "%.*s.tmp%d", Str8Expand(path), OS_GetPid());
+    b32 ok = b_false;
+    i32 fd = OS_FileCreate(tmp, mode);
+    if (fd >= 0) {
+        OS_WriteAll(fd, data);
+        close(fd);
+        ok = OS_Rename(tmp, path);
+        if (!ok) OS_FileDelete(tmp);
+    }
+    ScratchRelease(scratch);
+    return ok;
+}
+
+void OS_FileDelete(String8 path) { WithCPath(p, path, unlink(p)); }
+void OS_Chmod(String8 path, u32 mode) { WithCPath(p, path, chmod(p, mode)); }
+void OS_MkDir(String8 path) { WithCPath(p, path, mkdir(p, 0755)); }
+
+void OS_MkDirP(String8 path) {
+    for (usize i = 1; i < path.size; i++) {
+        if (path.str[i] == '/') OS_MkDir(Str8Prefix(path, i));
+    }
+    OS_MkDir(path);
+}
+
+b32 OS_RmDir(String8 path) {
+    int rc;
+    WithCPath(p, path, rc = rmdir(p));
+    return rc == 0;
+}
+
+OS_NameList OS_DirList(Arena *arena, String8 dir) {
+    OS_NameList result = {0};
+    DIR *d;
+    WithCPath(p, dir, d = opendir(p));
+    if (!d) return result;
+
+    String8List list = {0};
+    ArenaTemp scratch = ScratchGet(&arena, 1);
+    struct dirent *e;
+    while ((e = readdir(d)) != 0) {
+        String8 name = Str8C(e->d_name);
+        if (Str8Match(name, Str8Lit(".")) || Str8Match(name, Str8Lit(".."))) continue;
+        Str8ListPush(scratch.arena, &list, Str8Copy(arena, name));
+    }
+    closedir(d);
+
+    result.names = PushArrayNoZero(arena, String8, list.node_count);
+    for (String8Node *n = list.first; n; n = n->next) result.names[result.count++] = n->string;
+    ScratchRelease(scratch);
+    return result;
+}
+
+void *OS_MemReserve(usize size) {
+    void *mem = mmap(0, size, PROT_READ | PROT_WRITE,
+                     MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    if (mem == MAP_FAILED) OS_Die(Str8Lit("mmap reserve failed"));
+    return mem;
+}
+
+void OS_MemRelease(void *ptr, usize size) { munmap(ptr, size); }
+
+String8 OS_GetEnv(String8 name) {
+    char *v;
+    WithCPath(p, name, v = getenv(p));
+    return v ? Str8C(v) : Str8(0, 0);
+}
+
+String8 OS_GetCwd(Arena *arena) {
+    char buf[4096];
+    if (!getcwd(buf, sizeof(buf))) OS_Die(Str8Lit("getcwd failed"));
+    return Str8Copy(arena, Str8C(buf));
+}
+
+i64 OS_TimeUnix(void) { return (i64)time(0); }
+
+u64 OS_TimeNs(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (u64)ts.tv_sec * 1000000000ull + (u64)ts.tv_nsec;
+}
+
+i32  OS_GetPid(void)     { return (i32)getpid(); }
+void OS_Exit(i32 code)   { _exit(code); }
+
+typedef struct { OS_ThreadFn *fn; void *ctx; } os_thread_start;
+
+internal void *os_thread_main(void *p) {
+    os_thread_start *st = (os_thread_start*)p;
+    st->fn(st->ctx);
+    ScratchThreadFree();   /* thread-local scratch reservations die with the thread */
+    return 0;
+}
+
+void OS_ParallelRun(u32 count, OS_ThreadFn *fn, void *ctx) {
+    if (count <= 1) { fn(ctx); return; }
+    ArenaTemp scratch = ScratchGet(0, 0);
+    pthread_t *threads = PushArray(scratch.arena, pthread_t, count);
+    os_thread_start st = { fn, ctx };
+    u32 started = 0;
+    for (u32 i = 1; i < count; i++) {
+        if (pthread_create(&threads[started], 0, os_thread_main, &st) == 0) started++;
+    }
+    fn(ctx);
+    for (u32 i = 0; i < started; i++) pthread_join(threads[i], 0);
+    ScratchRelease(scratch);
+}
+
+u32 OS_CoreCount(void) {
+    cpu_set_t set;
+    if (sched_getaffinity(0, sizeof(set), &set) == 0) {
+        int n = CPU_COUNT(&set);
+        if (n > 0) return (u32)n;
+    }
+    long n = sysconf(_SC_NPROCESSORS_ONLN);
+    return n > 0 ? (u32)n : 1;
+}
+
+u32 OS_ThreadId(void) { return (u32)gettid(); }

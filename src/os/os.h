@@ -1,0 +1,79 @@
+#ifndef OS_H
+#define OS_H
+
+#include "../base/base_types.h"
+#include "../base/base_arena.h"
+#include "../base/base_string.h"
+
+#define OS_STDIN  0
+#define OS_STDOUT 1
+#define OS_STDERR 2
+
+typedef enum {
+    OS_Kind_None = 0,   /* does not exist */
+    OS_Kind_File,
+    OS_Kind_Dir,
+    OS_Kind_Other,      /* symlink, fifo, device... */
+} OS_Kind;
+
+typedef struct {
+    OS_Kind kind;
+    u64     size;
+    u64     mtime_ns;
+    u32     mode;       /* permission bits */
+} OS_Stat;
+
+/* read-only view of a whole file; size 0 files have data.str == 0 */
+typedef struct {
+    String8 data;
+    b32     ok;
+} OS_Map;
+
+/* raw I/O */
+void    OS_WriteAll(i32 fd, String8 s);
+void    OS_Print(String8 s);                       /* stdout */
+void    OS_Die(String8 msg) __attribute__((noreturn));
+void    OS_DieF(char const *fmt, ...) __attribute__((noreturn, format(printf, 1, 2)));
+void    OS_PrintF(char const *fmt, ...) __attribute__((format(printf, 1, 2)));
+
+/* files */
+OS_Stat OS_StatPath(String8 path);                 /* does not follow symlinks */
+String8 OS_FileRead(Arena *arena, String8 path);   /* empty on error */
+OS_Map  OS_FileMap(String8 path);
+void    OS_FileUnmap(OS_Map m);
+b32     OS_FileWriteAtomic(String8 path, String8 data, u32 mode); /* tmp + rename */
+i32     OS_FileCreate(String8 path, u32 mode);     /* O_TRUNC; -1 on error */
+void    OS_Close(i32 fd);
+b32     OS_Rename(String8 from, String8 to);
+void    OS_FileDelete(String8 path);
+void    OS_Chmod(String8 path, u32 mode);
+
+/* directories */
+void    OS_MkDir(String8 path);                    /* ignores EEXIST */
+void    OS_MkDirP(String8 path);                   /* with parents */
+b32     OS_RmDir(String8 path);                    /* only if empty */
+/* direct children names (not paths), excluding . and .. */
+typedef struct { String8 *names; u32 count; } OS_NameList;
+OS_NameList OS_DirList(Arena *arena, String8 dir);
+
+/* memory */
+void   *OS_MemReserve(usize size);
+void    OS_MemRelease(void *ptr, usize size);
+
+/* threads: run fn(ctx) on `count` threads (the caller is one of them) and
+ * wait for all. Workers pull work themselves, e.g. with AtomicFetchAdd on
+ * an index in ctx. */
+typedef void OS_ThreadFn(void *ctx);
+void    OS_ParallelRun(u32 count, OS_ThreadFn *fn, void *ctx);
+u32     OS_CoreCount(void);
+u32     OS_ThreadId(void);
+
+/* misc */
+String8 OS_GetEnv(String8 name);                   /* empty if unset */
+String8 OS_GetCwd(Arena *arena);
+i64     OS_TimeUnix(void);
+u64     OS_TimeNs(void);                           /* monotonic */
+i32     OS_GetPid(void);
+void    OS_Exit(i32 code) __attribute__((noreturn));
+
+#endif /* OS_H */
