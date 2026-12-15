@@ -9,6 +9,7 @@ srcs   := "src/base/base_arena.c \
            src/gyt/gyt_repo.c \
            src/gyt/gyt_cmd.c \
            src/main.c"
+lib    := replace(srcs, "src/main.c", "")
 
 # list recipes
 default:
@@ -31,8 +32,14 @@ dist out="dist/gyt":
     mkdir -p "$(dirname {{out}})"
     {{cc}} {{warn}} -O2 {{srcs}} -o {{out}}
 
-# tests on the sanitizer build, then on the optimized build
-test: debug
+# property tests (PROP_N=1000 for a longer run; failures print a replay line)
+prop:
+    mkdir -p dist
+    {{cc}} {{warn}} -O1 -g -Wno-cpp -fsanitize=address,undefined -fno-omit-frame-pointer {{lib}} tests/prop.c tests/prop_test.c -o dist/prop
+    ./dist/prop
+
+# everything: property tests, then CLI tests on the sanitizer and optimized builds
+test: prop debug
     sh tests/run.sh dist/gyt
     just build
     sh tests/run.sh dist/gyt

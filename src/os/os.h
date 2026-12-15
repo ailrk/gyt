@@ -34,6 +34,10 @@ void    OS_WriteAll(i32 fd, String8 s);
 void    OS_Print(String8 s);                       /* stdout */
 void    OS_Die(String8 msg) __attribute__((noreturn));
 void    OS_DieF(char const *fmt, ...) __attribute__((noreturn, format(printf, 1, 2)));
+/* called with the message before OS_Die exits; tests use it to turn a die
+ * into a failed case instead of killing the run */
+typedef void OS_DieHook(String8 msg);
+void    OS_SetDieHook(OS_DieHook *hook);
 void    OS_PrintF(char const *fmt, ...) __attribute__((format(printf, 1, 2)));
 
 /* files */

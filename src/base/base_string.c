@@ -90,7 +90,8 @@ void Str8ListPush(Arena *arena, String8List *list, String8 str) {
 internal String8 str8_fv(Arena *arena, char const *fmt, va_list args) {
     va_list copy;
     va_copy(copy, args);
-    int need = vsnprintf(0, 0, fmt, copy);
+    char probe[1];
+    int need = vsnprintf(probe, sizeof(probe), fmt, copy);
     va_end(copy);
     Assert(need >= 0);
     u8 *buf = (u8*)ArenaPushAligned(arena, (usize)need + 1, 1);

@@ -34,7 +34,11 @@ void OS_WriteAll(i32 fd, String8 s) {
 
 void OS_Print(String8 s) { OS_WriteAll(OS_STDOUT, s); }
 
+global OS_DieHook *g_die_hook;
+void OS_SetDieHook(OS_DieHook *hook) { g_die_hook = hook; }
+
 void OS_Die(String8 msg) {
+    if (g_die_hook) g_die_hook(msg);
     OS_WriteAll(OS_STDERR, Str8Lit("gyt: "));
     OS_WriteAll(OS_STDERR, msg);
     OS_WriteAll(OS_STDERR, Str8Lit("\n"));
@@ -56,7 +60,8 @@ void OS_PrintF(char const *fmt, ...) {
     va_start(args, fmt);
     va_list copy;
     va_copy(copy, args);
-    int need = vsnprintf(0, 0, fmt, copy);
+    char probe[1];
+    int need = vsnprintf(probe, sizeof(probe), fmt, copy);
     va_end(copy);
     char *buf = (char*)ArenaPushAligned(scratch.arena, (usize)need + 1, 1);
     vsnprintf(buf, (usize)need + 1, fmt, args);
