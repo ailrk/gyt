@@ -25,6 +25,7 @@ void Repo_SetupParams(Repo *r) {
     String8 t    = OS_GetEnv(Str8Lit("GYT_THREADS"));
     r->threads   = t.size ? (u32)Str8ToU64(t, 10) : OS_CoreCount();
     r->threads   = Clamp(1, r->threads, 256);
+    r->io_threads = r->threads;
 }
 
 void Repo_Init(Arena *arena, String8 path) {

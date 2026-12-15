@@ -240,35 +240,153 @@ i32 Cmd_Branch(Arena *arena, String8 *args, u32 count) {
     return 0;
 }
 
-/* write one file from its manifest: tmp file next to it, verify, rename */
-internal void materialize(Repo *r, FileRef *f) {
-    ArenaTemp scratch = ScratchGet(0, 0);
-    String8 abs = Str8PathJoin(scratch.arena, r->root, f->path);
-    String8 dir = Str8PathDir(abs);
-    if (dir.size) OS_MkDirP(dir);
-    String8 tmp = Str8F(scratch.arena, "%.*s.gyt-tmp%d", Str8Expand(abs), OS_GetPid());
-    i32 fd = OS_FileCreate(tmp, f->exec ? 0755 : 0644);
-    if (fd < 0) OS_DieF("cannot write %.*s", Str8Expand(abs));
+/* ------------------------------------------------------------------ */
+/* materializing files, in parallel:
+ *
+ *   per batch (bounded by open fds and bytes):
+ *     serial    expand manifest, create tmp file next to the target, size it
+ *     parallel  jobs of ~4 MiB of chunks: read (hash-verified), pwrite at offset
+ *     parallel  hash the written tmp files in 1 MiB blocks -> content hash
+ *     serial    compare content, chmod, rename into place
+ */
 
-    Manifest m = Repo_ReadManifest(scratch.arena, r, f->manifest);
-    ContentCtx ctx;
-    ContentBegin(&ctx, m.size);
-    for (u64 i = 0; i < m.chunk_count; i++) {
-        ArenaTemp t = ArenaTempBegin(scratch.arena);
-        String8 data = Store_GetKind(scratch.arena, r, m.chunks[i].id, Obj_Chunk);
-        if (data.size != m.chunks[i].len) OS_DieF("chunk length mismatch in %.*s", Str8Expand(f->path));
-        ContentUpdate(&ctx, data);
-        OS_WriteAll(fd, data);
-        ArenaTempEnd(t);
+#define OUT_BATCH_FILES 256
+#define OUT_BATCH_BYTES GB(4)
+#define OUT_JOB_BYTES   MB(4)
+
+typedef struct {
+    FileRef  *f;
+    String8   abs, tmp;
+    i32       fd;
+    Manifest  m;
+    u64      *offs;
+    OS_Map    map;      /* tmp file, mapped for verification */
+    Hash     *blocks;
+} OutFile;
+
+typedef struct { u32 file; u64 lo, hi; } OutJob;   /* chunk range, or block range */
+
+typedef struct {
+    Repo    *r;
+    OutFile *files;
+    OutJob  *jobs;
+    u64      job_count;
+    u64      next;
+} OutCtx;
+
+internal void out_write_worker(void *p) {
+    OutCtx *c = (OutCtx*)p;
+    for (;;) {
+        u64 i = AtomicFetchAdd(&c->next, 1);
+        if (i >= c->job_count) break;
+        OutJob  *j = &c->jobs[i];
+        OutFile *o = &c->files[j->file];
+        for (u64 k = j->lo; k < j->hi; k++) {
+            ArenaTemp t = ScratchGet(0, 0);
+            String8 data = Store_GetKind(t.arena, c->r, o->m.chunks[k].id, Obj_Chunk);
+            if (data.size != o->m.chunks[k].len) OS_DieF("chunk length mismatch in %.*s", Str8Expand(o->f->path));
+            if (!OS_FileWriteAt(o->fd, data, o->offs[k])) OS_DieF("cannot write %.*s", Str8Expand(o->tmp));
+            ScratchRelease(t);
+        }
     }
-    OS_Close(fd);
-    if (!HashMatch(ContentEnd(&ctx), m.content)) {
-        OS_FileDelete(tmp);
-        OS_DieF("content hash mismatch rebuilding %.*s", Str8Expand(f->path));
+}
+
+internal void out_hash_worker(void *p) {
+    OutCtx *c = (OutCtx*)p;
+    for (;;) {
+        u64 i = AtomicFetchAdd(&c->next, 1);
+        if (i >= c->job_count) break;
+        OutJob  *j = &c->jobs[i];
+        OutFile *o = &c->files[j->file];
+        String8 d = o->map.data;
+        o->blocks[j->lo] = HashBytes(Str8Substr(d, j->lo * CONTENT_BLOCK, Min(d.size, (j->lo + 1) * CONTENT_BLOCK)));
     }
-    OS_Chmod(tmp, f->exec ? 0755 : 0644);
-    if (!OS_Rename(tmp, abs)) OS_DieF("cannot replace %.*s", Str8Expand(abs));
-    ScratchRelease(scratch);
+}
+
+internal void materialize_batch(Repo *r, FileRef **files, u64 count) {
+    ArenaTemp temp = ArenaTempBegin(r->arena);
+    OutCtx c = {0};
+    c.r     = r;
+    c.files = PushArray(r->arena, OutFile, count);
+
+    u64 jobs = 0;
+    for (u64 i = 0; i < count; i++) {
+        OutFile *o = &c.files[i];
+        o->f    = files[i];
+        o->m    = Repo_ReadManifest(r->arena, r, o->f->manifest);
+        o->abs  = Str8PathJoin(r->arena, r->root, o->f->path);
+        o->tmp  = Str8F(r->arena, "%.*s.gyt-tmp%d", Str8Expand(o->abs), OS_GetPid());
+        o->offs = PushArrayNoZero(r->arena, u64, o->m.chunk_count + 1);
+        u64 at = 0;
+        for (u64 k = 0; k < o->m.chunk_count; k++) { o->offs[k] = at; at += o->m.chunks[k].len; }
+        o->offs[o->m.chunk_count] = at;
+        if (at != o->m.size) OS_DieF("manifest of %.*s is inconsistent", Str8Expand(o->f->path));
+        String8 dir = Str8PathDir(o->abs);
+        if (dir.size) OS_MkDirP(dir);
+        o->fd = OS_FileCreate(o->tmp, o->f->exec ? 0755 : 0644);
+        if (o->fd < 0) OS_DieF("cannot write %.*s", Str8Expand(o->abs));
+        OS_FileResize(o->fd, o->m.size);
+        jobs += at / OUT_JOB_BYTES + 1;
+    }
+
+    /* write */
+    c.jobs = PushArrayNoZero(r->arena, OutJob, jobs);
+    for (u64 i = 0; i < count; i++) {
+        OutFile *o = &c.files[i];
+        for (u64 lo = 0; lo < o->m.chunk_count;) {
+            u64 hi = lo, bytes = 0;
+            while (hi < o->m.chunk_count && (hi == lo || bytes < OUT_JOB_BYTES)) bytes += o->m.chunks[hi++].len;
+            c.jobs[c.job_count++] = (OutJob){ (u32)i, lo, hi };
+            lo = hi;
+        }
+    }
+    OS_ParallelRun((u32)Min((u64)r->io_threads, Max(c.job_count, 1ull)), out_write_worker, &c);
+
+    /* verify: content hash of what landed on disk */
+    u64 blocks = 0;
+    for (u64 i = 0; i < count; i++) {
+        OutFile *o = &c.files[i];
+        OS_Close(o->fd);
+        o->map = OS_FileMap(o->tmp);
+        if (!o->map.ok) OS_DieF("cannot read back %.*s", Str8Expand(o->tmp));
+        u64 nb = (o->m.size + CONTENT_BLOCK - 1) / CONTENT_BLOCK;
+        o->blocks = PushArrayNoZero(r->arena, Hash, nb + 1);
+        blocks += nb;
+    }
+    c.jobs = PushArrayNoZero(r->arena, OutJob, blocks + 1);
+    c.job_count = 0;
+    c.next = 0;
+    for (u64 i = 0; i < count; i++) {
+        u64 nb = (c.files[i].m.size + CONTENT_BLOCK - 1) / CONTENT_BLOCK;
+        for (u64 b = 0; b < nb; b++) c.jobs[c.job_count++] = (OutJob){ (u32)i, b, b + 1 };
+    }
+    OS_ParallelRun((u32)Min((u64)r->threads, Max(c.job_count, 1ull)), out_hash_worker, &c);
+
+    for (u64 i = 0; i < count; i++) {
+        OutFile *o = &c.files[i];
+        Hash got = ContentFromBlocks(o->m.size, o->blocks, (o->m.size + CONTENT_BLOCK - 1) / CONTENT_BLOCK);
+        OS_FileUnmap(o->map);
+        if (!HashMatch(got, o->m.content)) {
+            OS_FileDelete(o->tmp);
+            OS_DieF("content hash mismatch rebuilding %.*s", Str8Expand(o->f->path));
+        }
+        OS_Chmod(o->tmp, o->f->exec ? 0755 : 0644);
+        if (!OS_Rename(o->tmp, o->abs)) OS_DieF("cannot replace %.*s", Str8Expand(o->abs));
+        o->f->mtime_ns = OS_StatPath(o->abs).mtime_ns;
+    }
+    ArenaTempEnd(temp);
+}
+
+internal void materialize_all(Repo *r, FileRef **files, u64 count) {
+    for (u64 lo = 0; lo < count;) {
+        u64 hi = lo, bytes = 0;
+        while (hi < count && hi - lo < OUT_BATCH_FILES && (hi == lo || bytes + files[hi]->size <= OUT_BATCH_BYTES)) {
+            bytes += files[hi]->size;
+            hi++;
+        }
+        materialize_batch(r, files + lo, hi - lo);
+        lo = hi;
+    }
 }
 
 internal void remove_file(Repo *r, String8 rel) {
@@ -323,18 +441,16 @@ i32 Cmd_Checkout(Arena *arena, String8 *args, u32 count) {
     for (u64 i = 0; i < work.count; i++) {
         if (!FileList_Find(want, work.v[i].path)) { remove_file(r, work.v[i].path); removed++; }
     }
+    FileRef **todo = PushArrayNoZero(arena, FileRef*, want.count + 1);
     for (u64 i = 0; i < want.count; i++) {
         FileRef *w = FileList_Find(work, want.v[i].path);
         if (w && same_file(w, &want.v[i])) {
             want.v[i].mtime_ns = w->mtime_ns;
             continue;
         }
-        materialize(r, &want.v[i]);
-        written++;
-        ArenaTemp scratch = ScratchGet(&arena, 1);
-        want.v[i].mtime_ns = OS_StatPath(Str8PathJoin(scratch.arena, r->root, want.v[i].path)).mtime_ns;
-        ScratchRelease(scratch);
+        todo[written++] = &want.v[i];
     }
+    materialize_all(r, todo, written);   /* sets mtime_ns on each */
     if (written || removed) r->cache_dirty = b_true;
     Repo_SaveCache(r, want);
 

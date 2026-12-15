@@ -48,6 +48,8 @@ void    OS_FileUnmap(OS_Map m);
 b32     OS_FileWriteAtomic(String8 path, String8 data, u32 mode); /* tmp + rename */
 i32     OS_FileCreate(String8 path, u32 mode);     /* O_TRUNC; -1 on error */
 void    OS_Close(i32 fd);
+b32     OS_FileWriteAt(i32 fd, String8 data, u64 offset);   /* pwrite, safe across threads */
+b32     OS_FileResize(i32 fd, u64 size);
 b32     OS_Rename(String8 from, String8 to);
 void    OS_FileDelete(String8 path);
 void    OS_Chmod(String8 path, u32 mode);

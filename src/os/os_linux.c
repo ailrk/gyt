@@ -144,6 +144,19 @@ i32 OS_FileCreate(String8 path, u32 mode) {
 
 void OS_Close(i32 fd) { close(fd); }
 
+b32 OS_FileWriteAt(i32 fd, String8 data, u64 offset) {
+    usize done = 0;
+    while (done < data.size) {
+        isize n = pwrite(fd, data.str + done, data.size - done, (off_t)(offset + done));
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) return b_false;
+        done += (usize)n;
+    }
+    return b_true;
+}
+
+b32 OS_FileResize(i32 fd, u64 size) { return ftruncate(fd, (off_t)size) == 0; }
+
 b32 OS_Rename(String8 from, String8 to) {
     ArenaTemp scratch = ScratchGet(0, 0);
     int rc = rename(Str8CStr(scratch.arena, from), Str8CStr(scratch.arena, to));

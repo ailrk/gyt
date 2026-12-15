@@ -128,7 +128,8 @@ typedef struct {
     u64        whole_max;  /* files <= this are a single chunk */
     StatCache *cache;
     b32        cache_dirty; /* worktree differs from what statcache holds */
-    u32        threads;    /* worker threads for hashing/storing */
+    u32        threads;    /* worker threads for CPU work (hashing) */
+    u32        io_threads; /* worker threads that write files */
     SnapStats  stats;      /* updated atomically */
 } Repo;
 
