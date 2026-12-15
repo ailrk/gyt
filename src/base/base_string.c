@@ -88,6 +88,7 @@ void Str8ListPush(Arena *arena, String8List *list, String8 str) {
 }
 
 internal String8 str8_fv(Arena *arena, char const *fmt, va_list args) {
+    if (!fmt) return Str8(0, 0);
     va_list copy;
     va_copy(copy, args);
     char probe[1];
@@ -189,4 +190,17 @@ b32 Str8IsHex(String8 s) {
         if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) return b_false;
     }
     return s.size > 0;
+}
+
+u8 *PutU64(u8 *p, u64 v) {
+    u8 tmp[20];
+    u32 n = 0;
+    do { tmp[n++] = (u8)('0' + v % 10); v /= 10; } while (v);
+    while (n) *p++ = tmp[--n];
+    return p;
+}
+
+u8 *PutBytes(u8 *p, String8 s) {
+    if (s.size) MemCopy(p, s.str, s.size);
+    return p + s.size;
 }

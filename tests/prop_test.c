@@ -6,6 +6,7 @@
 #include <unistd.h>
 #include <fcntl.h>
 #include <sys/stat.h>
+#include <time.h>
 
 /* ------------------------------------------------------------------ */
 /* helpers */
@@ -454,6 +455,22 @@ internal void random_edit(PropCtx *ctx, String8 root, DiskSnap cur) {
     }
 }
 
+/* make files look old so the stat cache trusts them; every backdate gets a
+ * fresh timestamp (a real edit always moves mtime too) */
+internal void backdate_some(Rng *rng, String8 root, DiskSnap cur) {
+    static u64 tick;
+    u64 base = OS_TimeUnixNs() - 1000ull * 1000000000ull;
+    for (u64 i = 0; i < cur.count; i++) {
+        if (!RngChance(rng, 60)) continue;
+        u64 t = base + (++tick) * 1000003ull;
+        struct timespec ts[2] = { { (time_t)(t / 1000000000ull), (long)(t % 1000000000ull) },
+                                  { (time_t)(t / 1000000000ull), (long)(t % 1000000000ull) } };
+        ArenaTemp s = ScratchGet(0, 0);
+        utimensat(AT_FDCWD, Str8CStr(s.arena, Str8PathJoin(s.arena, root, cur.v[i].path)), ts, 0);
+        ScratchRelease(s);
+    }
+}
+
 internal i32 gyt_cmd(i32 (*fn)(Arena*, String8*, u32), String8 *args, u32 count) {
     Arena *a = ArenaAlloc(GB(4));
     i32 rc = fn(a, args, count);
@@ -488,6 +505,10 @@ PROP(repo_checkout_restores_every_commit) {
             random_edit(ctx, root, cur);
             cur = disk_snap(ctx->arena, root);
         }
+        if (RngChance(rng, 70)) backdate_some(rng, root, cur);
+        /* status fills the stat cache (and adopts HEAD manifests) that the
+         * commit then trusts; a wrong entry shows up at checkout below */
+        if (RngChance(rng, 50)) gyt_cmd(Cmd_Status, 0, 0);
         String8 args[2] = { Str8Lit("-m"), Str8F(ctx->arena, "c%u", c) };
         i32 rc = gyt_cmd(Cmd_Commit, args, 2);
         if (rc == 1) {   /* "nothing to commit": must really be unchanged */

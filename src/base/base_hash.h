@@ -25,6 +25,7 @@ Hash    HashBytes(String8 data);
 
 #define HASH_HEX_LEN 64
 String8 HashToHex(Arena *arena, Hash h);
+u8     *PutHashHex(u8 *p, Hash h);              /* writes 64 bytes */
 b32     HashFromHex(String8 hex, Hash *out);   /* needs exactly 64 lowercase hex */
 b32     HashMatch(Hash a, Hash b);
 b32     HashIsZero(Hash h);

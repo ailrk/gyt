@@ -157,18 +157,16 @@ internal String8 expect_field(String8 *s, String8 key) {
  */
 
 String8 Manifest_Encode(Arena *arena, Manifest *m) {
-    ArenaTemp scratch = ScratchGet(&arena, 1);
-    String8List l = {0};
-    Str8ListPushF(scratch.arena, &l, "chunker %.*s\nsize %llu\ncontent %.*s\n",
-                  Str8Expand(m->chunker), (unsigned long long)m->size,
-                  Str8Expand(HashToHex(scratch.arena, m->content)));
+    usize cap = 64 + m->chunker.size + HASH_HEX_LEN + m->chunk_count * (HASH_HEX_LEN + 1 + 20 + 1);
+    u8 *buf = (u8*)ArenaPushAligned(arena, cap, 1), *p = buf;
+    p = PutBytes(p, Str8Lit("chunker ")); p = PutBytes(p, m->chunker);
+    p = PutBytes(p, Str8Lit("\nsize "));  p = PutU64(p, m->size);
+    p = PutBytes(p, Str8Lit("\ncontent ")); p = PutHashHex(p, m->content); *p++ = '\n';
     for (u64 i = 0; i < m->chunk_count; i++) {
-        Str8ListPushF(scratch.arena, &l, "%.*s %u\n",
-                      Str8Expand(HashToHex(scratch.arena, m->chunks[i].id)), m->chunks[i].len);
+        p = PutHashHex(p, m->chunks[i].id); *p++ = ' ';
+        p = PutU64(p, m->chunks[i].len);    *p++ = '\n';
     }
-    String8 out = Str8ListJoin(arena, &l, Str8Lit(""));
-    ScratchRelease(scratch);
-    return out;
+    return Str8Range(buf, p);
 }
 
 Manifest Manifest_Decode(Arena *arena, String8 s) {
@@ -195,18 +193,18 @@ Manifest Manifest_Decode(Arena *arena, String8 s) {
  */
 
 String8 Tree_Encode(Arena *arena, Tree *t) {
-    ArenaTemp scratch = ScratchGet(&arena, 1);
-    String8List l = {0};
+    usize cap = 0;
+    for (u64 i = 0; i < t->count; i++) cap += 2 + 2 * (HASH_HEX_LEN + 1) + 21 + t->entries[i].name.size + 1;
+    u8 *buf = (u8*)ArenaPushAligned(arena, cap + 1, 1), *p = buf;
     for (u64 i = 0; i < t->count; i++) {
         TreeEntry *e = &t->entries[i];
-        Str8ListPushF(scratch.arena, &l, "%c %.*s %.*s %llu %.*s\n", (char)e->kind,
-                      Str8Expand(HashToHex(scratch.arena, e->id)),
-                      Str8Expand(HashToHex(scratch.arena, e->content)),
-                      (unsigned long long)e->size, Str8Expand(e->name));
+        *p++ = (u8)e->kind;              *p++ = ' ';
+        p = PutHashHex(p, e->id);        *p++ = ' ';
+        p = PutHashHex(p, e->content);   *p++ = ' ';
+        p = PutU64(p, e->size);          *p++ = ' ';
+        p = PutBytes(p, e->name);        *p++ = '\n';
     }
-    String8 out = Str8ListJoin(arena, &l, Str8Lit(""));
-    ScratchRelease(scratch);
-    return out;
+    return Str8Range(buf, p);
 }
 
 Tree Tree_Decode(Arena *arena, String8 s) {

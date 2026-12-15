@@ -166,6 +166,12 @@ Hash HashBytes(String8 data) {
     return HashEnd(&ctx);
 }
 
+u8 *PutHashHex(u8 *p, Hash h) {
+    static u8 const digits[] = "0123456789abcdef";
+    for (u32 i = 0; i < 32; i++) { *p++ = digits[h.b[i] >> 4]; *p++ = digits[h.b[i] & 15]; }
+    return p;
+}
+
 String8 HashToHex(Arena *arena, Hash h) {
     static u8 const digits[] = "0123456789abcdef";
     u8 *buf = (u8*)ArenaPushAligned(arena, HASH_HEX_LEN + 1, 1);
@@ -177,10 +183,21 @@ String8 HashToHex(Arena *arena, Hash h) {
     return Str8(buf, HASH_HEX_LEN);
 }
 
+internal i32 hex_nibble(u8 c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    return -1;
+}
+
 b32 HashFromHex(String8 hex, Hash *out) {
-    if (hex.size != HASH_HEX_LEN || !Str8IsHex(hex)) return b_false;
-    for (u32 i = 0; i < 32; i++) out->b[i] = (u8)Str8ToU64(Str8Substr(hex, 2*i, 2*i + 2), 16);
-    return b_true;
+    if (hex.size != HASH_HEX_LEN) return b_false;
+    i32 bad = 0;
+    for (u32 i = 0; i < 32; i++) {
+        i32 hi = hex_nibble(hex.str[2*i]), lo = hex_nibble(hex.str[2*i + 1]);
+        bad |= hi | lo;                       /* any -1 sets the sign bit */
+        out->b[i] = (u8)((hi << 4) | (lo & 15));
+    }
+    return bad >= 0;
 }
 
 b32 HashMatch(Hash a, Hash b) { return MemMatch(a.b, b.b, 32); }

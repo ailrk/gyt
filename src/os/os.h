@@ -76,6 +76,7 @@ u32     OS_ThreadId(void);
 String8 OS_GetEnv(String8 name);                   /* empty if unset */
 String8 OS_GetCwd(Arena *arena);
 i64     OS_TimeUnix(void);
+u64     OS_TimeUnixNs(void);                       /* wall clock, ns */
 u64     OS_TimeNs(void);                           /* monotonic */
 i32     OS_GetPid(void);
 void    OS_Exit(i32 code) __attribute__((noreturn));

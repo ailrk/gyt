@@ -107,6 +107,7 @@ typedef struct {
     String8    cdc_id;
     u64        whole_max;  /* files <= this are a single chunk */
     StatCache *cache;
+    b32        cache_dirty; /* worktree differs from what statcache holds */
     u32        threads;    /* worker threads for hashing/storing */
     SnapStats  stats;      /* updated atomically */
 } Repo;

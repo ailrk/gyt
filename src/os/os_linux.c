@@ -55,6 +55,7 @@ void OS_DieF(char const *fmt, ...) {
 }
 
 void OS_PrintF(char const *fmt, ...) {
+    if (!fmt) return;
     ArenaTemp scratch = ScratchGet(0, 0);
     va_list args;
     va_start(args, fmt);
@@ -226,6 +227,12 @@ String8 OS_GetCwd(Arena *arena) {
 }
 
 i64 OS_TimeUnix(void) { return (i64)time(0); }
+
+u64 OS_TimeUnixNs(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    return (u64)ts.tv_sec * 1000000000ull + (u64)ts.tv_nsec;
+}
 
 u64 OS_TimeNs(void) {
     struct timespec ts;

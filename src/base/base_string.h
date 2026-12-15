@@ -71,6 +71,11 @@ char    *Str8CStr(Arena *arena, String8 s);  /* NUL-terminated copy */
 String8  Str8PathJoin(Arena *arena, String8 a, String8 b);
 String8  Str8PathDir(String8 path);          /* "" if no slash */
 
+/* raw writers for hot loops: write at p, return the new end. No checks;
+ * caller sizes the buffer (U64 needs <= 20 bytes). */
+u8      *PutU64(u8 *p, u64 v);
+u8      *PutBytes(u8 *p, String8 s);
+
 /* numeric conversions */
 u64      Str8ToU64(String8 s, u32 base);
 i64      Str8ToI64(String8 s);

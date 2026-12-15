@@ -224,6 +224,17 @@ internal int fileref_cmp(void const *a, void const *b) {
     return Str8Cmp(((FileRef const*)a)->path, ((FileRef const*)b)->path);
 }
 
+/* lists are produced in path order already; only sort if something odd
+ * (a hand-edited cache file) broke that */
+internal void filelist_ensure_sorted(FileList l) {
+    for (u64 i = 1; i < l.count; i++) {
+        if (Str8Cmp(l.v[i-1].path, l.v[i].path) > 0) {
+            qsort(l.v, l.count, sizeof(FileRef), fileref_cmp);
+            return;
+        }
+    }
+}
+
 internal FileRef *filelist_find(FileList l, String8 path) {
     u64 lo = 0, hi = l.count;
     while (lo < hi) {
@@ -270,26 +281,31 @@ internal void cache_load(Repo *r) {
         f->path = line;
         r->cache->count++;
     }
-    /* keep the lookup valid even if the file was edited by hand */
-    qsort(r->cache->v, r->cache->count, sizeof(FileRef), fileref_cmp);
+    FileList cl = { r->cache->v, r->cache->count };
+    filelist_ensure_sorted(cl);
 }
 
 void Repo_SaveCache(Repo *r, FileList files) {
-    if (OS_GetEnv(Str8Lit("GYT_NO_CACHE")).size) return;
+    if (!r->cache_dirty || OS_GetEnv(Str8Lit("GYT_NO_CACHE")).size) return;
     ArenaTemp scratch = ScratchGet(0, 0);
-    u64 now = (u64)OS_TimeUnix() * 1000000000ull;
-    String8List l = {0};
-    Str8ListPushF(scratch.arena, &l, CACHE_MAGIC " %.*s\n", Str8Expand(r->cdc_id));
+    u64 now = OS_TimeUnixNs();
+    String8 header = Str8F(scratch.arena, CACHE_MAGIC " %.*s\n", Str8Expand(r->cdc_id));
+    usize cap = header.size;
+    for (u64 i = 0; i < files.count; i++) cap += 20 + 1 + 20 + 1 + 2 + 2 * (HASH_HEX_LEN + 1) + files.v[i].path.size + 1;
+    u8 *buf = (u8*)ArenaPushAligned(scratch.arena, cap, 1), *p = buf;
+    MemCopy(p, header.str, header.size); p += header.size;
     for (u64 i = 0; i < files.count; i++) {
         FileRef *f = &files.v[i];
         if (f->mtime_ns + RACY_NS >= now) continue;  /* could still change within mtime granularity */
-        Str8ListPushF(scratch.arena, &l, "%llu %llu %d %.*s %.*s %.*s\n",
-                      (unsigned long long)f->size, (unsigned long long)f->mtime_ns, f->exec ? 1 : 0,
-                      Str8Expand(HashToHex(scratch.arena, f->manifest)),
-                      Str8Expand(HashToHex(scratch.arena, f->content)),
-                      Str8Expand(f->path));
+        p = PutU64(p, f->size);      *p++ = ' ';
+        p = PutU64(p, f->mtime_ns);  *p++ = ' ';
+        *p++ = f->exec ? '1' : '0';   *p++ = ' ';
+        p = PutHashHex(p, f->manifest);  *p++ = ' ';
+        p = PutHashHex(p, f->content);   *p++ = ' ';
+        MemCopy(p, f->path.str, f->path.size); p += f->path.size;
+        *p++ = '\n';
     }
-    OS_FileWriteAtomic(cache_path(scratch.arena, r), Str8ListJoin(scratch.arena, &l, Str8Lit("")), 0644);
+    OS_FileWriteAtomic(cache_path(scratch.arena, r), Str8Range(buf, p), 0644);
     ScratchRelease(scratch);
 }
 
@@ -457,10 +473,21 @@ typedef struct WalkNode WalkNode;
 struct WalkNode { WalkNode *next; FileRef f; };
 typedef struct { WalkNode *first, *last; u64 count; b32 warned; } WalkList;
 
+/* Directory entries are visited in the order their full paths sort in:
+ * a directory sorts as "name/". That makes the walk's output sorted by
+ * Str8Cmp(path) with no global sort ("a.txt" < "a/b" since '.' < '/'). */
+typedef struct { String8 name; String8 key; OS_Stat st; } WalkEntry;
+
+internal int walkentry_cmp(void const *a, void const *b) {
+    return Str8Cmp(((WalkEntry const*)a)->key, ((WalkEntry const*)b)->key);
+}
+
 internal void worktree_walk(Repo *r, String8 rel, WalkList *out) {
     ArenaTemp scratch = ScratchGet(&r->arena, 1);
     String8 abs = Str8PathJoin(scratch.arena, r->root, rel);
     OS_NameList names = OS_DirList(scratch.arena, abs);
+    WalkEntry *e = PushArrayNoZero(scratch.arena, WalkEntry, names.count);
+    u32 n = 0;
     for (u32 i = 0; i < names.count; i++) {
         String8 name = names.names[i];
         if (rel.size == 0 && Str8Match(name, Str8Lit(GYT_DIR))) continue;
@@ -468,17 +495,25 @@ internal void worktree_walk(Repo *r, String8 rel, WalkList *out) {
             OS_PrintF("warning: skipping file with newline in name in '%.*s'\n", Str8Expand(rel));
             continue;
         }
-        String8 child = Str8PathJoin(r->arena, rel, name);
-        OS_Stat st = OS_StatPath(Str8PathJoin(scratch.arena, r->root, child));
+        e[n].name = name;
+        e[n].st   = OS_StatPath(Str8PathJoin(scratch.arena, abs, name));
+        e[n].key  = e[n].st.kind == OS_Kind_Dir ? Str8Cat2(scratch.arena, name, Str8Lit("/")) : name;
+        n++;
+    }
+    qsort(e, n, sizeof(WalkEntry), walkentry_cmp);   /* small: one directory */
+
+    for (u32 i = 0; i < n; i++) {
+        String8 child = Str8PathJoin(r->arena, rel, e[i].name);
+        OS_Stat st = e[i].st;
         if (st.kind == OS_Kind_Dir) {
             worktree_walk(r, child, out);
         } else if (st.kind == OS_Kind_File) {
-            WalkNode *n = PushStruct(r->arena, WalkNode);
-            n->f.path     = child;
-            n->f.size     = st.size;
-            n->f.mtime_ns = st.mtime_ns;
-            n->f.exec     = (st.mode & 0100) != 0;
-            SLLQueuePush(out->first, out->last, n);
+            WalkNode *wn = PushStruct(r->arena, WalkNode);
+            wn->f.path     = child;
+            wn->f.size     = st.size;
+            wn->f.mtime_ns = st.mtime_ns;
+            wn->f.exec     = (st.mode & 0100) != 0;
+            SLLQueuePush(out->first, out->last, wn);
             out->count++;
         } else if (!out->warned) {
             OS_PrintF("warning: skipping '%.*s' (symlinks and special files are not tracked yet)\n",
@@ -497,9 +532,10 @@ FileList Repo_ScanWorktree(Repo *r, b32 snapshot) {
     FileList l = {0};
     l.v = PushArrayNoZero(r->arena, FileRef, walk.count);
     for (WalkNode *n = walk.first; n; n = n->next) l.v[l.count++] = n->f;
-    qsort(l.v, l.count, sizeof(FileRef), fileref_cmp);
+    filelist_ensure_sorted(l);
 
     FileList cache = { r->cache->v, r->cache->count };
+    u64 cache_hits = 0;
     FileRef **todo = PushArrayNoZero(r->arena, FileRef*, l.count);
     u64 todo_count = 0;
     for (u64 i = 0; i < l.count; i++) {
@@ -509,10 +545,13 @@ FileList Repo_ScanWorktree(Repo *r, b32 snapshot) {
             (!snapshot || !HashIsZero(c->manifest))) {
             f->content  = c->content;
             f->manifest = c->manifest;
+            cache_hits++;
             continue;
         }
         todo[todo_count++] = f;
     }
+    /* rewrite the cache only if it would change */
+    if (todo_count || cache_hits != cache.count) r->cache_dirty = b_true;
 
     for (u64 lo = 0; lo < todo_count;) {
         u64 hi = lo, bytes = 0;
@@ -598,6 +637,6 @@ FileList Repo_FlattenTree(Repo *r, Hash tree) {
     FileList l = {0};
     l.v = PushArrayNoZero(r->arena, FileRef, walk.count);
     for (WalkNode *n = walk.first; n; n = n->next) l.v[l.count++] = n->f;
-    qsort(l.v, l.count, sizeof(FileRef), fileref_cmp);
+    filelist_ensure_sorted(l);   /* trees are written in path order; no-op normally */
     return l;
 }

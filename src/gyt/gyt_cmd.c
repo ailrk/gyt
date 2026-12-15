@@ -71,6 +71,18 @@ internal u64 diff_files(FileList from, FileList to, b32 print) {
     return changes;
 }
 
+/* status hashes files but doesn't chunk them, so it learns content hashes
+ * only. Where the content equals HEAD's, HEAD's manifest is the manifest:
+ * keep it, so the stat cache can serve the next commit without re-chunking. */
+internal void adopt_manifests(FileList work, FileList base) {
+    for (u64 i = 0; i < work.count; i++) {
+        FileRef *w = &work.v[i];
+        if (!HashIsZero(w->manifest)) continue;
+        FileRef *b = find_file(base, w->path);
+        if (b && HashMatch(b->content, w->content)) w->manifest = b->manifest;
+    }
+}
+
 internal FileList head_files(Repo *r, Head h) {
     FileList empty = {0};
     if (!h.has_commit) return empty;
@@ -161,6 +173,7 @@ i32 Cmd_Status(Arena *arena, String8 *args, u32 count) {
     if (!h.has_commit) OS_Print(Str8Lit("No commits yet\n"));
     FileList base = head_files(r, h);
     FileList work = Repo_ScanWorktree(r, b_false);
+    adopt_manifests(work, base);
     Repo_SaveCache(r, work);
     if (diff_files(base, work, b_false) == 0) {
         OS_Print(Str8Lit("nothing to commit, working tree clean\n"));
@@ -345,6 +358,7 @@ i32 Cmd_Checkout(Arena *arena, String8 *args, u32 count) {
         want.v[i].mtime_ns = OS_StatPath(Str8PathJoin(scratch.arena, r->root, want.v[i].path)).mtime_ns;
         ScratchRelease(scratch);
     }
+    if (written || removed) r->cache_dirty = b_true;
     Repo_SaveCache(r, want);
 
     if (is_branch) {
