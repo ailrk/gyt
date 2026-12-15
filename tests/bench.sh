@@ -106,9 +106,10 @@ t ms "$GYT" commit -m touch || true
 row "touch only (re-read, nothing new)" "${ms} ms" "$(human $(( $(store) - before )))"
 
 # ---------------------------------------------------------------------------
-section "6. checkout" "MB/s"
+section "6. diff and checkout" "MB/s"
 fresh; cp "$W/big.bin" .; "$GYT" commit -m one >/dev/null; "$GYT" branch other >/dev/null
 over; "$GYT" commit -m two >/dev/null
+t ms "$GYT" diff other HEAD;                 row "diff of the two commits (binary analysis)" "${ms} ms" "-"
 t ms "$GYT" checkout other;                  row "switch (1 MB differs, file rewritten)" "${ms} ms" "$(mbps "$MB" "$ms")"
 rm big.bin
 t ms "$GYT" checkout -f other;               row "restore deleted ${MB} MB file" "${ms} ms" "$(mbps "$MB" "$ms")"
