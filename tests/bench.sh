@@ -1,0 +1,122 @@
+#!/bin/sh
+# Stateless benchmark: generates its own data in a temp dir, measures, and
+# deletes everything on exit (including Ctrl-C).
+#
+#   sh tests/bench.sh path/to/gyt
+#
+# BENCH_MB    size of the big file (default 1024)
+# BENCH_DIR   where to create the temp dir (default $TMPDIR or /tmp).
+#             Point it at a real disk to include I/O; tmpfs measures CPU.
+set -eu
+
+GYT=$(cd "$(dirname "$1")" && pwd)/$(basename "$1")
+MB=${BENCH_MB:-1024}
+BASE=${BENCH_DIR:-${TMPDIR:-/tmp}}
+W=$(mktemp -d "$BASE/gyt-bench.XXXXXX")
+cleanup() { chmod -R u+w "$W" 2>/dev/null || true; rm -rf "$W"; }
+trap cleanup EXIT
+trap 'exit 130' INT TERM
+
+CORES=$(nproc)
+export GYT_AUTHOR=bench
+
+now_ns() { date +%s%N; }
+# t VAR cmd...: run cmd quietly, store elapsed ms in VAR
+t() { _v=$1; shift; _a=$(now_ns); "$@" >/dev/null; _b=$(now_ns); eval "$_v=$(( (_b - _a) / 1000000 ))"; }
+mbps() { [ "$2" -gt 0 ] && echo $(( $1 * 1000 / $2 )) || echo "-"; }   # MB, ms
+store() { du -sb .gyt/objects | cut -f1; }
+human() { awk -v b="$1" 'BEGIN { split("B KiB MiB GiB", u); i = 1; while (b >= 1024 && i < 4) { b /= 1024; i++ } printf (i == 1 ? "%d %s" : "%.1f %s"), b, u[i] }'; }
+fresh() { rm -rf "$W/r" && mkdir -p "$W/r" && cd "$W/r" && "$GYT" init >/dev/null; }
+row() { printf '  %-44s %10s %12s\n' "$1" "$2" "$3"; }
+section() { printf '\n%s\n' "$1"; row "" "time" "$2"; }
+
+fs=$(df -T "$W" | awk 'NR == 2 { print $2 }')
+cpu=$(awk -F: '/model name/ { sub(/^ /, "", $2); print $2; exit }' /proc/cpuinfo)
+printf 'gyt bench: %s, %s threads, %s MB big file, %s at %s\n' "$cpu" "$CORES" "$MB" "$fs" "$BASE"
+
+printf 'generating data... '
+head -c "${MB}M" /dev/urandom > "$W/big.bin"
+mkdir -p "$W/small"
+i=0; while [ $i -lt 100 ]; do head -c 400K /dev/urandom > "$W/small/seed$i"; i=$((i + 1)); done
+# 10000 x 4 KiB files cut from the seeds (cheap to make, all distinct)
+( cd "$W/small" && for s in seed*; do split -b 4096 -a 3 "$s" "${s}_"; rm "$s"; done )
+nsmall=$(ls "$W/small" | wc -l)
+printf 'done\n'
+
+# ---------------------------------------------------------------------------
+section "1. commit throughput vs threads (one ${MB} MB file)" "MB/s"
+for th in 1 2 4 8 $CORES; do
+    [ "$th" -le "$CORES" ] || continue
+    fresh; cp "$W/big.bin" .
+    t ms env GYT_THREADS=$th "$GYT" commit -m x
+    row "$th threads" "${ms} ms" "$(mbps "$MB" "$ms")"
+done
+
+# ---------------------------------------------------------------------------
+section "2. hashing: status with cache off, 1 thread" "MB/s"
+fresh; cp "$W/big.bin" .; "$GYT" commit -m x >/dev/null
+t ms env GYT_THREADS=1 GYT_NO_CACHE=1 GYT_SHA=portable "$GYT" status
+row "portable SHA-256" "${ms} ms" "$(mbps "$MB" "$ms")"
+t ms env GYT_THREADS=1 GYT_NO_CACHE=1 "$GYT" status
+row "SHA-NI (if the CPU has it)" "${ms} ms" "$(mbps "$MB" "$ms")"
+t ms env GYT_NO_CACHE=1 "$GYT" status
+row "SHA-NI, $CORES threads" "${ms} ms" "$(mbps "$MB" "$ms")"
+"$GYT" chunk big.bin | sed -n 's/^ *cdc \([0-9]*\) MiB\/s.*/\1/p' | while read -r v; do row "CDC cutting only (gyt chunk)" "" "$v"; done
+
+# ---------------------------------------------------------------------------
+section "3. size scaling (should be linear)" "MB/s"
+for frac in 4 2 1; do
+    sz=$((MB / frac))
+    fresh; head -c "${sz}M" "$W/big.bin" > big.bin
+    t ms "$GYT" commit -m x
+    row "${sz} MB" "${ms} ms" "$(mbps "$sz" "$ms")"
+done
+
+# ---------------------------------------------------------------------------
+section "4. many small files ($nsmall x 4 KiB)" "files/s"
+fresh; cp -r "$W/small" .
+t ms "$GYT" commit -m x;                     row "commit" "${ms} ms" "$(mbps "$nsmall" "$ms")"
+sleep 3; "$GYT" status >/dev/null            # let mtimes age past the racy window, fill cache
+t ms "$GYT" status;                          row "status (stat cache)" "${ms} ms" "$(mbps "$nsmall" "$ms")"
+t ms env GYT_NO_CACHE=1 "$GYT" status;       row "status (no cache)" "${ms} ms" "$(mbps "$nsmall" "$ms")"
+echo x >> small/seed0_aaa
+t ms "$GYT" commit -m y;                     row "commit after 1 file changed" "${ms} ms" "-"
+
+# ---------------------------------------------------------------------------
+section "5. incremental edits to the ${MB} MB file" "store grew"
+fresh; cp "$W/big.bin" .; "$GYT" commit -m base >/dev/null
+edit() {
+    label=$1; shift
+    before=$(store); "$@"
+    t ms "$GYT" commit -m "$label"
+    row "$label" "${ms} ms" "$(human $(( $(store) - before )))"
+}
+mid=$(( MB * 1024 * 1024 / 2 ))
+ins()  { { head -c $mid big.bin; printf 'hello'; tail -c +$((mid + 1)) big.bin; } > b2 && mv b2 big.bin; }
+over() { head -c 1M /dev/urandom | dd of=big.bin bs=1M seek=$((MB / 3)) conv=notrunc 2>/dev/null; }
+app()  { head -c 10M /dev/urandom >> big.bin; }
+dup()  { cp big.bin copy.bin; }
+touchit() { rm -f copy.bin; "$GYT" commit -m rm >/dev/null; touch big.bin; }
+edit "insert 5 bytes in the middle" ins
+edit "overwrite 1 MB in place" over
+edit "append 10 MB" app
+edit "add an identical copy" dup
+touchit; before=$(store)
+t ms "$GYT" commit -m touch || true
+row "touch only (re-read, nothing new)" "${ms} ms" "$(human $(( $(store) - before )))"
+
+# ---------------------------------------------------------------------------
+section "6. checkout" "MB/s"
+fresh; cp "$W/big.bin" .; "$GYT" commit -m one >/dev/null; "$GYT" branch other >/dev/null
+over; "$GYT" commit -m two >/dev/null
+t ms "$GYT" checkout other;                  row "switch (1 MB differs, file rewritten)" "${ms} ms" "$(mbps "$MB" "$ms")"
+rm big.bin
+t ms "$GYT" checkout -f other;               row "restore deleted ${MB} MB file" "${ms} ms" "$(mbps "$MB" "$ms")"
+
+# ---------------------------------------------------------------------------
+section "7. storage overhead" "bytes"
+fresh; cp "$W/big.bin" .; "$GYT" commit -m x >/dev/null
+row "logical" "" "$(human $((MB * 1024 * 1024)))"
+row "objects on disk (du)" "" "$(human $(store))"
+row "object files" "" "$(find .gyt/objects -type f | wc -l)"
+printf '\n'

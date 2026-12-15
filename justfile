@@ -44,6 +44,10 @@ test: prop debug
     just build
     sh tests/run.sh dist/gyt
 
+# benchmark: makes its own data, cleans up after (BENCH_MB=1024, BENCH_DIR=/tmp)
+bench: build
+    sh tests/bench.sh dist/gyt
+
 # compile_commands.json for clangd
 compdb:
     #!/bin/sh
