@@ -18,7 +18,7 @@ struct StatCache {
 /* ------------------------------------------------------------------ */
 /* init / open */
 
-internal void repo_setup(Repo *r) {
+void Repo_SetupParams(Repo *r) {
     r->cdc       = CDC_MakeParams((u32)CDC_MIN, (u32)CDC_AVG, (u32)CDC_MAX);
     r->cdc_id    = Str8F(r->arena, "fastcdc-gear1:%u/%u/%u", r->cdc.min, r->cdc.avg, r->cdc.max);
     r->whole_max = WHOLE_MAX;
@@ -52,7 +52,7 @@ Repo *Repo_Open(Arena *arena) {
             r->arena = arena;
             r->root  = cur;
             r->dir   = dir;
-            repo_setup(r);
+            Repo_SetupParams(r);
             return r;
         }
         if (cur.size <= 1) break;
@@ -235,7 +235,7 @@ internal void filelist_ensure_sorted(FileList l) {
     }
 }
 
-internal FileRef *filelist_find(FileList l, String8 path) {
+FileRef *FileList_Find(FileList l, String8 path) {
     u64 lo = 0, hi = l.count;
     while (lo < hi) {
         u64 mid = lo + (hi - lo) / 2;
@@ -244,6 +244,18 @@ internal FileRef *filelist_find(FileList l, String8 path) {
         if (c < 0) lo = mid + 1; else hi = mid;
     }
     return 0;
+}
+
+/* status hashes files but doesn't chunk them, so it learns content hashes
+ * only. Where the content equals the base's, the base's manifest is the
+ * manifest: keep it, so the stat cache can serve the next commit. */
+void Repo_AdoptManifests(FileList work, FileList base) {
+    for (u64 i = 0; i < work.count; i++) {
+        FileRef *w = &work.v[i];
+        if (!HashIsZero(w->manifest)) continue;
+        FileRef *b = FileList_Find(base, w->path);
+        if (b && HashMatch(b->content, w->content)) w->manifest = b->manifest;
+    }
 }
 
 /* ------------------------------------------------------------------ */
@@ -540,7 +552,7 @@ FileList Repo_ScanWorktree(Repo *r, b32 snapshot) {
     u64 todo_count = 0;
     for (u64 i = 0; i < l.count; i++) {
         FileRef *f = &l.v[i];
-        FileRef *c = filelist_find(cache, f->path);
+        FileRef *c = FileList_Find(cache, f->path);
         if (c && c->size == f->size && c->mtime_ns == f->mtime_ns &&
             (!snapshot || !HashIsZero(c->manifest))) {
             f->content  = c->content;

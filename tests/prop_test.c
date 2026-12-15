@@ -329,6 +329,127 @@ PROP(arena_temp_restores_and_aligns) {
 }
 
 /* ------------------------------------------------------------------ */
+/* generic diff */
+
+typedef struct { u8 *a, *b; } ByteSeqCtx;
+internal b32 byte_eq(void *p, u64 i, u64 j) { ByteSeqCtx *c = (ByteSeqCtx*)p; return c->a[i] == c->b[j]; }
+
+/* small alphabet so sequences share a lot */
+internal u8 *rand_seq(Rng *rng, Arena *a, u64 n) {
+    u8 *v = PushArrayNoZero(a, u8, n + 1);
+    for (u64 i = 0; i < n; i++) v[i] = (u8)('a' + RngNext(rng) % 4);
+    return v;
+}
+
+/* hunks are ordered, disjoint, and everything between them is equal */
+internal void check_script(u8 *a, u64 n, u8 *b, u64 m, DiffResult d) {
+    u64 ai = 0, bi = 0;
+    for (u64 k = 0; k < d.count; k++) {
+        DiffHunk *h = &d.v[k];
+        Check(h->a_lo >= ai && h->b_lo >= bi && h->a_lo <= h->a_hi && h->b_lo <= h->b_hi);
+        Check(h->a_lo - ai == h->b_lo - bi);
+        for (; ai < h->a_lo; ai++, bi++) Check(a[ai] == b[bi]);
+        Check(h->a_hi > h->a_lo || h->b_hi > h->b_lo);
+        ai = h->a_hi; bi = h->b_hi;
+    }
+    Check(n - ai == m - bi);
+    for (; ai < n; ai++, bi++) Check(a[ai] == b[bi]);
+}
+
+PROP(diff_script_is_valid) {
+    u64 n = RngRange(ctx->rng, 0, ctx->size * 3), m = RngRange(ctx->rng, 0, ctx->size * 3);
+    u8 *a = rand_seq(ctx->rng, ctx->arena, n), *b = rand_seq(ctx->rng, ctx->arena, m);
+    if (RngChance(ctx->rng, 30)) { b = a; m = n; }
+    ByteSeqCtx c = { a, b };
+    u64 max_d = RngChance(ctx->rng, 20) ? RngRange(ctx->rng, 0, 5) : 100000;   /* also the give-up path */
+    DiffResult d = DiffSeq(ctx->arena, n, m, byte_eq, &c, max_d);
+    check_script(a, n, b, m, d);
+    if (b == a) Check(d.count == 0);
+}
+
+/* Myers is minimal: d == n + m - 2 * LCS (LCS by plain dynamic programming) */
+PROP(diff_is_minimal) {
+    u64 n = RngRange(ctx->rng, 0, ctx->size), m = RngRange(ctx->rng, 0, ctx->size);
+    u8 *a = rand_seq(ctx->rng, ctx->arena, n), *b = rand_seq(ctx->rng, ctx->arena, m);
+    ByteSeqCtx c = { a, b };
+    DiffResult d = DiffSeq(ctx->arena, n, m, byte_eq, &c, 100000);
+    Check(d.complete);
+    u32 *dp = PushArray(ctx->arena, u32, (n + 1) * (m + 1));
+    for (u64 i = 1; i <= n; i++) for (u64 j = 1; j <= m; j++) {
+        dp[i * (m + 1) + j] = a[i-1] == b[j-1] ? dp[(i-1) * (m + 1) + j - 1] + 1
+                            : Max(dp[(i-1) * (m + 1) + j], dp[i * (m + 1) + j - 1]);
+    }
+    u64 lcs = dp[n * (m + 1) + m];
+    u64 cost = 0;
+    for (u64 k = 0; k < d.count; k++) cost += (d.v[k].a_hi - d.v[k].a_lo) + (d.v[k].b_hi - d.v[k].b_lo);
+    CheckF(cost == n + m - 2 * lcs, "cost %llu, optimal %llu", (unsigned long long)cost, (unsigned long long)(n + m - 2 * lcs));
+}
+
+/* ------------------------------------------------------------------ */
+/* binary diff */
+
+internal Repo *mem_repo(Arena *a) {
+    Repo *r = PushStruct(a, Repo);
+    r->arena = a;
+    Repo_SetupParams(r);
+    return r;
+}
+
+/* apply random edits: inserts, deletes, overwrites */
+internal String8 mutate(Rng *rng, Arena *a, String8 d, u32 edits) {
+    for (u32 e = 0; e < edits; e++) {
+        u64 pos = RngRange(rng, 0, d.size);
+        u64 len = RngRange(rng, 1, RngChance(rng, 20) ? KB(200) : 64);
+        switch (RngNext(rng) % 3) {
+            case 0: d = Str8Cat3(a, Str8Prefix(d, pos), RngBytes(rng, a, len), Str8Skip(d, pos)); break;
+            case 1: d = Str8Cat2(a, Str8Prefix(d, pos), Str8Skip(d, pos + len)); break;
+            default: {
+                u8 *p = (u8*)ArenaPushAligned(a, d.size, 1);
+                MemCopy(p, d.str, d.size);
+                for (u64 i = pos; i < Min(d.size, pos + len); i++) p[i] = (u8)RngNext(rng);
+                d = Str8(p, d.size);
+            }
+        }
+    }
+    return d;
+}
+
+/* old + hunks == new: equal gaps match and each hunk's b bytes are the new bytes */
+PROP(bindiff_reconstructs_new) {
+    Repo *r = mem_repo(ctx->arena);
+    String8 a = RngBytes(ctx->rng, ctx->arena, RngRange(ctx->rng, 0, ctx->size * KB(20)));
+    String8 b = mutate(ctx->rng, ctx->arena, a, (u32)RngRange(ctx->rng, 0, 1 + ctx->size / 10));
+    Blob ba = Blob_FromBytes(a), bb = Blob_FromBytes(b);
+    BinDiff d = BinDiff_Compute(ctx->arena, r, &ba, &bb);
+
+    u8 *out = (u8*)ArenaPushAligned(ctx->arena, b.size + 1, 1);
+    u64 ai = 0, o = 0;
+    for (u64 k = 0; k < d.count; k++) {
+        ByteHunk *h = &d.v[k];
+        Check(h->a_off >= ai && h->a_off + h->a_len <= a.size && h->b_off + h->b_len <= b.size);
+        MemCopy(out + o, a.str + ai, h->a_off - ai); o += h->a_off - ai;
+        Check(o == h->b_off);
+        MemCopy(out + o, b.str + h->b_off, h->b_len); o += h->b_len;
+        ai = h->a_off + h->a_len;
+    }
+    MemCopy(out + o, a.str + ai, a.size - ai); o += a.size - ai;
+    Check(o == b.size && MemMatch(out, b.str, b.size));
+    if (Str8Match(a, b)) Check(d.count == 0);
+}
+
+/* a single insertion of k bytes is reported as exactly that */
+PROP(bindiff_single_insert_is_exact) {
+    Repo *r = mem_repo(ctx->arena);
+    String8 a = RngBytes(ctx->rng, ctx->arena, RngRange(ctx->rng, 1, ctx->size * KB(40)));
+    u64 pos = RngRange(ctx->rng, 0, a.size), k = RngRange(ctx->rng, 1, 1 + ctx->size * 10);
+    String8 b = Str8Cat3(ctx->arena, Str8Prefix(a, pos), RngBytes(ctx->rng, ctx->arena, k), Str8Skip(a, pos));
+    Blob ba = Blob_FromBytes(a), bb = Blob_FromBytes(b);
+    BinDiff d = BinDiff_Compute(ctx->arena, r, &ba, &bb);
+    CheckF(d.count == 1 && d.ins == k && d.del == 0, "%llu hunks, +%llu -%llu for a %llu-byte insert",
+           (unsigned long long)d.count, (unsigned long long)d.ins, (unsigned long long)d.del, (unsigned long long)k);
+}
+
+/* ------------------------------------------------------------------ */
 /* whole repo against a model:
  *
  *   random edits -> commit -> remember what's on disk
@@ -568,6 +689,10 @@ int main(void) {
         PROP_ENTRY(cdc_cut_points_are_local, 0),
         PROP_ENTRY(cdc_insert_preserves_most_chunks, 30),
         PROP_ENTRY(cdc_golden_boundaries, 1),
+        PROP_ENTRY(diff_script_is_valid, 0),
+        PROP_ENTRY(diff_is_minimal, 0),
+        PROP_ENTRY(bindiff_reconstructs_new, 40),
+        PROP_ENTRY(bindiff_single_insert_is_exact, 40),
         PROP_ENTRY(manifest_roundtrip, 0),
         PROP_ENTRY(tree_roundtrip, 0),
         PROP_ENTRY(commit_roundtrip, 0),

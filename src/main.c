@@ -16,6 +16,7 @@ global CmdEntry const g_cmds[] = {
     { "init",     Cmd_Init,     "[path]                    create a repository" },
     { "commit",   Cmd_Commit,   "-m <msg>                  snapshot the working tree" },
     { "status",   Cmd_Status,   "                          added / modified / deleted files" },
+    { "diff",     Cmd_Diff,     "[rev [rev]] [--stat] [--hex] [--summary] [-- path...]  show changes" },
     { "log",      Cmd_Log,      "[-n N] [rev]              first-parent history" },
     { "branch",   Cmd_Branch,   "[name]                    list branches, or create one at HEAD" },
     { "checkout", Cmd_Checkout, "[-f] [-b] <branch|rev>    switch the working tree" },

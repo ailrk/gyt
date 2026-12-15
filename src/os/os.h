@@ -79,6 +79,7 @@ i64     OS_TimeUnix(void);
 u64     OS_TimeUnixNs(void);                       /* wall clock, ns */
 u64     OS_TimeNs(void);                           /* monotonic */
 i32     OS_GetPid(void);
+b32     OS_IsTerminal(i32 fd);
 void    OS_Exit(i32 code) __attribute__((noreturn));
 
 #endif /* OS_H */

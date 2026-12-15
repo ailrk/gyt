@@ -6,6 +6,7 @@
 #include "../base/base_string.h"
 #include "../base/base_hash.h"
 #include "../base/base_cdc.h"
+#include "../base/base_diff.h"
 #include "../os/os.h"
 
 /*
@@ -138,6 +139,38 @@ Manifest Repo_ReadManifest(Arena *arena, Repo *r, Hash id);
 Tree     Repo_ReadTree(Arena *arena, Repo *r, Hash id);
 Commit   Repo_ReadCommit(Arena *arena, Repo *r, Hash id);
 
+Hash     Store_ChunkId(String8 data);         /* id a chunk with these bytes has */
+
+/* ---- diff (gyt_diff.c) ---- */
+
+/* one side of a file diff: bytes in memory/mapped, or a stored manifest */
+typedef struct {
+    b32      present;
+    b32      exec;
+    u64      size;
+    String8  data;         /* valid when !stored */
+    b32      stored;
+    Manifest m;            /* stored: full chunk list */
+    u64     *offs;         /* stored: chunk start offsets, chunk_count + 1 */
+} Blob;
+
+/* replace a[a_off, +a_len) with b[b_off, +b_len) */
+typedef struct { u64 a_off, a_len, b_off, b_len; } ByteHunk;
+
+typedef struct {
+    ByteHunk *v;
+    u64       count;
+    b32       exact;        /* every hunk refined to byte precision */
+    u64       ins, del;     /* sums of b_len, a_len */
+    u64       new_chunk_bytes;   /* bytes of b's chunks that a doesn't have */
+    u64       new_chunks;
+} BinDiff;
+
+Blob    Blob_FromBytes(String8 data);
+Blob    Blob_FromManifest(Arena *arena, Repo *r, Hash manifest);
+String8 Blob_Read(Arena *arena, Repo *r, Blob *b, u64 lo, u64 hi);
+BinDiff BinDiff_Compute(Arena *arena, Repo *r, Blob *a, Blob *b);
+
 /* ---- repo (gyt_repo.c) ---- */
 void     Repo_Init(Arena *arena, String8 path);
 Repo    *Repo_Open(Arena *arena);            /* discovers .gyt upward from cwd; dies if none */
@@ -155,6 +188,9 @@ FileList Repo_ScanWorktree(Repo *r, b32 snapshot); /* snapshot: also store chunk
 FileList Repo_FlattenTree(Repo *r, Hash tree);
 Hash     Repo_BuildTree(Repo *r, FileList files);
 void     Repo_SaveCache(Repo *r, FileList files);
+FileRef *FileList_Find(FileList l, String8 path);
+void     Repo_AdoptManifests(FileList work, FileList base);
+void     Repo_SetupParams(Repo *r);           /* chunker params etc.; for tests */
 
 /* ---- commands (gyt_cmd.c) ---- */
 i32 Cmd_Init(Arena *arena, String8 *args, u32 count);
@@ -166,5 +202,6 @@ i32 Cmd_Checkout(Arena *arena, String8 *args, u32 count);
 i32 Cmd_Stats(Arena *arena, String8 *args, u32 count);
 i32 Cmd_Cat(Arena *arena, String8 *args, u32 count);
 i32 Cmd_Chunk(Arena *arena, String8 *args, u32 count);
+i32 Cmd_Diff(Arena *arena, String8 *args, u32 count);
 
 #endif /* GYT_H */

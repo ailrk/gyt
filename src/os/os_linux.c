@@ -241,6 +241,7 @@ u64 OS_TimeNs(void) {
 }
 
 i32  OS_GetPid(void)     { return (i32)getpid(); }
+b32  OS_IsTerminal(i32 fd) { return isatty(fd) == 1; }
 void OS_Exit(i32 code)   { _exit(code); }
 
 typedef struct { OS_ThreadFn *fn; void *ctx; } os_thread_start;

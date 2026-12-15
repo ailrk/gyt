@@ -13,6 +13,8 @@ internal Hash obj_id(ObjKind kind, String8 payload) {
     return HashEnd(&ctx);
 }
 
+Hash Store_ChunkId(String8 data) { return obj_id(Obj_Chunk, data); }
+
 String8 Store_ObjPath(Arena *arena, Repo *r, Hash id) {
     ArenaTemp scratch = ScratchGet(&arena, 1);
     String8 hex = HashToHex(scratch.arena, id);

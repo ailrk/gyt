@@ -127,6 +127,23 @@ GYT_NO_CACHE=1 gyt checkout -f feature >/dev/null 2>&1 && gyt checkout -f main >
     && fail "corrupt object went unnoticed"
 ok "corruption detected"
 
+# --- diff
+cd "$T" && rm -rf dr && mkdir dr && cd dr && gyt init >/dev/null
+printf 'a\nb\nc\n' > t.txt && head -c 3000000 /dev/urandom > b.bin && gyt commit -m base >/dev/null
+gyt diff | grep -q . && fail "diff of clean tree is empty"
+printf 'a\nB\nc\n' > t.txt
+{ head -c 1000000 b.bin; printf 'hello'; tail -c +1000001 b.bin; } > x && mv x b.bin
+out=$(NO_COLOR=1 gyt diff)
+echo "$out" | grep -q '^-b$' && echo "$out" | grep -q '^+B$' || fail "text diff lines"
+echo "$out" | grep -q 'pattern:  insertion' || fail "binary pattern"
+echo "$out" | grep -q '@ 0xf4240  insert    +5 B' || fail "exact insert offset"
+gyt diff --stat | grep -q 'b.bin.*+5 B -0 B in 1 region' || fail "diff --stat"
+gyt diff -- t.txt | grep -q b.bin && fail "path filter"
+gyt commit -m two >/dev/null
+gyt diff HEAD~1 HEAD --stat | grep -q '2 files changed' || fail "diff between revs"
+cd "$T/repo"
+ok "diff"
+
 # --- standalone chunk tool
 gyt chunk big.bin | grep -q chunks || fail "chunk"
 ok "chunk tool"

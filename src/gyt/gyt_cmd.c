@@ -34,17 +34,6 @@ internal String8 first_line(String8 s) {
     return nl == STR8_NOT_FOUND ? s : Str8Prefix(s, nl);
 }
 
-internal FileRef *find_file(FileList l, String8 path) {
-    u64 lo = 0, hi = l.count;
-    while (lo < hi) {
-        u64 mid = lo + (hi - lo) / 2;
-        i32 c = Str8Cmp(l.v[mid].path, path);
-        if (c == 0) return &l.v[mid];
-        if (c < 0) lo = mid + 1; else hi = mid;
-    }
-    return 0;
-}
-
 internal b32 same_file(FileRef *a, FileRef *b) {
     return HashMatch(a->content, b->content) && a->exec == b->exec;
 }
@@ -69,18 +58,6 @@ internal u64 diff_files(FileList from, FileList to, b32 print) {
         }
     }
     return changes;
-}
-
-/* status hashes files but doesn't chunk them, so it learns content hashes
- * only. Where the content equals HEAD's, HEAD's manifest is the manifest:
- * keep it, so the stat cache can serve the next commit without re-chunking. */
-internal void adopt_manifests(FileList work, FileList base) {
-    for (u64 i = 0; i < work.count; i++) {
-        FileRef *w = &work.v[i];
-        if (!HashIsZero(w->manifest)) continue;
-        FileRef *b = find_file(base, w->path);
-        if (b && HashMatch(b->content, w->content)) w->manifest = b->manifest;
-    }
 }
 
 internal FileList head_files(Repo *r, Head h) {
@@ -173,7 +150,7 @@ i32 Cmd_Status(Arena *arena, String8 *args, u32 count) {
     if (!h.has_commit) OS_Print(Str8Lit("No commits yet\n"));
     FileList base = head_files(r, h);
     FileList work = Repo_ScanWorktree(r, b_false);
-    adopt_manifests(work, base);
+    Repo_AdoptManifests(work, base);
     Repo_SaveCache(r, work);
     if (diff_files(base, work, b_false) == 0) {
         OS_Print(Str8Lit("nothing to commit, working tree clean\n"));
@@ -344,10 +321,10 @@ i32 Cmd_Checkout(Arena *arena, String8 *args, u32 count) {
 
     u64 removed = 0, written = 0;
     for (u64 i = 0; i < work.count; i++) {
-        if (!find_file(want, work.v[i].path)) { remove_file(r, work.v[i].path); removed++; }
+        if (!FileList_Find(want, work.v[i].path)) { remove_file(r, work.v[i].path); removed++; }
     }
     for (u64 i = 0; i < want.count; i++) {
-        FileRef *w = find_file(work, want.v[i].path);
+        FileRef *w = FileList_Find(work, want.v[i].path);
         if (w && same_file(w, &want.v[i])) {
             want.v[i].mtime_ns = w->mtime_ns;
             continue;
