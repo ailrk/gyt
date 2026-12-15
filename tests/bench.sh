@@ -53,7 +53,7 @@ for th in 1 2 4 8 $CORES; do
 done
 
 # ---------------------------------------------------------------------------
-section "2. hashing: status with cache off, 1 thread" "MB/s"
+section "2. hashing and chunking alone" "MB/s"
 fresh; cp "$W/big.bin" .; "$GYT" commit -m x >/dev/null
 t ms env GYT_THREADS=1 GYT_NO_CACHE=1 GYT_SHA=portable "$GYT" status
 row "portable SHA-256" "${ms} ms" "$(mbps "$MB" "$ms")"
@@ -61,7 +61,10 @@ t ms env GYT_THREADS=1 GYT_NO_CACHE=1 "$GYT" status
 row "SHA-NI (if the CPU has it)" "${ms} ms" "$(mbps "$MB" "$ms")"
 t ms env GYT_NO_CACHE=1 "$GYT" status
 row "SHA-NI, $CORES threads" "${ms} ms" "$(mbps "$MB" "$ms")"
-"$GYT" chunk big.bin | sed -n 's/^ *cdc \([0-9]*\) MiB\/s.*/\1/p' | while read -r v; do row "CDC cutting only (gyt chunk)" "" "$v"; done
+"$GYT" chunk --all big.bin | awk '$1 == "fastcdc" || $1 == "fastcdc-2p" { print $1, $2, $3 }' | while read -r name x1 xn; do
+    row "chunking only: $name, 1 thread" "" "$x1"
+    [ "$xn" = "-" ] || row "chunking only: $name, $CORES threads" "" "$xn"
+done
 
 # ---------------------------------------------------------------------------
 section "3. size scaling (should be linear)" "MB/s"

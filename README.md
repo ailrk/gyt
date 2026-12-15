@@ -2,8 +2,9 @@
 
 Version control that treats binary files as first-class. Plain C11, no
 dependencies beyond libc. Files are split into content-defined chunks
-(FastCDC-style gear hash), each chunk is stored once by SHA-256, and history
-is git's DAG: commit -> tree -> manifest -> chunks. See `NOTE.md` for the why.
+(two-phase parallel FastCDC by default), each chunk is stored once by
+SHA-256, and history is git's DAG: commit -> tree -> manifest -> chunks.
+See `NOTE.md` for the why.
 
 ```sh
 nix develop          # or: direnv allow
@@ -13,6 +14,7 @@ just test            # property tests + CLI tests on both builds
 just prop            # property tests only (PROP_N=1000 for a longer run)
 just test-arm        # property tests on aarch64 under qemu (ARMv8 SHA backend)
 just bench           # benchmark; makes its own data, cleans up after
+just cdc-bench       # compare chunkers on generated datasets (in memory)
 just compdb          # compile_commands.json for clangd
 nix build            # package, runs the tests too
 ```
@@ -28,12 +30,66 @@ gyt diff [rev [rev]] [--stat] [--hex] [--summary] [-- path...]
 gyt stats                               # dedup savings
 gyt sysinfo                             # detected hardware, chosen backends
 gyt cat <hash | rev>                    # print a stored object
-gyt chunk old.bin [new.bin]             # chunk speed + overlap, no repo needed
+gyt chunk [--all|--algo X] old [new]    # compare chunkers on your files, no repo needed
 ```
 
 Revs: `HEAD`, `<branch>`, `<hash prefix>`, each with an optional `~N`.
 Env: `GYT_AUTHOR`, `GYT_NO_CACHE=1`, `GYT_THREADS=N`, `GYT_IO_THREADS=N`,
-`GYT_SHA=<backend>` (defaults come from the machine, see `gyt sysinfo`).
+`GYT_SHA=<backend>`, `GYT_CDC_SIMD=<backend>`, `GYT_CHUNKER=<algo>` (defaults
+come from the machine, see `gyt sysinfo`).
+
+## Chunkers
+
+All behind one `Chunker` interface (`src/base/base_cdc.h`); the manifest
+records which one cut each file, so they can be mixed in one repo.
+
+| name | idea | parallel |
+|---|---|---|
+| `fastcdc-2p` (default) | FastCDC, but the gear hash at a position is the hash of the 64-byte window ending there, and candidates are only tested >= min (>= 64) bytes into a chunk. So candidates don't depend on where a chunk started: phase 1 finds them in any byte range on any thread, phase 2 picks cuts serially from the sorted list. Same cuts as the serial version, byte for byte. | yes, threads |
+| `fastcdc` | FastCDC with normalized chunking; the original format | no |
+| `ultracdc` | Hamming distance of an 8-byte window to a fixed pattern, plus a jump over low-entropy runs | no |
+| `ram` | RAM, the algorithm VectorCDC vectorizes: max byte of a window at the chunk start, cut at the next byte >= it. SIMD backends: AVX2, SSE2, NEON, scalar (self-tested like the SHA ones) | SIMD |
+| `ae` | asymmetric extremum: cut a window past the running maximum (scalar baseline) | no |
+
+`just cdc-bench`, 64 MiB per dataset, 16/64/256 KiB, Ryzen 5900X. "New
+bytes" is how much of the edited file isn't covered by the original's chunks
+(less is better; 50 scattered edits cost at least ~50 chunks):
+
+| dataset | chunker | MB/s (1 / 24 threads) | 100 B insert | 50 scattered edits | 1 MiB block insert |
+|---|---|---|---|---|---|
+| random | fastcdc / fastcdc-2p | 4850 / 22300 | 112 KiB | 3.6 MiB | 1.2 MiB |
+| random | ultracdc | 2070 | 49 KiB | 3.1 MiB | 1.6 MiB |
+| random | ram (avx2) | 30000 | 64 KiB | 18.6 MiB | 43.7 MiB |
+| random | ae | 2220 | 128 KiB | 19.8 MiB | 43.7 MiB |
+| text | fastcdc / fastcdc-2p | 4960 / 23800 | 83 KiB | 3.9 MiB | 1.2 MiB |
+| text | ultracdc | 1440 | 32 MiB | 61 MiB | 43.8 MiB |
+| text | ram | 31500 | 4.3 MiB | 62 MiB | 1.4 MiB |
+| records | fastcdc / fastcdc-2p | 5100 / 21400 | 66 KiB | 3.9 MiB | 1.1 MiB |
+| records | ultracdc | 2010 | 32 MiB | 63 MiB | 43.7 MiB |
+| records | ram | 24500 | 64 KiB | 3.3 MiB | 1.1 MiB |
+| sparse | fastcdc / fastcdc-2p | 4660 / 22500 | 1.2 MiB | 16.9 MiB | 1.1 MiB |
+| sparse | ultracdc | 63500 | 243 KiB | 14.3 MiB | 3.9 MiB |
+| sparse | ram | 33000 | 135 KiB | 5.5 MiB | 1.7 MiB |
+
+What came out of it:
+- **fastcdc-2p** keeps FastCDC's dedup exactly (same numbers everywhere) and
+  scales with cores: 22 GB/s on 64 MiB, 35 GB/s on a 1 GB file. It is the
+  default. Its cuts equal FastCDC's except when a cut falls within 64 bytes
+  past `min`, which is rare.
+- **RAM (VectorCDC)** is the fastest single-threaded by far (25-33 GB/s with
+  AVX2), but on high-entropy data it behaves like fixed-size chunking: with a
+  64 KiB window the window max is almost always 255 and the next 255 is ~256 B
+  away, so after an edit the two chunkings only re-align if their starts land
+  within one ~256 B gap. A large insert loses everything after it. It does
+  well on structured records. Speed doesn't make up for losing dedup.
+- **UltraCDC** collapses to max-size chunks on text and records. That's the
+  algorithm, not the calibration: the paper's own masks at the paper's own
+  sizes (2/8/64 KiB) also give 100% max-size chunks on those datasets,
+  because a Hamming distance to a fixed bit pattern depends on the data's
+  bit statistics. On random data it is fine.
+- **Sparse data hurts FastCDC**: the gear hash over long zero runs is
+  constant, so 49% of chunks are max size and edits there resync late. RAM
+  does better here. A zero-run rule is a candidate improvement.
 
 ## Diff
 
@@ -112,24 +168,24 @@ Ryzen 5900X, 24 threads, tmpfs, 1 GB:
 
 | scenario | result |
 |---|---|
-| commit 1 GB, 1 / 4 / 24 threads | 1.73 s / 0.65 s / 0.40 s (2.6 GB/s) |
-| hash only (status, no cache): portable / SHA-NI / SHA-NI x24 | 364 MB/s / 1.9 GB/s / 18 GB/s |
-| CDC cutting, one thread | 4.3 GB/s |
-| size scaling 256 MB -> 1 GB | linear (~2.5 GB/s) |
-| 10k x 4 KiB: commit / status cached / status no cache | 274 ms / 32 ms / 104 ms |
-| commit after 1 of 10k files changed | 26 ms |
-| 1 GB file: insert 5 bytes, re-commit | 324 ms, store +81 KiB |
+| commit 1 GB, 1 / 4 / 24 threads | 1.71 s / 0.49 s / 0.19 s (5.3 GB/s) |
+| hash only: portable / SHA-NI / SHA-NI x24 | 350 MB/s / 1.9 GB/s / 16 GB/s |
+| chunk only (fastcdc-2p): 1 / 24 threads | 4.8 GB/s / 35 GB/s |
+| size scaling 256 MB -> 1 GB | linear (~5 GB/s) |
+| 10k x 4 KiB: commit / status cached / status no cache | 280 ms / 32 ms / 107 ms |
+| commit after 1 of 10k files changed | 27 ms |
+| 1 GB file: insert 5 bytes, re-commit | 116 ms, store +90 KiB |
 | 1 GB file: add an identical copy | store +504 B |
-| diff of two versions of a 1 GB file | 53 ms |
-| checkout: restore a 1 GB file / switch versions | 0.47 s / 0.64 s |
+| diff of two versions of a 1 GB file | 56 ms |
+| checkout: restore a 1 GB file / switch versions | 0.46 s / 0.63 s |
 
 What the numbers say:
-- Committing one big file levels off at ~2.5 GB/s because CDC cutting of a
-  single file is serial (4.3 GB/s). Hashing has plenty of headroom (18 GB/s).
-  That makes the chunker the next thing to speed up.
-- A small edit to a big file re-reads the whole file (~330 ms per GB, mostly
-  the serial CDC) but stores only the changed chunk plus a few KB of
-  chunk-tree nodes.
+- With two-phase chunking, a single big file commits at ~5 GB/s on tmpfs; the
+  rest is writing ~15k object files. On a real disk, I/O decides.
+- A small edit to a big file still re-reads it (~120 ms per GB) but stores
+  only the changed chunk plus a few KB of chunk-tree nodes.
+- Checkout (~2 GB/s) is now the slower direction; it writes and then
+  re-reads every byte to verify.
 
 ## Testing
 
@@ -144,9 +200,12 @@ What the numbers say:
   - SHA-256: known vectors; streaming == one-shot; every backend the CPU
     reports passes its self-test and agrees with portable
   - content hash: any streaming split == the block-parallel definition
-  - CDC: chunks cover the input, respect min/max, are deterministic, depend
-    only on local content; an insert changes at most ~3 chunks; boundaries
-    pinned by a golden value (they are part of the on-disk format)
+  - CDC, for every chunker: chunks cover the input, respect the bounds, are
+    deterministic, depend only on local content; boundaries pinned by golden
+    values (they are part of the on-disk format)
+  - fastcdc-2p: candidates over random segments + selection == serial cuts
+    (also on periodic data); the multi-threaded path == serial
+  - every usable CDC SIMD backend == scalar
   - codecs: decode(encode(x)) == x for manifests, trees, commits
   - chunk-tree manifests: any chunk list round-trips; one changed, inserted
     or deleted chunk rewrites at most ~2 nodes per level
@@ -168,13 +227,15 @@ What the numbers say:
 | `src/base/base_arena.*` | arena allocator + per-thread scratch arenas |
 | `src/base/base_string.*` | `String8` (pointer + length), lists, formatting |
 | `src/base/base_hash.*` | SHA-256 backends (portable, SHA-NI, ARMv8), hex, hash set |
-| `src/base/base_cdc.*` | content-defined chunk cutter (pure function over bytes) |
+| `src/base/base_cdc.*` | chunkers (fastcdc, fastcdc-2p, ultracdc, ram, ae), SIMD backends |
 | `src/base/base_diff.*` | Myers O(ND) diff over any sequence, via a callback |
 | `src/os/os_linux.c` | the only file that talks to the OS (incl. `OS_ParallelRun`) |
 | `src/gyt/gyt_store.c` | object store + text codecs for manifest / tree / commit |
 | `src/gyt/gyt_repo.c` | refs, revisions, stat cache, worktree scan, tree build/flatten |
 | `src/gyt/gyt_cmd.c` | one function per CLI command |
 | `src/gyt/gyt_diff.c` | `gyt diff`: unified text diff, binary change analysis |
+| `src/gyt/gyt_chunk.c` | chunk a whole buffer (two-phase on all threads when it can) |
+| `tests/cdc_bench.c` | chunker comparison on generated datasets |
 | `src/main.c` | arg dispatch |
 
 ## Memory
@@ -216,7 +277,8 @@ a 1 MB chunk list.
 
 1. Staging / partial commits, ignore file
 2. Per-path chunker policy file
-3. Faster chunking (parallel / SIMD CDC); it caps single-file commit speed
+3. Chunking: a zero-run rule for sparse data; format-aware chunkers as
+   plugins (tensor boundaries, zip entries)
 4. Packfiles (one file per chunk costs inodes and syscalls)
 5. Compression (self-made LZ-family) and the delta layer from NOTE.md
 6. Merge (3-way for text, pick-a-side for binary)
