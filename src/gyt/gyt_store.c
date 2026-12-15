@@ -31,10 +31,6 @@ b32 Store_Exists(Repo *r, Hash id) {
     return has;
 }
 
-b32 Store_Has(Repo *r, ObjKind kind, String8 payload, Hash *out_id) {
-    *out_id = obj_id(kind, payload);
-    return Store_Exists(r, *out_id);
-}
 
 /* safe to call from many threads at once: each writer uses its own tmp
  * name and rename() is atomic, so racing writers of the same object agree */
@@ -58,7 +54,6 @@ Hash Store_Put(Repo *r, ObjKind kind, String8 payload) {
         if (!OS_Rename(tmp, path)) OS_DieF("cannot rename object %.*s", Str8Expand(path));
         if (kind == Obj_Chunk) AtomicFetchAdd(&r->stats.chunks_new, 1);
         AtomicFetchAdd(&r->stats.objects_new, 1);
-        AtomicFetchAdd(&r->stats.bytes_new, payload.size);
     }
     ScratchRelease(scratch);
     return id;

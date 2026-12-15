@@ -28,9 +28,6 @@
 #define MAX_D_TEXT      4096
 #define CONTEXT_LINES   3
 
-#define col Out_Col
-#define human Fmt_Bytes
-
 /* ------------------------------------------------------------------ */
 /* blobs */
 
@@ -335,7 +332,7 @@ internal f64 entropy(String8 s) {
 }
 
 internal void hex_line(Out *o, char const *label, char const *color, u64 off, String8 bytes, u64 total) {
-    OutF(o, "      %s%s 0x%010llx  ", col(o, color), label, (unsigned long long)off);
+    OutF(o, "      %s%s 0x%010llx  ", Out_Col(o, color), label, (unsigned long long)off);
     for (u32 i = 0; i < 16; i++) {
         if (i < bytes.size) OutF(o, "%02x ", bytes.str[i]); else OutF(o, "   ");
     }
@@ -344,7 +341,7 @@ internal void hex_line(Out *o, char const *label, char const *color, u64 off, St
         u8 c = bytes.str[i];
         OutF(o, "%c", (c >= 32 && c < 127) ? c : '.');
     }
-    OutF(o, "|%s%s\n", total > 16 ? " ..." : "", col(o, C_RESET));
+    OutF(o, "|%s%s\n", total > 16 ? " ..." : "", Out_Col(o, C_RESET));
 }
 
 internal void report_binary(Out *o, Repo *r, Blob *a, Blob *b, b32 hex) {
@@ -352,18 +349,18 @@ internal void report_binary(Out *o, Repo *r, Blob *a, Blob *b, b32 hex) {
     BinDiff d = BinDiff_Compute(arena, r, a, b);
     i64 delta = (i64)b->size - (i64)a->size;
     OutF(o, "binary: %.*s -> %.*s (%s%.*s)\n",
-         Str8Expand(human(arena, a->size)), Str8Expand(human(arena, b->size)),
-         delta < 0 ? "-" : "+", Str8Expand(human(arena, (u64)(delta < 0 ? -delta : delta))));
+         Str8Expand(Fmt_Bytes(arena, a->size)), Str8Expand(Fmt_Bytes(arena, b->size)),
+         delta < 0 ? "-" : "+", Str8Expand(Fmt_Bytes(arena, (u64)(delta < 0 ? -delta : delta))));
     if (d.count == 0) { OutF(o, "\n"); return; }
 
     u64 shared = b->size - Min(b->size, d.ins);
     OutF(o, "  pattern:  %s\n", classify(&d, a->size, b->size));
     OutF(o, "  changed:  %s+%.*s%s added, %s-%.*s%s removed in %llu region%s%s\n",
-         col(o, C_GREEN), Str8Expand(human(arena, d.ins)), col(o, C_RESET),
-         col(o, C_RED), Str8Expand(human(arena, d.del)), col(o, C_RESET),
+         Out_Col(o, C_GREEN), Str8Expand(Fmt_Bytes(arena, d.ins)), Out_Col(o, C_RESET),
+         Out_Col(o, C_RED), Str8Expand(Fmt_Bytes(arena, d.del)), Out_Col(o, C_RESET),
          (unsigned long long)d.count, d.count == 1 ? "" : "s", d.exact ? "" : " (some regions chunk-precise only)");
     OutF(o, "  shared:   %.2f%% of the new file is unchanged\n", b->size ? 100.0 * (f64)shared / (f64)b->size : 100.0);
-    OutF(o, "  storage:  %.*s in %llu new chunk%s\n", Str8Expand(human(arena, d.new_chunk_bytes)),
+    OutF(o, "  storage:  %.*s in %llu new chunk%s\n", Str8Expand(Fmt_Bytes(arena, d.new_chunk_bytes)),
          (unsigned long long)d.new_chunks, d.new_chunks == 1 ? "" : "s");
 
     /* entropy of what was added (sampled) says what kind of bytes they are */
@@ -384,23 +381,23 @@ internal void report_binary(Out *o, Repo *r, Blob *a, Blob *b, b32 hex) {
         OutF(o, "  entropy:  %.2f bits/byte in added bytes%s\n", e, hint);
         ScratchRelease(t);
     }
-    if (a->size) OutF(o, "  old    %s%.*s%s\n", col(o, C_RED), Str8Expand(density_row(arena, &d, a->size, b_false, o->utf8)), col(o, C_RESET));
-    if (b->size) OutF(o, "  new    %s%.*s%s\n", col(o, C_GREEN), Str8Expand(density_row(arena, &d, b->size, b_true, o->utf8)), col(o, C_RESET));
+    if (a->size) OutF(o, "  old    %s%.*s%s\n", Out_Col(o, C_RED), Str8Expand(density_row(arena, &d, a->size, b_false, o->utf8)), Out_Col(o, C_RESET));
+    if (b->size) OutF(o, "  new    %s%.*s%s\n", Out_Col(o, C_GREEN), Str8Expand(density_row(arena, &d, b->size, b_true, o->utf8)), Out_Col(o, C_RESET));
     String8 sh = shift_row(arena, &d, b->size, o->utf8);
-    if (sh.size) OutF(o, "  shift  %s%.*s%s  %s%.*s at end\n", col(o, C_CYAN), Str8Expand(sh), col(o, C_RESET),
-                      delta < 0 ? "-" : "+", Str8Expand(human(arena, (u64)(delta < 0 ? -delta : delta))));
-    OutF(o, "  %s       0%*s%.*s  (%d cells, %.*s each; height ~ log bytes changed)%s\n", col(o, C_DIM), MAP_CELLS - 1, "",
-         Str8Expand(human(arena, b->size ? b->size : a->size)), MAP_CELLS,
-         Str8Expand(human(arena, (b->size ? b->size : a->size) / MAP_CELLS)), col(o, C_RESET));
+    if (sh.size) OutF(o, "  shift  %s%.*s%s  %s%.*s at end\n", Out_Col(o, C_CYAN), Str8Expand(sh), Out_Col(o, C_RESET),
+                      delta < 0 ? "-" : "+", Str8Expand(Fmt_Bytes(arena, (u64)(delta < 0 ? -delta : delta))));
+    OutF(o, "  %s       0%*s%.*s  (%d cells, %.*s each; height ~ log bytes changed)%s\n", Out_Col(o, C_DIM), MAP_CELLS - 1, "",
+         Str8Expand(Fmt_Bytes(arena, b->size ? b->size : a->size)), MAP_CELLS,
+         Str8Expand(Fmt_Bytes(arena, (b->size ? b->size : a->size) / MAP_CELLS)), Out_Col(o, C_RESET));
 
     u64 show = Min(d.count, (u64)12);
     for (u64 i = 0; i < show; i++) {
         ByteHunk *h = &d.v[i];
         char const *kind = !h->a_len ? "insert" : !h->b_len ? "delete" : h->a_len == h->b_len ? "overwrite" : "replace";
-        OutF(o, "  %s@ 0x%llx%s  %-9s", col(o, C_CYAN), (unsigned long long)h->b_off, col(o, C_RESET), kind);
-        if (h->a_len) OutF(o, " -%.*s", Str8Expand(human(arena, h->a_len)));
-        if (h->b_len) OutF(o, " +%.*s", Str8Expand(human(arena, h->b_len)));
-        if (h->a_off != h->b_off) OutF(o, "  %s(old 0x%llx)%s", col(o, C_DIM), (unsigned long long)h->a_off, col(o, C_RESET));
+        OutF(o, "  %s@ 0x%llx%s  %-9s", Out_Col(o, C_CYAN), (unsigned long long)h->b_off, Out_Col(o, C_RESET), kind);
+        if (h->a_len) OutF(o, " -%.*s", Str8Expand(Fmt_Bytes(arena, h->a_len)));
+        if (h->b_len) OutF(o, " +%.*s", Str8Expand(Fmt_Bytes(arena, h->b_len)));
+        if (h->a_off != h->b_off) OutF(o, "  %s(old 0x%llx)%s", Out_Col(o, C_DIM), (unsigned long long)h->a_off, Out_Col(o, C_RESET));
         OutF(o, "\n");
         if (hex && i < 6) {
             ArenaTemp t = ScratchGet(&arena, 1);
@@ -445,7 +442,7 @@ internal b32 line_eq(void *p, u64 i, u64 j) {
 
 internal void out_line(Out *o, char sign, char const *color, String8 line, b32 last_no_eol) {
     String8 body = (line.size && line.str[line.size - 1] == '\n') ? Str8Chop(line, 1) : line;
-    OutF(o, "%s%c%.*s%s\n", col(o, color), sign, Str8Expand(body), col(o, C_RESET));
+    OutF(o, "%s%c%.*s%s\n", Out_Col(o, color), sign, Str8Expand(body), Out_Col(o, C_RESET));
     if (last_no_eol) OutF(o, "\\ No newline at end of file\n");
 }
 
@@ -471,7 +468,7 @@ internal void text_diff(Out *o, Arena *arena, String8 ta, String8 tb, u64 *added
                              : Str8F(arena, "%llu,%llu", (unsigned long long)(al ? a_lo + 1 : a_lo), (unsigned long long)al);
         String8 rb = bl == 1 ? Str8F(arena, "%llu", (unsigned long long)(b_lo + 1))
                              : Str8F(arena, "%llu,%llu", (unsigned long long)(bl ? b_lo + 1 : b_lo), (unsigned long long)bl);
-        OutF(o, "%s@@ -%.*s +%.*s @@%s\n", col(o, C_CYAN), Str8Expand(ra), Str8Expand(rb), col(o, C_RESET));
+        OutF(o, "%s@@ -%.*s +%.*s @@%s\n", Out_Col(o, C_CYAN), Str8Expand(ra), Str8Expand(rb), Out_Col(o, C_RESET));
         u64 ai = a_lo;
         for (u64 k = i; k <= j; k++) {
             for (; ai < d.v[k].a_lo; ai++) out_line(o, ' ', "", la.v[ai], la.no_eol && ai + 1 == la.count);
@@ -509,6 +506,8 @@ internal b32 is_text(Arena *arena, Repo *r, String8 path, Blob *a, Blob *b) {
 /* changes between file lists */
 
 b32 File_Same(FileRef *a, FileRef *b) { return HashMatch(a->content, b->content) && a->exec == b->exec; }
+
+b32 File_SameOpt(FileRef *a, FileRef *b) { return (!a || !b) ? a == b : File_Same(a, b); }
 
 String8 Change_Path(Change *c) { return c->b ? c->b->path : c->a->path; }
 
@@ -656,7 +655,7 @@ internal void render_stat(Out *o, Repo *r, Changes ch, DiffOpts *opts) {
         String8 plus = Str8F(arena, "%.*s", (int)pi, "++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++");
         String8 minus = Str8F(arena, "%.*s", (int)pd, "--------------------------------------------------------------------------------");
         OutF(o, " %-*.*s | %*llu %s%.*s%s%s%.*s%s\n", (int)name_w, Str8Expand(names[i]), (int)count_w, (unsigned long long)n,
-             col(o, C_GREEN), Str8Expand(plus), col(o, C_RESET), col(o, C_RED), Str8Expand(minus), col(o, C_RESET));
+             Out_Col(o, C_GREEN), Str8Expand(plus), Out_Col(o, C_RESET), Out_Col(o, C_RED), Str8Expand(minus), Out_Col(o, C_RESET));
     }
     DiffTotals t = { ch.count, ins, del };
     OutF(o, "%.*s\n", Str8Expand(Diff_TotalsLine(arena, t)));
@@ -669,34 +668,34 @@ internal String8 ab_path(Arena *arena, char const *side, String8 path) {
 internal void render_patch(Out *o, Repo *r, Change *c, DiffOpts *opts) {
     Arena *arena = o->arena;
     String8 ap = c->a ? c->a->path : c->b->path, bp = c->b ? c->b->path : c->a->path;
-    OutF(o, "%sdiff --git %.*s %.*s%s\n", col(o, C_BOLD), Str8Expand(ab_path(arena, "a", ap)), Str8Expand(ab_path(arena, "b", bp)), col(o, C_RESET));
+    OutF(o, "%sdiff --git %.*s %.*s%s\n", Out_Col(o, C_BOLD), Str8Expand(ab_path(arena, "a", ap)), Str8Expand(ab_path(arena, "b", bp)), Out_Col(o, C_RESET));
     b32 same_content = c->a && c->b && HashMatch(c->a->content, c->b->content);
-    if (c->kind == Ch_Add) OutF(o, "%snew file mode %s%s\n", col(o, C_BOLD), mode_str(c->b), col(o, C_RESET));
-    if (c->kind == Ch_Del) OutF(o, "%sdeleted file mode %s%s\n", col(o, C_BOLD), mode_str(c->a), col(o, C_RESET));
-    if (c->a && c->b && c->a->exec != c->b->exec) OutF(o, "%sold mode %s\nnew mode %s%s\n", col(o, C_BOLD), mode_str(c->a), mode_str(c->b), col(o, C_RESET));
+    if (c->kind == Ch_Add) OutF(o, "%snew file mode %s%s\n", Out_Col(o, C_BOLD), mode_str(c->b), Out_Col(o, C_RESET));
+    if (c->kind == Ch_Del) OutF(o, "%sdeleted file mode %s%s\n", Out_Col(o, C_BOLD), mode_str(c->a), Out_Col(o, C_RESET));
+    if (c->a && c->b && c->a->exec != c->b->exec) OutF(o, "%sold mode %s\nnew mode %s%s\n", Out_Col(o, C_BOLD), mode_str(c->a), mode_str(c->b), Out_Col(o, C_RESET));
     if (c->kind == Ch_Ren) {
-        OutF(o, "%ssimilarity index 100%%\nrename from %.*s\nrename to %.*s%s\n", col(o, C_BOLD),
-             Str8Expand(Path_Quote(arena, ap)), Str8Expand(Path_Quote(arena, bp)), col(o, C_RESET));
+        OutF(o, "%ssimilarity index 100%%\nrename from %.*s\nrename to %.*s%s\n", Out_Col(o, C_BOLD),
+             Str8Expand(Path_Quote(arena, ap)), Str8Expand(Path_Quote(arena, bp)), Out_Col(o, C_RESET));
     }
     if (same_content) return;
     String8 ha = c->a ? Hash_Short(arena, c->a->content) : Str8Lit("0000000");
     String8 hb = c->b ? Hash_Short(arena, c->b->content) : Str8Lit("0000000");
-    if (c->a && c->b && c->a->exec == c->b->exec) OutF(o, "%sindex %.*s..%.*s %s%s\n", col(o, C_BOLD), Str8Expand(ha), Str8Expand(hb), mode_str(c->b), col(o, C_RESET));
-    else OutF(o, "%sindex %.*s..%.*s%s\n", col(o, C_BOLD), Str8Expand(ha), Str8Expand(hb), col(o, C_RESET));
+    if (c->a && c->b && c->a->exec == c->b->exec) OutF(o, "%sindex %.*s..%.*s %s%s\n", Out_Col(o, C_BOLD), Str8Expand(ha), Str8Expand(hb), mode_str(c->b), Out_Col(o, C_RESET));
+    else OutF(o, "%sindex %.*s..%.*s%s\n", Out_Col(o, C_BOLD), Str8Expand(ha), Str8Expand(hb), Out_Col(o, C_RESET));
 
     ArenaTemp t = ScratchGet(&arena, 1);
     Blob ba = side_blob(t.arena, r, c->a, opts->a_work), bb = side_blob(t.arena, r, c->b, opts->b_work);
-    b32 text = !opts->summary && is_text(t.arena, r, Change_Path(c), &ba, &bb);
+    b32 text = !opts->force_binary && is_text(t.arena, r, Change_Path(c), &ba, &bb);
     if (text) {
-        OutF(o, "%s--- %.*s\n+++ %.*s%s\n", col(o, C_BOLD),
+        OutF(o, "%s--- %.*s\n+++ %.*s%s\n", Out_Col(o, C_BOLD),
              Str8Expand(c->a ? ab_path(arena, "a", ap) : Str8Lit("/dev/null")),
-             Str8Expand(c->b ? ab_path(arena, "b", bp) : Str8Lit("/dev/null")), col(o, C_RESET));
+             Str8Expand(c->b ? ab_path(arena, "b", bp) : Str8Lit("/dev/null")), Out_Col(o, C_RESET));
         u64 add, del;
         text_diff(o, t.arena, Blob_Read(t.arena, r, &ba, 0, ba.size), Blob_Read(t.arena, r, &bb, 0, bb.size), &add, &del);
     } else if (c->a && c->b) {
         report_binary(o, r, &ba, &bb, opts->hex);
     } else {
-        OutF(o, "binary: %s, %.*s\n", c->a ? "deleted" : "new file", Str8Expand(human(arena, (c->a ? &ba : &bb)->size)));
+        OutF(o, "binary: %s, %.*s\n", c->a ? "deleted" : "new file", Str8Expand(Fmt_Bytes(arena, (c->a ? &ba : &bb)->size)));
     }
     ScratchRelease(t);
 }
@@ -741,7 +740,7 @@ i32 Cmd_Diff(Arena *arena, String8 *args, u32 count) {
         else if (Str8Match(a, Str8Lit("--name-only")))   opts.name_only = b_true;
         else if (Str8Match(a, Str8Lit("--name-status"))) opts.name_status = b_true;
         else if (Str8Match(a, Str8Lit("--hex")))         opts.hex = b_true;
-        else if (Str8Match(a, Str8Lit("--summary")))     opts.summary = b_true;
+        else if (Str8Match(a, Str8Lit("--summary")))     opts.force_binary = b_true;
         else if (Str8Match(a, Str8Lit("--exit-code")))   exit_code = b_true;
         else if (Str8Match(a, Str8Lit("--quiet")))       { quiet = b_true; exit_code = b_true; }
         else if (a.size && a.str[0] == '-')              OS_DieF("unknown option '%.*s'", Str8Expand(a));

@@ -1,16 +1,17 @@
 # gyt
 
-Version control that treats binary files as first-class. Plain C11, no
-dependencies beyond libc. Files are split into content-defined chunks
-(two-phase parallel FastCDC by default), each chunk is stored once by
-SHA-256, and history is git's DAG: commit -> tree -> manifest -> chunks.
-See `NOTE.md` for the why.
+Version control with git's model and interface, built for repositories full
+of big binary files. Plain C11, no dependencies beyond libc. Files are split
+into content-defined chunks (two-phase parallel FastCDC by default), each
+chunk is stored once by SHA-256, and history is git's DAG:
+commit -> tree -> manifest -> chunks. See `NOTE.md` for the why.
 
 ```sh
 nix develop          # or: direnv allow
 just build           # -O2, use this on real data  -> dist/gyt
 just debug           # -O0 + ASan/UBSan, 10x slower -> dist/gyt
-just test            # property tests + CLI tests on both builds
+just test            # property tests, CLI tests on both builds, git comparison
+just compat          # behaviour vs real git on random operation sequences
 just prop            # property tests only (PROP_N=1000 for a longer run)
 just test-arm        # property tests on aarch64 under qemu (ARMv8 SHA backend)
 just bench           # benchmark; makes its own data, cleans up after
@@ -19,24 +20,68 @@ just compdb          # compile_commands.json for clangd
 nix build            # package, runs the tests too
 ```
 
+## Using it like git
+
 ```sh
 gyt init
-gyt commit -m "import assets"
-gyt status
-gyt log -n 5 [rev]
-gyt branch [name]
-gyt checkout [-f] [-b] <branch | rev>   # refuses on a dirty tree unless -f
-gyt diff [rev [rev]] [--stat] [--hex] [--summary] [-- path...]
-gyt stats                               # dedup savings
-gyt sysinfo                             # detected hardware, chosen backends
-gyt cat <hash | rev>                    # print a stored object
-gyt chunk [--all|--algo X] old [new]    # compare chunkers on your files, no repo needed
+gyt config --global user.name "Ada"; gyt config --global user.email ada@example.com
+gyt add -A                         # or paths, ".", -u
+gyt commit -m "import assets"      # -a, --amend, -F, editor if no -m
+gyt status                         # -s, --porcelain, -b, -uall
+gyt diff                           # --cached, <rev>, A B, A..B, A...B, --stat, --name-status
+gyt log --oneline -n 5             # ranges, ^rev, --all, --first-parent, -p, --stat, -- paths
+gyt switch -c feature              # checkout -b, switch --detach, checkout -- paths
+gyt restore --staged big.psd       # restore, reset --soft/--mixed/--hard, rm, mv
+gyt merge feature                  # fast-forward or file-level three-way
+gyt tag v1; gyt branch -d old; gyt show HEAD~1:asset.bin > old.bin
 ```
 
-Revs: `HEAD`, `<branch>`, `<hash prefix>`, each with an optional `~N`.
-Env: `GYT_AUTHOR`, `GYT_NO_CACHE=1`, `GYT_THREADS=N`, `GYT_IO_THREADS=N`,
-`GYT_SHA=<backend>`, `GYT_CDC_SIMD=<backend>`, `GYT_CHUNKER=<algo>` (defaults
-come from the machine, see `gyt sysinfo`).
+Commands, options, messages and exit codes follow git's. `tests/git_compat.sh`
+runs the same random sequences of edits, `add`/`rm`/`mv`/`commit`/`restore`/
+`reset`/`switch` and `.gitignore` changes against real git and gyt and
+compares status (long and porcelain), `ls-files`, branches, commit counts and
+the working tree after every step.
+
+Also: `rev-parse`, `cat-file`, `ls-files`, `ls-tree`, `hash-object`,
+`check-ignore`, `check-attr`, global `-C <dir>`, `-c key=value`, bundled
+short options (`-qam msg`), the pager for `log`/`diff`/`show` on a terminal,
+and colors (`color.ui`). gyt-only: `stats`, `sysinfo`, `chunk`.
+
+Differences from git, on purpose or not yet:
+- object ids are SHA-256 of gyt's own object format, not git's
+- renames are detected only when the content is identical (git also pairs
+  files that are >= 50% similar)
+- `merge` refuses files changed on both sides instead of writing conflict
+  markers (it changes nothing in that case); no rebase, stash, cherry-pick
+- tags are lightweight only; no reflog (`switch -` and `@{-1}` don't work)
+- no remotes yet (next: a git-style server, see the roadmap)
+
+## Ignore and attribute files
+
+`.gitignore` and `.gytignore` are read in every directory, plus
+`.gyt/info/exclude` and `core.excludesFile`, with git's pattern rules and
+precedence (`*`, `**`, `?`, `[...]`, `!`, leading and trailing `/`; a file
+under an excluded directory can't be re-included). Where both exist in one
+directory, `.gytignore` comes last and wins.
+
+`.gitattributes` and `.gytattributes` work the same way (plus
+`.gyt/info/attributes` and `core.attributesFile`). gyt acts on:
+
+| attribute | effect |
+|---|---|
+| `diff`, `-diff`, `binary` | force the text diff, or gyt's binary report |
+| `text`, `-text` | override the text/binary sniffing |
+| `gyt-chunker=<name>` | chunker for these files (`fastcdc-2p`, `fastcdc`, `ultracdc`, `ram`, `ae`) |
+| `gyt-chunk-size=<avg>` | average chunk size, e.g. `16k`, `1m` (min = avg/4, max = avg*4) |
+
+```gitattributes
+*.psd     gyt-chunk-size=256k
+*.sqlite  gyt-chunker=fastcdc gyt-chunk-size=16k
+*.uasset  binary
+```
+
+The chunker used is recorded in each file's manifest, so changing attributes
+never breaks old commits.
 
 ## Chunkers
 
@@ -189,8 +234,10 @@ What the numbers say:
 
 ## Testing
 
-- `tests/run.sh`: drives the real binary through init, commit, branch,
-  checkout, diff, corruption detection, etc.
+- `tests/run.sh`: drives the real binary through the git workflow: init,
+  identity, add/commit, staging, switching with local changes, revisions,
+  ignore and attribute files, merge, corruption detection, diff.
+- `tests/git_compat.sh`: differential test against real git, see above.
 - `tests/prop.h`, `tests/prop.c`: a small property-testing framework. Each
   property runs N cases with a seeded RNG and a `size` that grows from 1 to
   100. A failure is shrunk to the smallest size that still fails and printed
@@ -223,38 +270,47 @@ What the numbers say:
 
 | Path | Role |
 |---|---|
-| `src/base/base_types.h` | `u8..u64`, `b32`, macros |
-| `src/base/base_arena.*` | arena allocator + per-thread scratch arenas |
-| `src/base/base_string.*` | `String8` (pointer + length), lists, formatting |
-| `src/base/base_hash.*` | SHA-256 backends (portable, SHA-NI, ARMv8), hex, hash set |
-| `src/base/base_cdc.*` | chunkers (fastcdc, fastcdc-2p, ultracdc, ram, ae), SIMD backends |
-| `src/base/base_diff.*` | Myers O(ND) diff over any sequence, via a callback |
-| `src/os/os_linux.c` | the only file that talks to the OS (incl. `OS_ParallelRun`) |
-| `src/gyt/gyt_store.c` | object store + text codecs for manifest / tree / commit |
-| `src/gyt/gyt_repo.c` | refs, revisions, stat cache, worktree scan, tree build/flatten |
-| `src/gyt/gyt_cmd.c` | one function per CLI command |
-| `src/gyt/gyt_diff.c` | `gyt diff`: unified text diff, binary change analysis |
-| `src/gyt/gyt_chunk.c` | chunk a whole buffer (two-phase on all threads when it can) |
-| `tests/cdc_bench.c` | chunker comparison on generated datasets |
-| `src/main.c` | arg dispatch |
+| `src/base/` | types, arenas, `String8`, SHA-256 backends, chunkers + SIMD backends, Myers diff |
+| `src/os/os.h`, `os_linux.c` | everything OS-specific: files, mmap, threads, processes, pager, CPU features. A Windows port is one more file. |
+| `src/gyt/gyt.h` | the module map and all shared types; read this first |
+| `gyt_store.c` | objects on disk, codecs, chunk-tree manifests |
+| `gyt_chunk.c` | chunking a buffer, two-phase on all threads when possible |
+| `gyt_repo.c` | init/open, refs, revisions, ancestry, the parallel hashing pipeline, trees |
+| `gyt_config.c` | git-style config files, identities |
+| `gyt_index.c` | paths, pathspecs, ignore and attribute rules, the index, worktree scan |
+| `gyt_worktree.c` | writing files in parallel, moving to another tree (git's two-way rule), restoring paths |
+| `gyt_diff.c` | changes between file lists, text diff, binary change report, `gyt diff` |
+| `gyt_status.c` | status computation and git's long/short/porcelain formats |
+| `gyt_out.c` | buffered colored output, formatting, pager |
+| `gyt_stage.c` | add, rm, mv, commit, restore, reset |
+| `gyt_branch.c` | checkout, switch, branch, tag, merge |
+| `gyt_inspect.c` | init, config, log, show, plumbing |
+| `gyt_extras.c` | stats, chunk, sysinfo |
+| `src/main.c` | global options, option bundling, dispatch, help |
 
 ## Memory
 
 No `malloc`/`free`. `main` reserves one 16 GB virtual arena (only touched
 pages are backed) and every command runs on it. Short-lived work (one file,
-one chunk, one object) goes on a scratch arena inside an `ArenaTemp` scope
-and is popped right after. Scratch arenas are per thread; worker threads only
-write into arrays the main thread sized and allocated beforehand. Files are
-`mmap`ed, never copied into memory.
+one chunk, one batch) goes on a per-thread scratch arena inside an
+`ArenaTemp` scope and is popped right after. Lazily built caches (ignore and
+attribute rules, a growing index) live on the repo's arena, so code never
+opens a temporary scope on it. Worker threads only write into arrays the
+main thread sized beforehand. Files are `mmap`ed, never copied into memory.
 
 ## On disk (`.gyt/`)
 
 ```
-HEAD                 "ref: main" or a commit hash
-refs/heads/<name>    commit hash
+HEAD                 "ref: refs/heads/master" or a commit hash
+refs/heads/<name>    commit hash (refs/tags/<name> too)
 objects/ab/cdef...   "gy1" + kind byte + payload, id = sha256(kind || payload)
-statcache            path/size/mtime -> manifest + content hash
+index                the staging area: path, mode, manifest, content hash, and
+                     size + mtime as a stat cache (too-fresh mtimes stored as 0)
+config               git-style config; info/exclude, info/attributes
 ```
+
+Commits are git's format with SHA-256 ids: `tree`, `parent`*, `author` and
+`committer` (name, email, time, timezone), blank line, message.
 
 The content hash (used by `status`, checked on checkout) doesn't depend on
 the chunker: `sha256("gyt-content-1" || u64le size || sha256(block)...)` over
@@ -275,11 +331,11 @@ a 1 MB chunk list.
 
 ## Not done yet (rough order)
 
-1. Staging / partial commits, ignore file
-2. Per-path chunker policy file
-3. Chunking: a zero-run rule for sparse data; format-aware chunkers as
-   plugins (tensor boundaries, zip entries)
-4. Packfiles (one file per chunk costs inodes and syscalls)
-5. Compression (self-made LZ-family) and the delta layer from NOTE.md
-6. Merge (3-way for text, pick-a-side for binary)
-7. GC / fsck, remote sync, CRDT mode, plugin system (NOTE.md 2026-12-05)
+1. A git-style server: clone/fetch/pull/push over ssh and http, transferring
+   only missing chunks, for big repositories (in progress)
+2. Similarity-based rename detection; content merges with conflict markers
+3. Packfiles (one file per chunk costs inodes and syscalls)
+4. Compression (self-made LZ-family) and the delta layer from NOTE.md
+5. Chunking: a zero-run rule for sparse data; format-aware chunkers as plugins
+6. Reflog, stash, rebase, annotated tags
+7. Windows (`os_win32.c`), GC / fsck, CRDT mode (NOTE.md 2026-12-05)

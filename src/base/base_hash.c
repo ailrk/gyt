@@ -1,17 +1,14 @@
 #include "base_hash.h"
 
+#include "../os/os.h"     /* OS_CpuHas */
+
 #if defined(__x86_64__)
 #include <immintrin.h>
-#include <cpuid.h>
 #define HASH_HAVE_X86 1
 #endif
 
 #if defined(__aarch64__)
 #include <arm_neon.h>
-#include <sys/auxv.h>
-#ifndef HWCAP_SHA2
-#define HWCAP_SHA2 (1 << 6)
-#endif
 #define HASH_HAVE_ARM 1
 #endif
 
@@ -136,15 +133,10 @@ internal void sha256_blocks_armv8(u32 *state, u8 const *p, usize n) {
 
 internal b32 detect_always(void) { return b_true; }
 #if HASH_HAVE_X86
-internal b32 detect_shani(void) {
-    u32 a, b, c, d;
-    b32 sse41 = __get_cpuid(1, &a, &b, &c, &d) && (c & bit_SSE4_1);
-    b32 sha   = __get_cpuid_count(7, 0, &a, &b, &c, &d) && (b & (1u << 29));
-    return sse41 && sha;
-}
+internal b32 detect_shani(void) { return OS_CpuHas(OS_Cpu_X86_SSE41) && OS_CpuHas(OS_Cpu_X86_SHA); }
 #endif
 #if HASH_HAVE_ARM
-internal b32 detect_armv8(void) { return (getauxval(AT_HWCAP) & HWCAP_SHA2) != 0; }
+internal b32 detect_armv8(void) { return OS_CpuHas(OS_Cpu_ARM_SHA2); }
 #endif
 
 /* best first */

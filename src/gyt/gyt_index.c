@@ -21,24 +21,25 @@
 /* ------------------------------------------------------------------ */
 /* paths */
 
-String8 Repo_UserPath(Arena *arena, Repo *r, String8 user) {
+/* join base + user, resolve "." and "..", refuse to leave the repository */
+internal String8 normalize_path(Arena *arena, Repo *r, String8 base, String8 user) {
     String8 full;
     if (user.size && user.str[0] == '/') {
-        if (!Str8HasPrefix(user, r->root) || (user.size > r->root.size && user.str[r->root.size] != '/' && r->root.size > 1)) {
-            OS_DieF("%.*s: '%.*s' is outside repository at '%.*s'", Str8Expand(user), Str8Expand(user), Str8Expand(r->root));
-        }
+        /* absolute: must be the root or below it */
+        b32 inside = Str8HasPrefix(user, r->root) &&
+                     (user.size == r->root.size || r->root.size == 1 || user.str[r->root.size] == '/');
+        if (!inside) OS_DieF("'%.*s' is outside repository at '%.*s'", Str8Expand(user), Str8Expand(r->root));
         full = Str8Skip(user, r->root.size);
     } else {
-        full = Str8PathJoin(arena, r->prefix, user);
+        full = Str8PathJoin(arena, base, user);
     }
-    /* normalize: drop "" and ".", resolve ".." */
     String8 *parts = PushArrayNoZero(arena, String8, full.size + 1);
     u64 n = 0;
     while (full.size) {
         String8 c = Str8Eat(&full, '/');
         if (!c.size || Str8Match(c, Str8Lit("."))) continue;
         if (Str8Match(c, Str8Lit(".."))) {
-            if (!n) OS_DieF("%.*s: '%.*s' is outside repository at '%.*s'", Str8Expand(user), Str8Expand(user), Str8Expand(r->root));
+            if (!n) OS_DieF("'%.*s' is outside repository at '%.*s'", Str8Expand(user), Str8Expand(r->root));
             n--;
             continue;
         }
@@ -48,6 +49,9 @@ String8 Repo_UserPath(Arena *arena, Repo *r, String8 user) {
     for (u64 i = 0; i < n; i++) Str8ListPush(arena, &l, parts[i]);
     return Str8ListJoin(arena, &l, Str8Lit("/"));
 }
+
+String8 Repo_UserPath(Arena *arena, Repo *r, String8 user) { return normalize_path(arena, r, r->prefix, user); }
+String8 Repo_RootPath(Arena *arena, Repo *r, String8 path) { return normalize_path(arena, r, Str8Lit(""), path); }
 
 String8 Repo_ShowPath(Arena *arena, Repo *r, String8 path) {
     if (!r->prefix.size) return path;
@@ -99,6 +103,8 @@ String8 Path_QuoteEx(Arena *arena, String8 s, b32 quote_space) {
 }
 
 String8 Path_Quote(Arena *arena, String8 s) { return Path_QuoteEx(arena, s, b_false); }
+
+String8 Path_Show(Arena *arena, Repo *r, String8 path) { return Path_Quote(arena, Repo_ShowPath(arena, r, path)); }
 
 /* ------------------------------------------------------------------ */
 /* wildmatch: '*' '?' '[...]' '\\', and with `pathname` git's '**' rules
@@ -239,6 +245,15 @@ b32 Pathspec_MayMatchUnder(Pathspec *ps, String8 dir) {
         if (Str8HasPrefix(dir, s) && dir.size > s.size && dir.str[s.size] == '/') return b_true;   /* dir below spec */
     }
     return b_false;
+}
+
+void Pathspec_RequireUsed(Pathspec *ps, b32 fatal) {
+    for (u32 i = 0; i < ps->count; i++) {
+        if (ps->used[i]) continue;
+        if (fatal) OS_DieF("pathspec '%.*s' did not match any files", Str8Expand(ps->orig[i]));
+        OS_ErrorF("pathspec '%.*s' did not match any file(s) known to gyt", Str8Expand(ps->orig[i]));
+        OS_Exit(1);
+    }
 }
 
 /* ------------------------------------------------------------------ */
@@ -513,8 +528,6 @@ b32 FileList_HasPrefix(FileList l, String8 dir_slash) {
 
 internal String8 index_path(Arena *arena, Repo *r) { return Str8PathJoin(arena, r->dir, Str8Lit("index")); }
 
-global u64 g_index_cap;
-
 void Index_Load(Repo *r) {
     if (r->index_loaded) return;
     r->index_loaded = b_true;
@@ -522,8 +535,8 @@ void Index_Load(Repo *r) {
     String8 header = Str8Eat(&s, '\n');
     u64 lines = 0;
     for (usize i = 0; i < s.size; i++) lines += s.str[i] == '\n';
-    g_index_cap = lines + 64;
-    r->index.v = PushArray(r->arena, FileRef, g_index_cap);
+    r->index_cap = lines + 64;
+    r->index.v = PushArray(r->arena, FileRef, r->index_cap);
     r->index.count = 0;
     if (s.size && !Str8Match(header, Str8Lit(INDEX_MAGIC))) OS_Die(Str8Lit("index file is from another version of gyt"));
     while (s.size) {
@@ -577,12 +590,12 @@ void Index_Put(Repo *r, FileRef f) {
     u64 i = lower_bound(r->index, f.path);
     r->index_dirty = b_true;
     if (i < r->index.count && Str8Match(r->index.v[i].path, f.path)) { r->index.v[i] = f; return; }
-    if (r->index.count == g_index_cap) {
-        u64 cap = g_index_cap * 2 + 64;
+    if (r->index.count == r->index_cap) {
+        u64 cap = r->index_cap * 2 + 64;
         FileRef *v = PushArrayNoZero(r->arena, FileRef, cap);
         MemCopy(v, r->index.v, sizeof(FileRef) * r->index.count);
         r->index.v = v;
-        g_index_cap = cap;
+        r->index_cap = cap;
     }
     MemMove(&r->index.v[i + 1], &r->index.v[i], sizeof(FileRef) * (r->index.count - i));
     r->index.v[i] = f;
@@ -664,6 +677,13 @@ internal void scan_dir(Repo *r, String8 rel, b32 parent_ignored, ScanOpts *o, Sc
         }
     }
     ScratchRelease(scratch);
+}
+
+FileList FileList_Tracked(Arena *arena, FileList work) {
+    FileList l = {0};
+    l.v = PushArrayNoZero(arena, FileRef, work.count + 1);
+    for (u64 i = 0; i < work.count; i++) if (work.v[i].tracked) l.v[l.count++] = work.v[i];
+    return l;
 }
 
 FileList Repo_ScanWorktree(Repo *r, ScanOpts opts) {

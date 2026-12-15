@@ -108,74 +108,59 @@ b32 Config_Bool(Arena *arena, Repo *r, String8 key, b32 def) {
     return c == 't' || c == 'y' || c == '1' || (c == 'o' && v.size > 1 && lower(v.str[1]) == 'n');
 }
 
-/* rewrite one key in a file: replace the last occurrence, or append it to
- * its section (creating the section). value.str == 0 removes the key. */
+/* canonical "section" or "section.sub" of a "[section]" / "[section "sub"]" line */
+internal String8 header_section(Arena *arena, String8 line) {
+    ConfigList l = config_parse(arena, Str8Cat2(arena, line, Str8Lit("\nx = 1")));
+    return l.count ? Str8Chop(l.v[0].key, 2) : Str8Lit("");     /* drop ".x" */
+}
+
+/* Set (or with value.str == 0, remove) one key in a config file, keeping
+ * everything else as written: the last occurrence is replaced in place, a
+ * new key goes after its section's last line, a new section at the end. */
 b32 Config_Set(Arena *arena, String8 path, String8 key, String8 value) {
     key = canon_key(arena, key);
     usize first = Str8FindByte(key, '.'), last = Str8FindByteRev(key, '.');
     if (first == STR8_NOT_FOUND || last == key.size - 1) return b_false;
-    String8 sec  = Str8Prefix(key, first);
-    String8 sub  = first == last ? Str8Lit("") : Str8Substr(key, first + 1, last);
-    String8 name = Str8Skip(key, last + 1);
-    String8 header = sub.size ? Str8F(arena, "[%.*s \"%.*s\"]", Str8Expand(sec), Str8Expand(sub))
-                              : Str8F(arena, "[%.*s]", Str8Expand(sec));
-    String8 section_key = sub.size ? Str8F(arena, "%.*s.%.*s", Str8Expand(sec), Str8Expand(sub)) : sec;
+    String8 section = Str8Prefix(key, last), name = Str8Skip(key, last + 1);
+    String8 sub = first == last ? Str8Lit("") : Str8Substr(key, first + 1, last);
+    String8 header = sub.size ? Str8F(arena, "[%.*s \"%.*s\"]", (int)first, (char*)key.str, Str8Expand(sub))
+                              : Str8F(arena, "[%.*s]", Str8Expand(section));
+    String8 entry = Str8F(arena, "\t%.*s = %.*s", Str8Expand(name), Str8Expand(value));
 
     String8 text = OS_FileRead(arena, path);
-    String8List out = {0};
-    String8 cur = {0};
-    b32 done = b_false, in_section = b_false;
-    i64 section_end = -1;                       /* node after which to insert */
-    u64 node_index = 0;
-    String8 rest = text;
-    String8 *lines = PushArray(arena, String8, text.size + 2);
-    u64 nlines = 0;
-    while (rest.size) lines[nlines++] = Str8Eat(&rest, '\n');
-
-    for (u64 i = 0; i < nlines; i++) {
-        String8 line = lines[i], t = Str8Trim(line);
+    u64 nlines = 2;
+    for (usize i = 0; i < text.size; i++) nlines += text.str[i] == '\n';
+    String8 *out = PushArrayNoZero(arena, String8, nlines + 2);
+    u64 n = 0;
+    i64 section_end = -1;          /* index in out of the section's last line */
+    b32 in_section = b_false, done = b_false;
+    for (String8 rest = text; rest.size;) {
+        String8 line = Str8Eat(&rest, '\n'), t = Str8Trim(line);
         if (t.size && t.str[0] == '[') {
-            ConfigList hdr = config_parse(arena, Str8F(arena, "%.*s\nx=1", Str8Expand(t)));
-            cur = hdr.count ? Str8Chop(hdr.v[0].key, 2) : Str8Lit("");
-            in_section = Str8Match(cur, section_key);
+            in_section = Str8Match(header_section(arena, t), section);
         } else if (in_section && t.size && t.str[0] != '#' && t.str[0] != ';') {
             usize eq = Str8FindByte(t, '=');
-            String8 k = canon_key(arena, Str8Trim(eq == STR8_NOT_FOUND ? t : Str8Prefix(t, eq)));
-            if (Str8Match(k, name)) {
-                if (!value.str) { continue; }  /* drop it */
-                if (!done) {
-                    Str8ListPushF(arena, &out, "\t%.*s = %.*s", Str8Expand(name), Str8Expand(value));
-                    node_index++;
-                    done = b_true;
-                    continue;
-                }
-                continue;                      /* drop duplicates */
+            if (Str8Match(canon_key(arena, Str8Trim(eq == STR8_NOT_FOUND ? t : Str8Prefix(t, eq))), name)) {
+                if (value.str && !done) { out[n++] = entry; section_end = (i64)n - 1; done = b_true; }
+                continue;          /* drop the old line (and any duplicates) */
             }
         }
-        Str8ListPush(arena, &out, line);
-        node_index++;
-        if (in_section) section_end = (i64)node_index;
+        out[n++] = line;
+        if (in_section) section_end = (i64)n - 1;
     }
-    if (!done && value.str) {
-        if (section_end < 0) {
-            Str8ListPush(arena, &out, header);
-            Str8ListPushF(arena, &out, "\t%.*s = %.*s", Str8Expand(name), Str8Expand(value));
-        } else {
-            /* insert after the section's last line */
-            String8List with = {0};
-            u64 k = 0;
-            for (String8Node *n = out.first; n; n = n->next, k++) {
-                Str8ListPush(arena, &with, n->string);
-                if ((i64)(k + 1) == section_end) Str8ListPushF(arena, &with, "\t%.*s = %.*s", Str8Expand(name), Str8Expand(value));
-            }
-            out = with;
+    if (value.str && !done) {
+        if (section_end < 0) { out[n++] = header; out[n++] = entry; }
+        else {
+            MemMove(&out[section_end + 2], &out[section_end + 1], sizeof(String8) * (n - (u64)section_end - 1));
+            out[section_end + 1] = entry;
+            n++;
         }
     }
-    String8 body = Str8ListJoin(arena, &out, Str8Lit("\n"));
-    if (body.size) body = Str8Cat2(arena, body, Str8Lit("\n"));
+    String8List l = {0};
+    for (u64 i = 0; i < n; i++) { Str8ListPush(arena, &l, out[i]); Str8ListPush(arena, &l, Str8Lit("\n")); }
     String8 dir = Str8PathDir(path);
     if (dir.size) OS_MkDirP(dir);
-    return OS_FileWriteAtomic(path, body, 0644);
+    return OS_FileWriteAtomic(path, Str8ListJoin(arena, &l, Str8Lit("")), 0644);
 }
 
 /* every entry, in file order, "key=value" (global then repo then -c) */

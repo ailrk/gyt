@@ -8,13 +8,16 @@ srcs   := "src/base/base_arena.c \
            src/os/os_linux.c \
            src/gyt/gyt_store.c \
            src/gyt/gyt_repo.c \
-           src/gyt/gyt_cmd.c \
+           src/gyt/gyt_worktree.c \
+           src/gyt/gyt_extras.c \
            src/gyt/gyt_diff.c \
            src/gyt/gyt_chunk.c \
            src/gyt/gyt_config.c \
            src/gyt/gyt_index.c \
            src/gyt/gyt_out.c \
-           src/gyt/gyt_porcelain.c \
+           src/gyt/gyt_status.c \
+           src/gyt/gyt_stage.c \
+           src/gyt/gyt_branch.c \
            src/gyt/gyt_inspect.c \
            src/main.c"
 lib    := replace(srcs, "src/main.c", "")

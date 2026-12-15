@@ -40,6 +40,8 @@ String8 Fmt_Bytes(Arena *arena, u64 n) {
     return i == 0 ? Str8F(arena, "%llu B", (unsigned long long)n) : Str8F(arena, "%.1f %s", v, u[i]);
 }
 
+b32 Arg_Is(String8 arg, char const *s) { return Str8Match(arg, Str8C(s)); }
+
 String8 Hash_Short(Arena *arena, Hash h) { return Str8Prefix(HashToHex(arena, h), 7); }
 
 String8 Message_Subject(String8 msg) {

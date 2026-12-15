@@ -1,9 +1,10 @@
 #include "base_cdc.h"
 
 #include <stdio.h>    /* snprintf for ids */
+#include "../os/os.h"     /* OS_CpuHas */
+
 #if defined(__x86_64__)
 #include <immintrin.h>
-#include <cpuid.h>
 #define CDC_HAVE_X86 1
 #endif
 #if defined(__aarch64__)
@@ -236,14 +237,7 @@ internal usize find_ge_sse2(u8 const *p, usize n, u8 v) {
     return n;
 }
 
-internal b32 detect_avx2(void) {
-    u32 a, b, c, d;
-    if (!__get_cpuid(1, &a, &b, &c, &d) || !(c & bit_OSXSAVE)) return b_false;
-    u32 lo, hi;
-    __asm__ volatile ("xgetbv" : "=a"(lo), "=d"(hi) : "c"(0));
-    if ((lo & 6) != 6) return b_false;          /* OS saves YMM state */
-    return __get_cpuid_count(7, 0, &a, &b, &c, &d) && (b & bit_AVX2);
-}
+internal b32 detect_avx2(void) { return OS_CpuHas(OS_Cpu_X86_AVX2); }
 __attribute__((target("avx2")))
 internal u8 max_u8_avx2(u8 const *p, usize n) {
     __m256i m = _mm256_setzero_si256();

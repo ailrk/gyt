@@ -13,6 +13,15 @@
 #include <pthread.h>
 #include <sched.h>
 #include <sys/sysinfo.h>
+#if defined(__x86_64__)
+#include <cpuid.h>
+#endif
+#if defined(__aarch64__)
+#include <sys/auxv.h>
+#ifndef HWCAP_SHA2
+#define HWCAP_SHA2 (1 << 6)
+#endif
+#endif
 #include <sys/sysmacros.h>
 #include <sys/vfs.h>
 #include <stdarg.h>
@@ -457,4 +466,27 @@ b32 OS_ChDir(String8 path) {
     int rc;
     WithCPath(p, path, rc = chdir(p));
     return rc == 0;
+}
+
+b32 OS_CpuHas(OS_CpuFeature f) {
+#if defined(__x86_64__)
+    u32 a, b, c, d;
+    switch (f) {
+        case OS_Cpu_X86_SSE41: return __get_cpuid(1, &a, &b, &c, &d) && (c & bit_SSE4_1);
+        case OS_Cpu_X86_SHA:   return __get_cpuid_count(7, 0, &a, &b, &c, &d) && (b & (1u << 29));
+        case OS_Cpu_X86_AVX2: {
+            if (!__get_cpuid(1, &a, &b, &c, &d) || !(c & bit_OSXSAVE)) return b_false;
+            u32 lo, hi;
+            __asm__ volatile ("xgetbv" : "=a"(lo), "=d"(hi) : "c"(0));
+            if ((lo & 6) != 6) return b_false;
+            return __get_cpuid_count(7, 0, &a, &b, &c, &d) && (b & bit_AVX2);
+        }
+        default: return b_false;
+    }
+#elif defined(__aarch64__)
+    return f == OS_Cpu_ARM_SHA2 && (getauxval(AT_HWCAP) & HWCAP_SHA2) != 0;
+#else
+    Unused(f);
+    return b_false;
+#endif
 }

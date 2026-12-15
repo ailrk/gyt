@@ -1,0 +1,329 @@
+#include "gyt.h"
+
+/*
+ * Engines that change files in the working tree:
+ *
+ *   Worktree_Write          materialize files from the store, in parallel
+ *   Worktree_MoveTo         HEAD -> another tree with git's two-way rule
+ *                           (checkout, switch, reset --hard, merge)
+ *   Worktree_RestorePaths   copy paths from the index or a tree into the
+ *                           index and/or working tree (restore, checkout --,
+ *                           reset <paths>)
+ */
+
+/* ------------------------------------------------------------------ */
+/* materializing files, in parallel:
+ *
+ *   per batch (bounded by open fds and bytes):
+ *     serial    expand manifest, create tmp file next to the target, size it
+ *     parallel  jobs of ~4 MiB of chunks: read (hash-verified), pwrite at offset
+ *     parallel  hash the written tmp files in 1 MiB blocks -> content hash
+ *     serial    compare content, chmod, rename into place
+ */
+
+#define OUT_BATCH_FILES 256
+#define OUT_JOB_BYTES   MB(4)
+
+typedef struct {
+    FileRef  *f;
+    String8   abs, tmp;
+    i32       fd;
+    Manifest  m;
+    u64      *offs;
+    OS_Map    map;      /* tmp file, mapped for verification */
+    Hash     *blocks;
+} OutFile;
+
+typedef struct { u32 file; u64 lo, hi; } OutJob;   /* chunk range, or block range */
+
+typedef struct {
+    Repo    *r;
+    OutFile *files;
+    OutJob  *jobs;
+    u64      job_count;
+    u64      next;
+} OutCtx;
+
+internal void out_write_worker(void *p) {
+    OutCtx *c = (OutCtx*)p;
+    for (;;) {
+        u64 i = AtomicFetchAdd(&c->next, 1);
+        if (i >= c->job_count) break;
+        OutJob  *j = &c->jobs[i];
+        OutFile *o = &c->files[j->file];
+        for (u64 k = j->lo; k < j->hi; k++) {
+            ArenaTemp t = ScratchGet(0, 0);
+            String8 data = Store_GetKind(t.arena, c->r, o->m.chunks[k].id, Obj_Chunk);
+            if (data.size != o->m.chunks[k].len) OS_DieF("chunk length mismatch in %.*s", Str8Expand(o->f->path));
+            if (!OS_FileWriteAt(o->fd, data, o->offs[k])) OS_DieF("cannot write %.*s", Str8Expand(o->tmp));
+            ScratchRelease(t);
+        }
+    }
+}
+
+internal void out_hash_worker(void *p) {
+    OutCtx *c = (OutCtx*)p;
+    for (;;) {
+        u64 i = AtomicFetchAdd(&c->next, 1);
+        if (i >= c->job_count) break;
+        OutJob  *j = &c->jobs[i];
+        OutFile *o = &c->files[j->file];
+        String8 d = o->map.data;
+        o->blocks[j->lo] = HashBytes(Str8Substr(d, j->lo * CONTENT_BLOCK, Min(d.size, (j->lo + 1) * CONTENT_BLOCK)));
+    }
+}
+
+internal void materialize_batch(Repo *r, FileRef **files, u64 count) {
+    /* batch-lifetime data lives on scratch: ba also holds lazily built
+     * caches (ignore/attribute rules, index growth) that must outlive it */
+    ArenaTemp temp = ScratchGet(&r->arena, 1);
+    Arena *ba = temp.arena;
+    OutCtx c = {0};
+    c.r     = r;
+    c.files = PushArray(ba, OutFile, count);
+
+    u64 jobs = 0;
+    for (u64 i = 0; i < count; i++) {
+        OutFile *o = &c.files[i];
+        o->f    = files[i];
+        o->m    = Repo_ReadManifest(ba, r, o->f->manifest);
+        o->abs  = Str8PathJoin(ba, r->root, o->f->path);
+        o->tmp  = Str8F(ba, "%.*s.gyt-tmp%d", Str8Expand(o->abs), OS_GetPid());
+        o->offs = PushArrayNoZero(ba, u64, o->m.chunk_count + 1);
+        u64 at = 0;
+        for (u64 k = 0; k < o->m.chunk_count; k++) { o->offs[k] = at; at += o->m.chunks[k].len; }
+        o->offs[o->m.chunk_count] = at;
+        if (at != o->m.size) OS_DieF("manifest of %.*s is inconsistent", Str8Expand(o->f->path));
+        String8 dir = Str8PathDir(o->abs);
+        if (dir.size) OS_MkDirP(dir);
+        o->fd = OS_FileCreate(o->tmp, o->f->exec ? 0755 : 0644);
+        if (o->fd < 0) OS_DieF("cannot write %.*s", Str8Expand(o->abs));
+        OS_FileResize(o->fd, o->m.size);
+        jobs += at / OUT_JOB_BYTES + 1;
+    }
+
+    /* write */
+    c.jobs = PushArrayNoZero(ba, OutJob, jobs);
+    for (u64 i = 0; i < count; i++) {
+        OutFile *o = &c.files[i];
+        for (u64 lo = 0; lo < o->m.chunk_count;) {
+            u64 hi = lo, bytes = 0;
+            while (hi < o->m.chunk_count && (hi == lo || bytes < OUT_JOB_BYTES)) bytes += o->m.chunks[hi++].len;
+            c.jobs[c.job_count++] = (OutJob){ (u32)i, lo, hi };
+            lo = hi;
+        }
+    }
+    OS_ParallelRun((u32)Min((u64)r->io_threads, Max(c.job_count, 1ull)), out_write_worker, &c);
+
+    /* verify: content hash of what landed on disk */
+    u64 blocks = 0;
+    for (u64 i = 0; i < count; i++) {
+        OutFile *o = &c.files[i];
+        OS_Close(o->fd);
+        o->map = OS_FileMap(o->tmp);
+        if (!o->map.ok) OS_DieF("cannot read back %.*s", Str8Expand(o->tmp));
+        u64 nb = (o->m.size + CONTENT_BLOCK - 1) / CONTENT_BLOCK;
+        o->blocks = PushArrayNoZero(ba, Hash, nb + 1);
+        blocks += nb;
+    }
+    c.jobs = PushArrayNoZero(ba, OutJob, blocks + 1);
+    c.job_count = 0;
+    c.next = 0;
+    for (u64 i = 0; i < count; i++) {
+        u64 nb = (c.files[i].m.size + CONTENT_BLOCK - 1) / CONTENT_BLOCK;
+        for (u64 b = 0; b < nb; b++) c.jobs[c.job_count++] = (OutJob){ (u32)i, b, b + 1 };
+    }
+    OS_ParallelRun((u32)Min((u64)r->threads, Max(c.job_count, 1ull)), out_hash_worker, &c);
+
+    for (u64 i = 0; i < count; i++) {
+        OutFile *o = &c.files[i];
+        Hash got = ContentFromBlocks(o->m.size, o->blocks, (o->m.size + CONTENT_BLOCK - 1) / CONTENT_BLOCK);
+        OS_FileUnmap(o->map);
+        if (!HashMatch(got, o->m.content)) {
+            OS_FileDelete(o->tmp);
+            OS_DieF("content hash mismatch rebuilding %.*s", Str8Expand(o->f->path));
+        }
+        OS_Chmod(o->tmp, o->f->exec ? 0755 : 0644);
+        if (!OS_Rename(o->tmp, o->abs)) OS_DieF("cannot replace %.*s", Str8Expand(o->abs));
+        o->f->mtime_ns = OS_StatPath(o->abs).mtime_ns;
+    }
+    ScratchRelease(temp);
+}
+
+void Worktree_Write(Repo *r, FileRef **files, u64 count) {
+    for (u64 lo = 0; lo < count;) {
+        u64 hi = lo, bytes = 0;
+        while (hi < count && hi - lo < OUT_BATCH_FILES && (hi == lo || bytes + files[hi]->size <= r->batch_bytes)) {
+            bytes += files[hi]->size;
+            hi++;
+        }
+        materialize_batch(r, files + lo, hi - lo);
+        lo = hi;
+    }
+}
+
+void Worktree_Remove(Repo *r, String8 rel) {
+    ArenaTemp scratch = ScratchGet(0, 0);
+    OS_FileDelete(Str8PathJoin(scratch.arena, r->root, rel));
+    for (String8 dir = Str8PathDir(rel); dir.size; dir = Str8PathDir(dir)) {
+        if (!OS_RmDir(Str8PathJoin(scratch.arena, r->root, dir))) break;
+    }
+    ScratchRelease(scratch);
+}
+
+/* ------------------------------------------------------------------ */
+/* moving the working tree and index to another tree */
+
+/* untracked: 0 local changes, 1 untracked files overwritten, 2 untracked files removed */
+internal void conflict_report(Arena *arena, Repo *r, String8List *list, u32 untracked, MoveVerb verb) {
+    char const *what = verb == Move_Merge ? "merge" : "checkout";
+    if (untracked) OS_ErrorF("The following untracked working tree files would be %s by %s:", untracked == 2 ? "removed" : "overwritten", what);
+    else OS_ErrorF("Your local changes to the following files would be overwritten by %s:", what);
+    for (String8Node *n = list->first; n; n = n->next) OS_EPrintF("\t%.*s\n", Str8Expand(Path_Show(arena, r, n->string)));
+    if (untracked) OS_EPrintF("Please move or remove them before you %s.\n", verb == Move_Merge ? "merge" : "switch branches");
+    else OS_EPrintF("Please commit your changes or stash them before you %s.\n", verb == Move_Merge ? "merge" : "switch branches");
+    OS_EPrintF("Aborting\n");
+}
+
+/* every path in any of three sorted lists, sorted, once */
+String8 *FileList_UnionPaths(Arena *arena, FileList a, FileList b, FileList c, u64 *out_n) {
+    String8 *v = PushArrayNoZero(arena, String8, a.count + b.count + c.count + 1);
+    u64 i = 0, j = 0, k = 0, n = 0;
+    while (i < a.count || j < b.count || k < c.count) {
+        String8 m = {0};
+        b32 have = b_false;
+        if (i < a.count) { m = a.v[i].path; have = b_true; }
+        if (j < b.count && (!have || Str8Cmp(b.v[j].path, m) < 0)) { m = b.v[j].path; have = b_true; }
+        if (k < c.count && (!have || Str8Cmp(c.v[k].path, m) < 0)) { m = c.v[k].path; have = b_true; }
+        v[n++] = m;
+        if (i < a.count && Str8Match(a.v[i].path, m)) i++;
+        if (j < b.count && Str8Match(b.v[j].path, m)) j++;
+        if (k < c.count && Str8Match(c.v[k].path, m)) k++;
+    }
+    *out_n = n;
+    return v;
+}
+
+/* git's two-way rule from HEAD (ws->head) to `target`: paths that differ
+ * between them are updated unless they carry local changes (then nothing is
+ * touched and 0 is returned); local changes elsewhere are kept. `force`
+ * discards local changes to tracked files everywhere. */
+b32 Worktree_MoveTo(Repo *r, WorkState *ws, FileList target, b32 force, MoveVerb verb) {
+    Arena *arena = r->arena;
+    u64 n;
+    String8 *paths = FileList_UnionPaths(arena, ws->head, target, ws->index, &n);
+    FileRef **writes = PushArrayNoZero(arena, FileRef*, n + 1);
+    String8 *removes = PushArrayNoZero(arena, String8, n + 1);
+    u64 nw = 0, nr = 0;
+    String8List conflicts = {0}, untracked = {0}, untracked_removed = {0};
+
+    for (u64 k = 0; k < n; k++) {
+        String8 p = paths[k];
+        FileRef *h = FileList_Find(ws->head, p), *t = FileList_Find(target, p), *ix = FileList_Find(ws->index, p);
+        FileRef *w = FileList_Find(ws->work, p);
+        FileRef *wt = w && w->tracked ? w : 0;
+        if (!force) {
+            if (File_SameOpt(h, t)) continue;
+            /* git's two-way merge: a staged change blocks unless the index
+             * already has the target; an unstaged change blocks only if the
+             * file exists (a deleted file has nothing to lose) */
+            if (!File_SameOpt(ix, h)) {
+                if (!ix && w && !w->tracked && !w->ignored) Str8ListPush(arena, t ? &untracked : &untracked_removed, p);
+                else if (!File_SameOpt(ix, t)) Str8ListPush(arena, &conflicts, p);
+                continue;
+            }
+            if (wt && !File_Same(wt, ix)) { Str8ListPush(arena, &conflicts, p); continue; }
+            /* like git: an untracked (not ignored) file in the way blocks, whatever its content */
+            if (t && w && !w->tracked && !w->ignored) { Str8ListPush(arena, &untracked, p); continue; }
+        }
+        if (t) {
+            if (!(wt && File_Same(wt, t))) writes[nw++] = t;
+            else if (!File_SameOpt(ix, t)) { FileRef e = *t; e.size = wt->size; e.mtime_ns = wt->mtime_ns; Index_Put(r, e); }
+        } else if (ix || h) {
+            removes[nr++] = p;
+        }
+    }
+    /* a file where the target needs a directory, or untracked files where it needs a file */
+    for (u64 k = 0; k < nw && !force; k++) {
+        String8 p = writes[k]->path;
+        for (usize i = 0; i < p.size; i++) {
+            if (p.str[i] != '/') continue;
+            FileRef *w = FileList_Find(ws->work, Str8Prefix(p, i));
+            if (w && !w->tracked && !w->ignored) Str8ListPush(arena, &untracked, w->path);
+        }
+        String8 dir = Str8Cat2(arena, p, Str8Lit("/"));
+        if (FileList_HasPrefix(ws->work, dir)) {
+            for (u64 j = 0; j < ws->work.count; j++) {
+                FileRef *w = &ws->work.v[j];
+                if (!w->tracked && !w->ignored && Str8HasPrefix(w->path, dir)) Str8ListPush(arena, &untracked, w->path);
+            }
+        }
+    }
+    if (conflicts.node_count) { conflict_report(arena, r, &conflicts, 0, verb); return b_false; }
+    if (untracked.node_count) { conflict_report(arena, r, &untracked, 1, verb); return b_false; }
+    if (untracked_removed.node_count) { conflict_report(arena, r, &untracked_removed, 2, verb); return b_false; }
+
+    for (u64 k = 0; k < nr; k++) {
+        Worktree_Remove(r, removes[k]);      /* also prunes now-empty dirs, even if the file was already gone */
+        Index_Remove(r, removes[k]);
+    }
+    Worktree_Write(r, writes, nw);
+    for (u64 k = 0; k < nw; k++) Index_Put(r, *writes[k]);
+    Index_Save(r);
+    return b_true;
+}
+
+/* ------------------------------------------------------------------ */
+/* restoring paths */
+
+/* copy matching paths from `source` (or the index, if 0) into the index
+ * and/or working tree; with a tree source, tracked paths it lacks are removed */
+i32 Worktree_RestorePaths(Repo *r, Pathspec *ps, FileList *source, b32 to_index, b32 to_work) {
+    Arena *arena = r->arena;
+    ScanOpts so = { .untracked = b_false, .ps = ps };
+    WorkState ws = Repo_State(r, so);
+    MemZero(ps->used, sizeof(b32) * ps->count);
+    FileList src = source ? *source : ws.index;
+    for (u64 i = 0; i < src.count; i++) Pathspec_Match(ps, src.v[i].path);
+    for (u64 i = 0; i < ws.index.count; i++) Pathspec_Match(ps, ws.index.v[i].path);
+    Pathspec_RequireUsed(ps, b_false);
+
+    if (to_index) {
+        for (u64 i = 0; i < r->index.count;) {
+            String8 p = r->index.v[i].path;
+            if (Pathspec_Match(ps, p) && !FileList_Find(src, p)) { Index_Remove(r, p); continue; }
+            i++;
+        }
+        for (u64 i = 0; i < src.count; i++) {
+            if (!Pathspec_Match(ps, src.v[i].path)) continue;
+            FileRef *ix = FileList_Find(r->index, src.v[i].path);
+            if (ix && File_Same(ix, &src.v[i])) continue;
+            FileRef e = src.v[i];
+            e.mtime_ns = 0;
+            Index_Put(r, e);
+        }
+    }
+    if (to_work) {
+        FileRef **writes = PushArrayNoZero(arena, FileRef*, src.count + 1);
+        u64 nw = 0;
+        for (u64 i = 0; i < src.count; i++) {
+            if (!Pathspec_Match(ps, src.v[i].path)) continue;
+            FileRef *w = FileList_Find(ws.work, src.v[i].path);
+            if (!(w && File_Same(w, &src.v[i]))) writes[nw++] = &src.v[i];
+        }
+        if (source) {
+            for (u64 i = 0; i < ws.work.count; i++) {
+                if (Pathspec_Match(ps, ws.work.v[i].path) && !FileList_Find(src, ws.work.v[i].path)) Worktree_Remove(r, ws.work.v[i].path);
+            }
+        }
+        Worktree_Write(r, writes, nw);
+        /* where the index has exactly what was written, take the new stat */
+        for (u64 i = 0; i < nw; i++) {
+            FileRef *ix = FileList_Find(r->index, writes[i]->path);
+            if (ix && File_Same(ix, writes[i])) { ix->size = writes[i]->size; ix->mtime_ns = writes[i]->mtime_ns; r->index_dirty = b_true; }
+        }
+    }
+    Index_Save(r);
+    return 0;
+}
+

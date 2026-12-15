@@ -10,17 +10,40 @@
 #include "../os/os.h"
 
 /*
- * Data model (git's DAG, with files split into chunks):
+ * gyt: git's model and interface, for repositories full of big binary files.
  *
- *   ref -> Commit -> Tree -> { Tree | Manifest } ; Manifest -> [Chunk]
+ * Data model (git's DAG, with files split into content-defined chunks):
+ *
+ *   ref -> Commit -> Tree -> { Tree | Manifest } ; Manifest -> [Node] -> [Chunk]
  *
  * Every object is stored once under .gyt/objects/ab/cdef..., keyed by
- * SHA-256(kind_byte || payload). Manifests/trees/commits are line-based
- * text so they're inspectable with `gyt cat`.
+ * SHA-256(kind_byte || payload). Manifests, trees and commits are text
+ * (`gyt cat-file -p` shows them); chunk-tree nodes are binary.
  *
- * Memory: a command runs on one permanent arena (repo->arena) and per-file
- * scratch. Nothing is freed individually; the process exits.
+ * Modules, lowest first (each section below names its file):
+ *
+ *   gyt_store     objects on disk, codecs, chunk-tree manifests
+ *   gyt_chunk     chunking a buffer (two-phase on all threads when possible)
+ *   gyt_repo      init/open, refs, revisions, ancestry, hashing pipeline, trees
+ *   gyt_config    git-style config files, identities
+ *   gyt_index     paths, pathspecs, ignore + attribute rules, index, worktree scan
+ *   gyt_worktree  writing files, moving to another tree, restoring paths
+ *   gyt_diff      changes between file lists, text diff, binary change report
+ *   gyt_status    status computation and printing
+ *   gyt_out       buffered/colored output, formatting helpers, pager
+ *   commands      gyt_stage (add rm mv commit restore reset), gyt_branch
+ *                 (checkout switch branch tag merge), gyt_inspect (init config
+ *                 log show and plumbing), gyt_diff (diff), gyt_extras (stats
+ *                 chunk sysinfo)
+ *
+ * Memory: a command runs on one arena (repo->arena) plus per-thread scratch.
+ * Nothing is freed individually; the process exits. Lazily built caches
+ * (ignore/attribute rules, index growth) live on repo->arena, so never open
+ * an ArenaTemp on it: batch-scoped work goes on scratch.
  */
+
+/* ------------------------------------------------------------------ */
+/* objects */
 
 typedef enum {
     Obj_Chunk    = 'C',
@@ -88,6 +111,19 @@ typedef struct {
     String8 message;
 } Commit;
 
+/* Whole-file content hash, independent of chunking:
+ *   H("gyt-content-1" || u64le size || H(block0) || H(block1) || ...)
+ * over 1 MiB blocks, so one huge file still hashes on every core. */
+#define CONTENT_BLOCK MB(1)
+typedef struct {
+    HashCtx outer;
+    HashCtx block;
+    u64     in_block;
+} ContentCtx;
+
+/* ------------------------------------------------------------------ */
+/* files and the repository */
+
 /* a file as seen in a flattened tree, the index, or the working directory */
 typedef struct {
     String8 path;          /* repo-relative, '/'-separated */
@@ -100,51 +136,38 @@ typedef struct {
     b32     ignored;       /* working dir: untracked and ignored */
 } FileRef;
 
-typedef struct { FileRef *v; u64 count; } FileList;
+typedef struct { FileRef *v; u64 count; } FileList;   /* sorted by path */
 
 typedef struct {
-    u64 files_hashed;      /* files we had to read (stat cache misses) */
-    u64 chunks_new;
-    u64 bytes_new;         /* stored payload bytes added */
-    u64 bytes_seen;        /* logical bytes chunked */
-    u64 objects_new;
+    u64 chunks_new;        /* chunk objects written */
+    u64 objects_new;       /* objects of any kind written */
 } SnapStats;
-
-
-/* Whole-file content hash, independent of chunking:
- *   H("gyt-content-1" || u64le size || H(block0) || H(block1) || ...)
- * over 1 MiB blocks, so one huge file still hashes on every core. */
-#define CONTENT_BLOCK MB(1)
-typedef struct {
-    HashCtx outer;
-    HashCtx block;
-    u64     in_block;
-} ContentCtx;
-
-void ContentBegin(ContentCtx *c, u64 size);
-void ContentUpdate(ContentCtx *c, String8 data);
-Hash ContentEnd(ContentCtx *c);
-Hash ContentFromBlocks(u64 size, Hash *blocks, u64 count);
 
 typedef struct {
     Arena     *arena;
     String8    root;       /* working tree */
     String8    dir;        /* root/.gyt */
-    Chunker    chunker;    /* for new manifests (GYT_CHUNKER) */
+    String8    prefix;     /* cwd relative to root ("" at the root) */
+
+    Chunker    chunker;    /* default for new manifests (GYT_CHUNKER) */
     String8    cdc_id;     /* chunker.id */
     u64        whole_max;  /* files <= this are a single chunk */
-    String8    prefix;     /* cwd relative to root ("" at the root) */
-    FileList   index;      /* the staging area, sorted by path */
+
+    FileList   index;      /* the staging area */
+    u64        index_cap;
     b32        index_loaded, index_dirty;
-    b32        dry_store;  /* Store_Put computes ids but writes nothing (hash-object) */
-    b32        no_stat_cache; /* GYT_NO_CACHE: re-hash tracked files instead of trusting stat info */
-    struct RuleCache *rules;
+    struct RuleCache *rules;   /* ignore/attribute files, parsed on demand */
+
+    /* machine profile */
     u32        threads;    /* worker threads for CPU work (hashing) */
     u32        io_threads; /* worker threads that write files */
     u64        batch_bytes;/* max bytes mapped/in flight per batch */
     OS_SysInfo sys;
     OS_StorageKind storage;
-    SnapStats  stats;      /* updated atomically */
+
+    b32        dry_store;     /* Store_Put computes ids but writes nothing (hash-object) */
+    b32        no_stat_cache; /* GYT_NO_CACHE: re-hash tracked files instead of trusting stat info */
+    SnapStats  stats;         /* updated atomically */
 } Repo;
 
 typedef struct {
@@ -154,7 +177,144 @@ typedef struct {
     Hash    commit;
 } Head;
 
-/* ---- output (gyt_out.c) ---- */
+typedef struct {
+    String8 *v;            /* repo-relative; may contain glob characters */
+    String8 *orig;         /* as the user typed it, for messages */
+    b32     *used;
+    u32      count;        /* 0 = everything */
+} Pathspec;
+
+/* ------------------------------------------------------------------ */
+/* store (gyt_store.c) */
+
+Hash     Store_Put(Repo *r, ObjKind kind, String8 payload);       /* thread-safe */
+String8  Store_Get(Arena *arena, Repo *r, Hash id, ObjKind *out_kind); /* dies if missing/corrupt */
+String8  Store_GetKind(Arena *arena, Repo *r, Hash id, ObjKind want);
+b32      Store_Exists(Repo *r, Hash id);
+String8  Store_ObjPath(Arena *arena, Repo *r, Hash id);
+Hash     Store_ChunkId(String8 data);                            /* id a chunk with these bytes has */
+
+String8  Manifest_Encode(Arena *arena, Manifest *m);
+Manifest Manifest_Decode(Arena *arena, String8 s);
+String8  Tree_Encode(Arena *arena, Tree *t);
+Tree     Tree_Decode(Arena *arena, String8 s);
+String8  Commit_Encode(Arena *arena, Commit *c);
+Commit   Commit_Decode(Arena *arena, String8 s);
+String8  Ident_Format(Arena *arena, Ident id);                   /* "Name <email> 123 +0100" */
+
+Manifest Repo_ReadManifest(Arena *arena, Repo *r, Hash id);   /* expands the tree */
+Hash     Repo_PutManifest(Repo *r, Manifest *m);               /* builds the tree; uses chunks */
+Tree     Repo_ReadTree(Arena *arena, Repo *r, Hash id);
+Commit   Repo_ReadCommit(Arena *arena, Repo *r, Hash id);
+
+void     ContentBegin(ContentCtx *c, u64 size);
+void     ContentUpdate(ContentCtx *c, String8 data);
+Hash     ContentEnd(ContentCtx *c);
+Hash     ContentFromBlocks(u64 size, Hash *blocks, u64 count);
+
+/* ------------------------------------------------------------------ */
+/* chunking a buffer (gyt_chunk.c) */
+
+typedef struct { u32 *v; u64 count; } ChunkLens;
+ChunkLens ChunkBuffer(Arena *arena, Chunker const *c, String8 data, u32 threads);
+
+/* ------------------------------------------------------------------ */
+/* repository: init/open, refs, revisions, ancestry, trees (gyt_repo.c) */
+
+void     Repo_Init(Arena *arena, String8 path, String8 branch);   /* safe to rerun, like git init */
+Repo    *Repo_Open(Arena *arena);            /* discovers .gyt upward from cwd; dies if none */
+Repo    *Repo_TryOpen(Arena *arena);         /* 0 if not in a repository */
+void     Repo_SetupParams(Repo *r);          /* chunker and machine profile; for tests */
+
+Head     Repo_Head(Repo *r);
+void     Repo_SetHeadBranch(Repo *r, String8 name);
+void     Repo_SetHeadDetached(Repo *r, Hash id);
+b32      Repo_ValidRefName(String8 name);
+String8List Repo_Refs(Arena *arena, Repo *r, String8 kind);   /* "heads" or "tags": short names, sorted */
+b32      Repo_ReadRef(Repo *r, String8 full, Hash *out);     /* e.g. "refs/tags/v1" */
+void     Repo_WriteRef(Repo *r, String8 full, Hash id);
+b32      Repo_DeleteRef(Repo *r, String8 full);
+b32      Repo_ReadBranch(Repo *r, String8 name, Hash *out);  /* refs/heads/<name> */
+void     Repo_WriteBranch(Repo *r, String8 name, Hash id);
+
+b32      Repo_TryResolve(Repo *r, String8 rev, Hash *out);   /* HEAD, @, refs, hex prefix, ~N, ^N */
+Hash     Repo_Resolve(Repo *r, String8 rev);                 /* dies like git if not found */
+b32      Repo_IsAncestor(Repo *r, Hash ancestor, Hash of);
+b32      Repo_MergeBase(Repo *r, Hash a, Hash b, Hash *out);
+
+void     Repo_HashFiles(Repo *r, FileRef **files, u64 count, b32 store); /* fill content (+ manifest if store) */
+FileList Repo_FlattenTree(Repo *r, Hash tree);
+FileList Repo_CommitFiles(Repo *r, Hash commit);             /* flattened tree of a commit */
+Hash     Repo_BuildTree(Repo *r, FileList files);
+FileRef *FileList_Find(FileList l, String8 path);
+
+/* ------------------------------------------------------------------ */
+/* config (gyt_config.c) */
+
+void     Config_AddOverride(Arena *arena, String8 kv);       /* -c key=value */
+String8  Config_GlobalPath(Arena *arena);
+b32      Config_Get(Arena *arena, Repo *r, String8 key, String8 *out);   /* r may be 0 */
+String8  Config_GetOr(Arena *arena, Repo *r, String8 key, String8 def);
+b32      Config_Bool(Arena *arena, Repo *r, String8 key, b32 def);
+b32      Config_Set(Arena *arena, String8 path, String8 key, String8 value); /* value.str == 0: unset */
+String8List Config_List(Arena *arena, Repo *r, b32 global_only, b32 local_only);
+Ident    Config_Ident(Arena *arena, Repo *r, b32 committer); /* dies like git if unknown */
+
+/* ------------------------------------------------------------------ */
+/* paths, pathspecs, ignore and attribute rules, index, scan (gyt_index.c) */
+
+String8  Repo_UserPath(Arena *arena, Repo *r, String8 user);  /* cwd-relative -> repo-relative */
+String8  Repo_RootPath(Arena *arena, Repo *r, String8 path);  /* root-relative, normalized */
+String8  Repo_ShowPath(Arena *arena, Repo *r, String8 path);  /* repo-relative -> cwd-relative */
+String8  Path_Quote(Arena *arena, String8 path);              /* git's C-style quoting when needed */
+String8  Path_QuoteEx(Arena *arena, String8 path, b32 quote_space);
+String8  Path_Show(Arena *arena, Repo *r, String8 path);      /* cwd-relative and quoted, for messages */
+b32      Glob_Match(String8 pattern, String8 text, b32 pathname); /* wildmatch: *, ?, [..], ** */
+
+Pathspec Pathspec_Make(Arena *arena, Repo *r, String8 *args, u32 n);
+b32      Pathspec_Match(Pathspec *ps, String8 path);          /* marks the matching spec used */
+b32      Pathspec_MayMatchUnder(Pathspec *ps, String8 dir);   /* could something under dir match */
+void     Pathspec_RequireUsed(Pathspec *ps, b32 fatal);       /* fail like git if a spec matched nothing */
+
+b32      Ignore_Check(Repo *r, String8 path, b32 is_dir);     /* .gitignore/.gytignore, exclude files */
+
+typedef enum { Attr_Unspecified, Attr_Set, Attr_Unset, Attr_Value } AttrState;
+typedef struct { AttrState state; String8 value; } AttrValue;
+AttrValue Attr_Get(Repo *r, String8 path, String8 name);     /* .gitattributes/.gytattributes */
+Chunker  Repo_ChunkerFor(Repo *r, String8 path);             /* default or gyt-chunker/gyt-chunk-size attrs */
+
+void     Index_Load(Repo *r);
+void     Index_Save(Repo *r);                                  /* if dirty */
+void     Index_Put(Repo *r, FileRef f);                        /* add or replace */
+void     Index_Remove(Repo *r, String8 path);
+b32      FileList_HasPrefix(FileList l, String8 dir_slash);    /* any path starting with "dir/" */
+FileList FileList_Tracked(Arena *arena, FileList work);       /* the tracked files of a scan */
+
+typedef struct {
+    b32       include_ignored;    /* also list untracked ignored files */
+    b32       untracked;          /* list untracked files at all */
+    Pathspec *ps;                 /* limit to these paths (0 = all) */
+} ScanOpts;
+FileList Repo_ScanWorktree(Repo *r, ScanOpts opts);           /* stat only; content from index if clean */
+
+/* HEAD tree, index and working tree, with tracked files hashed where stat
+ * says they may have changed (and the index refreshed when they hadn't) */
+typedef struct { FileList head, index, work; b32 has_head; } WorkState;
+WorkState Repo_State(Repo *r, ScanOpts opts);
+
+/* ------------------------------------------------------------------ */
+/* working tree engines (gyt_worktree.c) */
+
+typedef enum { Move_Checkout, Move_Merge } MoveVerb;          /* only changes the messages */
+void     Worktree_Write(Repo *r, FileRef **files, u64 count);  /* materialize, sets mtime_ns */
+void     Worktree_Remove(Repo *r, String8 path);              /* delete file, prune empty dirs */
+b32      Worktree_MoveTo(Repo *r, WorkState *ws, FileList target, b32 force, MoveVerb verb);
+i32      Worktree_RestorePaths(Repo *r, Pathspec *ps, FileList *source, b32 to_index, b32 to_work);
+String8 *FileList_UnionPaths(Arena *arena, FileList a, FileList b, FileList c, u64 *out_n);
+
+/* ------------------------------------------------------------------ */
+/* output (gyt_out.c) */
+
 typedef struct { Arena *arena; String8List list; b32 color, utf8; } Out;
 Out         Out_Make(Arena *arena, Repo *r);         /* r may be 0 */
 void        Out_Flush(Out *o);
@@ -175,42 +335,10 @@ String8 Fmt_Bytes(Arena *arena, u64 n);
 String8 Fmt_Date(Arena *arena, i64 unix_time, i32 tz_minutes);  /* git's default format */
 String8 Hash_Short(Arena *arena, Hash h);                     /* 7 hex digits, like git */
 String8 Message_Subject(String8 msg);
+b32     Arg_Is(String8 arg, char const *s);
 
-/* ---- pathspecs (gyt_index.c) ---- */
-typedef struct {
-    String8 *v;            /* repo-relative; may contain glob characters */
-    String8 *orig;         /* as the user typed it, for messages */
-    b32     *used;
-    u32      count;        /* 0 = everything */
-} Pathspec;
-
-/* ---- store (gyt_store.c) ---- */
-b32      Store_Has(Repo *r, ObjKind kind, String8 payload, Hash *out_id);
-Hash     Store_Put(Repo *r, ObjKind kind, String8 payload);
-String8  Store_Get(Arena *arena, Repo *r, Hash id, ObjKind *out_kind); /* dies if missing/corrupt */
-String8  Store_GetKind(Arena *arena, Repo *r, Hash id, ObjKind want);
-b32      Store_Exists(Repo *r, Hash id);
-String8  Store_ObjPath(Arena *arena, Repo *r, Hash id);
-
-String8  Manifest_Encode(Arena *arena, Manifest *m);
-Manifest Manifest_Decode(Arena *arena, String8 s);
-String8  Tree_Encode(Arena *arena, Tree *t);
-Tree     Tree_Decode(Arena *arena, String8 s);
-String8  Commit_Encode(Arena *arena, Commit *c);
-Commit   Commit_Decode(Arena *arena, String8 s);
-
-Manifest Repo_ReadManifest(Arena *arena, Repo *r, Hash id);   /* expands the tree */
-Hash     Repo_PutManifest(Repo *r, Manifest *m);               /* builds the tree; uses chunks */
-Tree     Repo_ReadTree(Arena *arena, Repo *r, Hash id);
-Commit   Repo_ReadCommit(Arena *arena, Repo *r, Hash id);
-
-Hash     Store_ChunkId(String8 data);         /* id a chunk with these bytes has */
-
-/* ---- chunking a buffer (gyt_chunk.c) ---- */
-typedef struct { u32 *v; u64 count; } ChunkLens;
-ChunkLens ChunkBuffer(Arena *arena, Chunker const *c, String8 data, u32 threads);
-
-/* ---- diff (gyt_diff.c) ---- */
+/* ------------------------------------------------------------------ */
+/* diff (gyt_diff.c) */
 
 /* one side of a file diff: bytes in memory/mapped, or a stored manifest */
 typedef struct {
@@ -240,17 +368,19 @@ Blob    Blob_FromManifest(Arena *arena, Repo *r, Hash manifest);
 String8 Blob_Read(Arena *arena, Repo *r, Blob *b, u64 lo, u64 hi);
 BinDiff BinDiff_Compute(Arena *arena, Repo *r, Blob *a, Blob *b);
 
-/* changes between two file lists (sorted by path); renames are exact
- * (same content, non-empty), like git's first rename pass */
+/* changes between two file lists; renames are exact (same content,
+ * non-empty), like git's first rename pass */
 typedef enum { Ch_Add = 'A', Ch_Mod = 'M', Ch_Del = 'D', Ch_Ren = 'R' } ChKind;
 typedef struct { ChKind kind; FileRef *a, *b; } Change;   /* a: old side, b: new side */
 typedef struct { Change *v; u64 count; } Changes;
 Changes Changes_Compute(Arena *arena, FileList a, FileList b, b32 renames, Pathspec *ps);
 b32     File_Same(FileRef *a, FileRef *b);                 /* content and mode */
+b32     File_SameOpt(FileRef *a, FileRef *b);              /* same, or both absent */
 String8 Change_Path(Change *c);                            /* new path, or old for deletions */
 
 typedef struct {
-    b32 patch, stat, name_only, name_status, hex, summary;
+    b32 patch, stat, name_only, name_status, hex;
+    b32 force_binary;      /* binary report even for text (--summary) */
     b32 a_work, b_work;    /* side's bytes come from the working tree (else the store) */
 } DiffOpts;
 typedef struct { u64 files, ins, del; } DiffTotals;
@@ -258,85 +388,23 @@ void       Diff_Render(Out *o, Repo *r, Changes ch, DiffOpts *opts);
 DiffTotals Diff_Totals(Arena *arena, Repo *r, Changes ch, DiffOpts *opts);   /* text lines; binary counts 0 */
 String8    Diff_TotalsLine(Arena *arena, DiffTotals t);                     /* " 2 files changed, ..." */
 
-/* ---- config (gyt_config.c) ---- */
-void     Config_AddOverride(Arena *arena, String8 kv);       /* -c key=value */
-String8  Config_GlobalPath(Arena *arena);
-b32      Config_Get(Arena *arena, Repo *r, String8 key, String8 *out);   /* r may be 0 */
-String8  Config_GetOr(Arena *arena, Repo *r, String8 key, String8 def);
-b32      Config_Bool(Arena *arena, Repo *r, String8 key, b32 def);
-b32      Config_Set(Arena *arena, String8 path, String8 key, String8 value); /* value.str == 0: unset */
-String8List Config_List(Arena *arena, Repo *r, b32 global_only, b32 local_only);
-Ident    Config_Ident(Arena *arena, Repo *r, b32 committer);
-
-/* ---- paths, pathspecs, ignore and attribute rules, index (gyt_index.c) ---- */
-String8  Repo_UserPath(Arena *arena, Repo *r, String8 user);  /* cwd-relative -> repo-relative */
-String8  Repo_ShowPath(Arena *arena, Repo *r, String8 path);  /* repo-relative -> cwd-relative */
-String8  Path_Quote(Arena *arena, String8 path);              /* git's C-style quoting when needed */
-String8  Path_QuoteEx(Arena *arena, String8 path, b32 quote_space);
-b32      Glob_Match(String8 pattern, String8 text, b32 pathname); /* wildmatch: *, ?, [..], ** */
-
-Pathspec Pathspec_Make(Arena *arena, Repo *r, String8 *args, u32 n);
-b32      Pathspec_Match(Pathspec *ps, String8 path);          /* marks the matching spec used */
-b32      Pathspec_MayMatchUnder(Pathspec *ps, String8 dir);   /* could something under dir match */
-
-b32      Ignore_Check(Repo *r, String8 path, b32 is_dir);     /* .gitignore/.gytignore, exclude files */
-
-typedef enum { Attr_Unspecified, Attr_Set, Attr_Unset, Attr_Value } AttrState;
-typedef struct { AttrState state; String8 value; } AttrValue;
-AttrValue Attr_Get(Repo *r, String8 path, String8 name);     /* .gitattributes/.gytattributes */
-Chunker  Repo_ChunkerFor(Repo *r, String8 path);             /* default or gyt-chunker/gyt-chunk-size attrs */
-
-void     Index_Load(Repo *r);
-void     Index_Save(Repo *r);                                  /* if dirty */
-void     Index_Put(Repo *r, FileRef f);                        /* add or replace */
-void     Index_Remove(Repo *r, String8 path);
-b32      FileList_HasPrefix(FileList l, String8 dir_slash);    /* any path starting with "dir/" */
+/* ------------------------------------------------------------------ */
+/* status (gyt_status.c) */
 
 typedef struct {
-    b32       include_ignored;    /* also list untracked ignored files */
-    b32       untracked;          /* list untracked files at all */
-    Pathspec *ps;                 /* limit to these paths (0 = all) */
-} ScanOpts;
-FileList Repo_ScanWorktree(Repo *r, ScanOpts opts);           /* stat only; content from index if clean */
-void     Repo_HashFiles(Repo *r, FileRef **files, u64 count, b32 store); /* fill content (+ manifest if store) */
+    Changes  staged, unstaged;
+    String8 *untracked;      /* display paths (collapsed dirs end in '/') */
+    u64      untracked_count;
+} Status;
+Status   Status_Compute(Arena *arena, WorkState *ws, Pathspec *ps, b32 all_untracked);
+void     Status_PrintLong(Out *o, Repo *r, Head h, Status *st, b32 for_commit);
+void     Status_PrintLocalChanges(Arena *arena, Repo *r);    /* "M\tpath" after a switch */
 
-/* HEAD tree, index and working tree, with tracked files hashed where stat
- * says they may have changed (and the index refreshed when they hadn't) */
-typedef struct { FileList head, index, work; b32 has_head; } WorkState;
-WorkState Repo_State(Repo *r, ScanOpts opts);
+/* ------------------------------------------------------------------ */
+/* commands */
 
-/* ---- repo (gyt_repo.c) ---- */
-void     Repo_Init(Arena *arena, String8 path, String8 branch);
-Repo    *Repo_Open(Arena *arena);            /* discovers .gyt upward from cwd; dies if none */
-Repo    *Repo_TryOpen(Arena *arena);         /* 0 if not in a repository */
+String8  Message_Clean(Arena *arena, String8 msg, b32 strip_comments);   /* gyt_stage.c */
 
-Head     Repo_Head(Repo *r);
-b32      Repo_ReadBranch(Repo *r, String8 name, Hash *out);
-void     Repo_WriteBranch(Repo *r, String8 name, Hash id);
-void     Repo_SetHeadBranch(Repo *r, String8 name);
-void     Repo_SetHeadDetached(Repo *r, Hash id);
-b32      Repo_ValidRefName(String8 name);
-String8List Repo_Refs(Arena *arena, Repo *r, String8 kind);   /* "heads" or "tags": short names, sorted */
-b32      Repo_ReadRef(Repo *r, String8 full, Hash *out);     /* e.g. "refs/tags/v1" */
-void     Repo_WriteRef(Repo *r, String8 full, Hash id);
-b32      Repo_DeleteRef(Repo *r, String8 full);
-b32      Repo_TryResolve(Repo *r, String8 rev, Hash *out);   /* revision syntax, see gyt_repo.c */
-Hash     Repo_Resolve(Repo *r, String8 rev);                 /* dies like git if not found */
-b32      Repo_IsAncestor(Repo *r, Hash ancestor, Hash of);
-b32      Repo_MergeBase(Repo *r, Hash a, Hash b, Hash *out);
-
-FileList Repo_FlattenTree(Repo *r, Hash tree);
-FileList Repo_CommitFiles(Repo *r, Hash commit);             /* flattened tree of a commit */
-Hash     Repo_BuildTree(Repo *r, FileList files);
-FileRef *FileList_Find(FileList l, String8 path);
-void     Repo_SetupParams(Repo *r);           /* chunker params etc.; for tests */
-String8  Ident_Format(Arena *arena, Ident id);              /* "Name <email> 123 +0100" */
-
-/* ---- working tree updates (gyt_cmd.c) ---- */
-void     Worktree_Write(Repo *r, FileRef **files, u64 count);  /* materialize, sets mtime_ns */
-void     Worktree_Remove(Repo *r, String8 path);              /* delete file, prune empty dirs */
-
-/* ---- commands ---- */
 typedef i32 CmdFn(Arena *arena, String8 *args, u32 count);
 CmdFn Cmd_Init, Cmd_Add, Cmd_Rm, Cmd_Mv, Cmd_Commit, Cmd_Status, Cmd_Restore, Cmd_Reset,
       Cmd_Checkout, Cmd_Switch, Cmd_Branch, Cmd_Tag, Cmd_Log, Cmd_Show, Cmd_Diff, Cmd_Merge,

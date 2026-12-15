@@ -76,6 +76,15 @@ typedef void OS_ThreadFn(void *ctx);
 void    OS_ParallelRun(u32 count, OS_ThreadFn *fn, void *ctx);
 u32     OS_CoreCount(void);
 
+/* CPU features for picking hardware backends (detection is OS-specific on ARM) */
+typedef enum {
+    OS_Cpu_X86_SSE41,
+    OS_Cpu_X86_SHA,       /* SHA-NI */
+    OS_Cpu_X86_AVX2,      /* includes the OS saving YMM state */
+    OS_Cpu_ARM_SHA2,
+} OS_CpuFeature;
+b32 OS_CpuHas(OS_CpuFeature f);
+
 /* what the machine looks like, for choosing threads and batch sizes */
 typedef struct {
     u32         cores;          /* usable (affinity), not just installed */

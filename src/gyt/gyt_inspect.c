@@ -6,12 +6,6 @@
  * hash-object, check-ignore, check-attr.
  */
 
-internal b32 is_opt(String8 a, char const *s) { return Str8Match(a, Str8C(s)); }
-
-internal String8 show_path(Arena *arena, Repo *r, String8 path) {
-    return Path_Quote(arena, Repo_ShowPath(arena, r, path));
-}
-
 /* ------------------------------------------------------------------ */
 /* init */
 
@@ -20,9 +14,9 @@ i32 Cmd_Init(Arena *arena, String8 *args, u32 count) {
     b32 quiet = b_false;
     for (u32 i = 0; i < count; i++) {
         String8 a = args[i];
-        if ((is_opt(a, "-b") || is_opt(a, "--initial-branch")) && i + 1 < count) branch = args[++i];
+        if ((Arg_Is(a, "-b") || Arg_Is(a, "--initial-branch")) && i + 1 < count) branch = args[++i];
         else if (Str8HasPrefix(a, Str8Lit("--initial-branch="))) branch = Str8Skip(a, 17);
-        else if (is_opt(a, "-q") || is_opt(a, "--quiet")) quiet = b_true;
+        else if (Arg_Is(a, "-q") || Arg_Is(a, "--quiet")) quiet = b_true;
         else if (a.size && a.str[0] == '-') OS_DieF("unknown option '%.*s'", Str8Expand(a));
         else dir = a;
     }
@@ -46,19 +40,19 @@ i32 Cmd_Config(Arena *arena, String8 *args, u32 count) {
     u32 npos = 0;
     for (u32 i = 0; i < count; i++) {
         String8 a = args[i];
-        if (is_opt(a, "--global")) use_global = b_true;
-        else if (is_opt(a, "--local")) local = b_true;
-        else if (is_opt(a, "-l") || is_opt(a, "--list")) list = b_true;
-        else if (is_opt(a, "--unset")) unset = b_true;
-        else if (is_opt(a, "--get")) get = b_true;
+        if (Arg_Is(a, "--global")) use_global = b_true;
+        else if (Arg_Is(a, "--local")) local = b_true;
+        else if (Arg_Is(a, "-l") || Arg_Is(a, "--list")) list = b_true;
+        else if (Arg_Is(a, "--unset")) unset = b_true;
+        else if (Arg_Is(a, "--get")) get = b_true;
         else if (a.size && a.str[0] == '-') OS_DieF("unknown option '%.*s'", Str8Expand(a));
         else pos[npos++] = a;
     }
     /* newer subcommand syntax: config get|set|unset|list */
-    if (npos && (is_opt(pos[0], "get") || is_opt(pos[0], "set") || is_opt(pos[0], "unset") || is_opt(pos[0], "list"))) {
-        if (is_opt(pos[0], "list")) list = b_true;
-        if (is_opt(pos[0], "unset")) unset = b_true;
-        if (is_opt(pos[0], "get")) get = b_true;
+    if (npos && (Arg_Is(pos[0], "get") || Arg_Is(pos[0], "set") || Arg_Is(pos[0], "unset") || Arg_Is(pos[0], "list"))) {
+        if (Arg_Is(pos[0], "list")) list = b_true;
+        if (Arg_Is(pos[0], "unset")) unset = b_true;
+        if (Arg_Is(pos[0], "get")) get = b_true;
         pos++; npos--;
     }
     Repo *r = Repo_TryOpen(arena);
@@ -223,21 +217,21 @@ i32 Cmd_Log(Arena *arena, String8 *args, u32 count) {
     u32 nrevs = 0, first_path = count;
     for (u32 i = 0; i < count; i++) {
         String8 a = args[i];
-        if (is_opt(a, "--")) { first_path = i + 1; break; }
-        if ((is_opt(a, "-n") || is_opt(a, "--max-count")) && i + 1 < count) limit = Str8ToU64(args[++i], 10);
+        if (Arg_Is(a, "--")) { first_path = i + 1; break; }
+        if ((Arg_Is(a, "-n") || Arg_Is(a, "--max-count")) && i + 1 < count) limit = Str8ToU64(args[++i], 10);
         else if (Str8HasPrefix(a, Str8Lit("--max-count="))) limit = Str8ToU64(Str8Skip(a, 12), 10);
         else if (a.size > 1 && a.str[0] == '-' && a.str[1] >= '0' && a.str[1] <= '9') limit = Str8ToU64(Str8Skip(a, 1), 10);
         else if (Str8HasPrefix(a, Str8Lit("-n")) && a.size > 2) limit = Str8ToU64(Str8Skip(a, 2), 10);
-        else if (is_opt(a, "--oneline")) { f.oneline = b_true; if (!deco_set) f.decorate = OS_IsTerminal(OS_STDOUT); }
-        else if (is_opt(a, "--stat")) f.stat = b_true;
-        else if (is_opt(a, "--name-only")) f.name_only = b_true;
-        else if (is_opt(a, "--name-status")) f.name_status = b_true;
-        else if (is_opt(a, "-p") || is_opt(a, "--patch")) f.patch = b_true;
-        else if (is_opt(a, "--all")) all = b_true;
-        else if (is_opt(a, "--first-parent")) first_parent = b_true;
-        else if (is_opt(a, "--reverse")) reverse = b_true;
-        else if (is_opt(a, "--decorate")) { f.decorate = b_true; deco_set = b_true; }
-        else if (is_opt(a, "--no-decorate")) { f.decorate = b_false; deco_set = b_true; }
+        else if (Arg_Is(a, "--oneline")) { f.oneline = b_true; if (!deco_set) f.decorate = OS_IsTerminal(OS_STDOUT); }
+        else if (Arg_Is(a, "--stat")) f.stat = b_true;
+        else if (Arg_Is(a, "--name-only")) f.name_only = b_true;
+        else if (Arg_Is(a, "--name-status")) f.name_status = b_true;
+        else if (Arg_Is(a, "-p") || Arg_Is(a, "--patch")) f.patch = b_true;
+        else if (Arg_Is(a, "--all")) all = b_true;
+        else if (Arg_Is(a, "--first-parent")) first_parent = b_true;
+        else if (Arg_Is(a, "--reverse")) reverse = b_true;
+        else if (Arg_Is(a, "--decorate")) { f.decorate = b_true; deco_set = b_true; }
+        else if (Arg_Is(a, "--no-decorate")) { f.decorate = b_false; deco_set = b_true; }
         else if (a.size && a.str[0] == '-') OS_DieF("unrecognized argument: %.*s", Str8Expand(a));
         else revs[nrevs++] = a;
     }
@@ -322,10 +316,8 @@ internal b32 lookup_rev_path(Arena *arena, Repo *r, String8 spec, FileRef *out) 
     if (!rev.size) { Index_Load(r); files = r->index; }       /* ":path" = the index */
     else files = Repo_CommitFiles(r, Repo_Resolve(r, rev));
     /* like git: relative to the root, unless it starts with ./ or ../ */
-    String8 saved = r->prefix;
-    if (!Str8HasPrefix(path, Str8Lit("./")) && !Str8HasPrefix(path, Str8Lit("../"))) r->prefix = Str8Lit("");
-    String8 rel = Repo_UserPath(arena, r, path);
-    r->prefix = saved;
+    b32 cwd_relative = Str8HasPrefix(path, Str8Lit("./")) || Str8HasPrefix(path, Str8Lit("../"));
+    String8 rel = cwd_relative ? Repo_UserPath(arena, r, path) : Repo_RootPath(arena, r, path);
     FileRef *f = FileList_Find(files, rel);
     if (!f) OS_DieF("path '%.*s' does not exist in '%.*s'", Str8Expand(path), Str8Expand(rev.size ? rev : Str8Lit("the index")));
     *out = *f;
@@ -349,12 +341,12 @@ i32 Cmd_Show(Arena *arena, String8 *args, u32 count) {
     b32 deco_set = b_false;
     for (u32 i = 0; i < count; i++) {
         String8 a = args[i];
-        if (is_opt(a, "--stat")) { f.stat = b_true; f.patch = b_false; }
-        else if (is_opt(a, "--name-only")) { f.name_only = b_true; f.patch = b_false; }
-        else if (is_opt(a, "--name-status")) { f.name_status = b_true; f.patch = b_false; }
-        else if (is_opt(a, "-s") || is_opt(a, "--no-patch")) f.patch = b_false;
-        else if (is_opt(a, "--oneline")) f.oneline = b_true;
-        else if (is_opt(a, "--decorate")) { f.decorate = b_true; deco_set = b_true; }
+        if (Arg_Is(a, "--stat")) { f.stat = b_true; f.patch = b_false; }
+        else if (Arg_Is(a, "--name-only")) { f.name_only = b_true; f.patch = b_false; }
+        else if (Arg_Is(a, "--name-status")) { f.name_status = b_true; f.patch = b_false; }
+        else if (Arg_Is(a, "-s") || Arg_Is(a, "--no-patch")) f.patch = b_false;
+        else if (Arg_Is(a, "--oneline")) f.oneline = b_true;
+        else if (Arg_Is(a, "--decorate")) { f.decorate = b_true; deco_set = b_true; }
         else if (a.size && a.str[0] == '-') OS_DieF("unrecognized argument: %.*s", Str8Expand(a));
         else revs[nrevs++] = a;
     }
@@ -384,17 +376,17 @@ i32 Cmd_RevParse(Arena *arena, String8 *args, u32 count) {
     Repo *r = Repo_TryOpen(arena);
     for (u32 i = 0; i < count; i++) {
         String8 a = args[i];
-        if (is_opt(a, "--is-inside-work-tree")) { OS_PrintF("%s\n", r ? "true" : "false"); if (!r) return 128; continue; }
+        if (Arg_Is(a, "--is-inside-work-tree")) { OS_PrintF("%s\n", r ? "true" : "false"); if (!r) return 128; continue; }
         if (!r) OS_Die(Str8Lit("not a gyt repository (or any of the parent directories): .gyt"));
-        if (is_opt(a, "--show-toplevel")) OS_PrintF("%.*s\n", Str8Expand(r->root));
-        else if (is_opt(a, "--git-dir") || is_opt(a, "--gyt-dir")) OS_PrintF("%.*s\n", Str8Expand(r->prefix.size ? r->dir : Str8Lit(".gyt")));
-        else if (is_opt(a, "--show-prefix")) OS_PrintF("%.*s%s\n", Str8Expand(r->prefix), r->prefix.size ? "/" : "");
-        else if (is_opt(a, "--show-cdup")) { String8 up = Repo_ShowPath(arena, r, Str8Lit("")); OS_PrintF("%.*s\n", Str8Expand(Str8Match(up, Str8Lit(".")) ? Str8Lit("") : Str8Cat2(arena, up, Str8Lit("/")))); }
-        else if (is_opt(a, "--abbrev-ref")) abbrev_ref = b_true;
-        else if (is_opt(a, "--symbolic-full-name")) abbrev_ref = b_false;
-        else if (is_opt(a, "--verify")) verify = b_true;
-        else if (is_opt(a, "-q") || is_opt(a, "--quiet")) quiet = b_true;
-        else if (is_opt(a, "--short")) short_len = 7;
+        if (Arg_Is(a, "--show-toplevel")) OS_PrintF("%.*s\n", Str8Expand(r->root));
+        else if (Arg_Is(a, "--git-dir") || Arg_Is(a, "--gyt-dir")) OS_PrintF("%.*s\n", Str8Expand(r->prefix.size ? r->dir : Str8Lit(".gyt")));
+        else if (Arg_Is(a, "--show-prefix")) OS_PrintF("%.*s%s\n", Str8Expand(r->prefix), r->prefix.size ? "/" : "");
+        else if (Arg_Is(a, "--show-cdup")) { String8 up = Repo_ShowPath(arena, r, Str8Lit("")); OS_PrintF("%.*s\n", Str8Expand(Str8Match(up, Str8Lit(".")) ? Str8Lit("") : Str8Cat2(arena, up, Str8Lit("/")))); }
+        else if (Arg_Is(a, "--abbrev-ref")) abbrev_ref = b_true;
+        else if (Arg_Is(a, "--symbolic-full-name")) abbrev_ref = b_false;
+        else if (Arg_Is(a, "--verify")) verify = b_true;
+        else if (Arg_Is(a, "-q") || Arg_Is(a, "--quiet")) quiet = b_true;
+        else if (Arg_Is(a, "--short")) short_len = 7;
         else if (Str8HasPrefix(a, Str8Lit("--short="))) short_len = (u32)Str8ToU64(Str8Skip(a, 8), 10);
         else if (a.size && a.str[0] == '-' && !Str8HasPrefix(a, Str8Lit("^"))) OS_DieF("unknown option '%.*s'", Str8Expand(a));
         else {
@@ -448,7 +440,7 @@ i32 Cmd_CatFile(Arena *arena, String8 *args, u32 count) {
     String8 spec = {0};
     for (u32 i = 0; i < count; i++) {
         String8 a = args[i];
-        if (is_opt(a, "-t") || is_opt(a, "-s") || is_opt(a, "-p") || is_opt(a, "-e")) mode = (char)a.str[1];
+        if (Arg_Is(a, "-t") || Arg_Is(a, "-s") || Arg_Is(a, "-p") || Arg_Is(a, "-e")) mode = (char)a.str[1];
         else if (a.size && a.str[0] == '-') OS_DieF("unknown option '%.*s'", Str8Expand(a));
         else spec = a;
     }
@@ -476,14 +468,14 @@ i32 Cmd_LsFiles(Arena *arena, String8 *args, u32 count) {
     u32 first_path = count;
     for (u32 i = 0; i < count; i++) {
         String8 a = args[i];
-        if (is_opt(a, "--")) { first_path = i + 1; break; }
-        if (is_opt(a, "-s") || is_opt(a, "--stage")) stage = b_true;
-        else if (is_opt(a, "-m") || is_opt(a, "--modified")) modified = b_true;
-        else if (is_opt(a, "-d") || is_opt(a, "--deleted")) deleted = b_true;
-        else if (is_opt(a, "-o") || is_opt(a, "--others")) others = b_true;
-        else if (is_opt(a, "-i") || is_opt(a, "--ignored")) ignored = b_true;
-        else if (is_opt(a, "-c") || is_opt(a, "--cached")) cached = b_true;
-        else if (is_opt(a, "--exclude-standard")) exclude_std = b_true;
+        if (Arg_Is(a, "--")) { first_path = i + 1; break; }
+        if (Arg_Is(a, "-s") || Arg_Is(a, "--stage")) stage = b_true;
+        else if (Arg_Is(a, "-m") || Arg_Is(a, "--modified")) modified = b_true;
+        else if (Arg_Is(a, "-d") || Arg_Is(a, "--deleted")) deleted = b_true;
+        else if (Arg_Is(a, "-o") || Arg_Is(a, "--others")) others = b_true;
+        else if (Arg_Is(a, "-i") || Arg_Is(a, "--ignored")) ignored = b_true;
+        else if (Arg_Is(a, "-c") || Arg_Is(a, "--cached")) cached = b_true;
+        else if (Arg_Is(a, "--exclude-standard")) exclude_std = b_true;
         else if (a.size && a.str[0] == '-') OS_DieF("unknown option '%.*s'", Str8Expand(a));
         else { first_path = i; break; }
     }
@@ -503,13 +495,13 @@ i32 Cmd_LsFiles(Arena *arena, String8 *args, u32 count) {
         b32 is_del = !w, is_mod = w && !File_Same(w, ix);
         if (!(cached || (modified && (is_mod || is_del)) || (deleted && is_del))) continue;
         if (stage) OutF(&o, "%s %.*s 0\t", ix->exec ? "100755" : "100644", Str8Expand(HashToHex(arena, ix->manifest)));
-        OutF(&o, "%.*s\n", Str8Expand(show_path(arena, r, ix->path)));
+        OutF(&o, "%.*s\n", Str8Expand(Path_Show(arena, r, ix->path)));
     }
     if (others) {
         for (u64 i = 0; i < ws.work.count; i++) {
             FileRef *w = &ws.work.v[i];
             if (w->tracked || (ignored ? !w->ignored : w->ignored)) continue;
-            OutF(&o, "%.*s\n", Str8Expand(show_path(arena, r, w->path)));
+            OutF(&o, "%.*s\n", Str8Expand(Path_Show(arena, r, w->path)));
         }
     }
     Out_Flush(&o);
@@ -522,10 +514,10 @@ i32 Cmd_LsTree(Arena *arena, String8 *args, u32 count) {
     u32 first_path = count;
     for (u32 i = 0; i < count; i++) {
         String8 a = args[i];
-        if (is_opt(a, "-r")) recursive = b_true;
-        else if (is_opt(a, "-t")) show_trees = b_true;
-        else if (is_opt(a, "-d")) dirs_only = b_true;
-        else if (is_opt(a, "--name-only") || is_opt(a, "--name-status")) name_only = b_true;
+        if (Arg_Is(a, "-r")) recursive = b_true;
+        else if (Arg_Is(a, "-t")) show_trees = b_true;
+        else if (Arg_Is(a, "-d")) dirs_only = b_true;
+        else if (Arg_Is(a, "--name-only") || Arg_Is(a, "--name-status")) name_only = b_true;
         else if (a.size && a.str[0] == '-') OS_DieF("unknown option '%.*s'", Str8Expand(a));
         else if (!rev.size) rev = a;
         else { first_path = i; break; }
@@ -536,8 +528,8 @@ i32 Cmd_LsTree(Arena *arena, String8 *args, u32 count) {
     Pathspec ps = Pathspec_Make(arena, r, args + first_path, count - first_path);
     /* iterative walk over tree objects */
     typedef struct { Hash id; String8 prefix; } Pending;
-    Pending *stack = PushArrayNoZero(arena, Pending, 4096);
-    u64 top = 0;
+    u64 cap = 256, top = 0;
+    Pending *stack = PushArrayNoZero(arena, Pending, cap);
     stack[top++] = (Pending){ c.tree, Str8Lit("") };
     String8List lines = {0};
     while (top) {
@@ -548,7 +540,14 @@ i32 Cmd_LsTree(Arena *arena, String8 *args, u32 count) {
             String8 path = Str8PathJoin(arena, p.prefix, e->name);
             b32 dir = e->kind == Entry_Dir;
             if (ps.count && !Pathspec_Match(&ps, path) && !(dir && Pathspec_MayMatchUnder(&ps, path))) continue;
-            if (dir && recursive && top < 4096) stack[top++] = (Pending){ e->id, path };
+            if (dir && recursive) {
+                if (top == cap) {
+                    Pending *bigger = PushArrayNoZero(arena, Pending, cap * 2);
+                    MemCopy(bigger, stack, sizeof(Pending) * cap);
+                    stack = bigger; cap *= 2;
+                }
+                stack[top++] = (Pending){ e->id, path };
+            }
             if (dir && recursive && !show_trees) continue;
             if (dirs_only && !dir) continue;
             String8 line = name_only ? Path_Quote(arena, path)
@@ -567,7 +566,7 @@ i32 Cmd_HashObject(Arena *arena, String8 *args, u32 count) {
     Repo *r = Repo_Open(arena);
     for (u32 i = 0; i < count; i++) {
         String8 a = args[i];
-        if (is_opt(a, "-w")) { write = b_true; continue; }
+        if (Arg_Is(a, "-w")) { write = b_true; continue; }
         if (a.size && a.str[0] == '-') OS_DieF("unknown option '%.*s'", Str8Expand(a));
         String8 rel = Repo_UserPath(arena, r, a);
         OS_Stat st = OS_StatPath(Str8PathJoin(arena, r->root, rel));
@@ -588,8 +587,8 @@ i32 Cmd_CheckIgnore(Arena *arena, String8 *args, u32 count) {
     Index_Load(r);
     for (u32 i = 0; i < count; i++) {
         String8 a = args[i];
-        if (is_opt(a, "--no-index")) { no_index = b_true; continue; }
-        if (is_opt(a, "-q") || is_opt(a, "--quiet") || is_opt(a, "--")) continue;
+        if (Arg_Is(a, "--no-index")) { no_index = b_true; continue; }
+        if (Arg_Is(a, "-q") || Arg_Is(a, "--quiet") || Arg_Is(a, "--")) continue;
         if (a.size && a.str[0] == '-') OS_DieF("unknown option '%.*s'", Str8Expand(a));
         String8 rel = Repo_UserPath(arena, r, a);
         if (!no_index && FileList_Find(r->index, rel)) continue;     /* tracked files are never ignored */
@@ -601,11 +600,11 @@ i32 Cmd_CheckIgnore(Arena *arena, String8 *args, u32 count) {
 
 i32 Cmd_CheckAttr(Arena *arena, String8 *args, u32 count) {
     u32 split = count;
-    for (u32 i = 0; i < count; i++) if (is_opt(args[i], "--")) { split = i; break; }
+    for (u32 i = 0; i < count; i++) if (Arg_Is(args[i], "--")) { split = i; break; }
     if (split == count) split = 1;                 /* check-attr <attr> <path>... */
     if (count < 2) OS_Die(Str8Lit("usage: gyt check-attr <attr>... [--] <path>..."));
     Repo *r = Repo_Open(arena);
-    u32 first_path = split < count && is_opt(args[split], "--") ? split + 1 : split;
+    u32 first_path = split < count && Arg_Is(args[split], "--") ? split + 1 : split;
     for (u32 p = first_path; p < count; p++) {
         String8 rel = Repo_UserPath(arena, r, args[p]);
         for (u32 a = 0; a < split; a++) {

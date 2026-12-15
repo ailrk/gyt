@@ -569,7 +569,6 @@ internal void snapshot_batch(Repo *r, FileRef **files, u64 count, b32 write) {
         SnapFile *sf = &c.files[i];
         FileRef  *f  = sf->f;
         f->content = ContentFromBlocks(sf->map.data.size, sf->blocks, sf->block_count);
-        r->stats.files_hashed++;
         if (write) {
             ArenaTemp scratch = ScratchGet(&ba, 1);
             Manifest m = {0};
@@ -579,7 +578,6 @@ internal void snapshot_batch(Repo *r, FileRef **files, u64 count, b32 write) {
             m.chunks      = sf->chunks;
             m.chunk_count = sf->chunk_count;
             f->manifest   = Repo_PutManifest(r, &m);
-            r->stats.bytes_seen += m.size;
             ScratchRelease(scratch);
         }
         OS_FileUnmap(sf->map);
