@@ -108,21 +108,20 @@ internal ChunkSeq chunk_seq(Arena *arena, Repo *r, Blob *b) {
         s.v = b->m.chunks; s.offs = b->offs; s.count = b->m.chunk_count;
         return s;
     }
-    /* different chunker (or bytes only): cut with the repo's CDC so both
-     * sides are comparable */
+    /* different chunker (or bytes only): cut with the repo's chunker so
+     * both sides are comparable */
     String8 d = Blob_Read(arena, r, b, 0, b->size);
-    u64 cap = d.size / r->cdc.min + 1;
-    s.v    = PushArrayNoZero(arena, ChunkRef, cap);
-    s.offs = PushArrayNoZero(arena, u64, cap + 1);
+    ChunkLens lens = ChunkBuffer(arena, &r->chunker, d, r->threads ? r->threads : 1);
+    s.v    = PushArrayNoZero(arena, ChunkRef, lens.count + 1);
+    s.offs = PushArrayNoZero(arena, u64, lens.count + 1);
     u64 at = 0;
-    while (at < d.size) {
-        u64 n = CDC_Cut(&r->cdc, d.str + at, d.size - at);
-        s.offs[s.count] = at;
-        s.v[s.count].id  = Store_ChunkId(Str8(d.str + at, n));
-        s.v[s.count].len = (u32)n;
-        s.count++;
-        at += n;
+    for (u64 k = 0; k < lens.count; k++) {
+        s.offs[k]     = at;
+        s.v[k].id     = Store_ChunkId(Str8(d.str + at, lens.v[k]));
+        s.v[k].len    = lens.v[k];
+        at += lens.v[k];
     }
+    s.count = lens.count;
     s.offs[s.count] = at;
     return s;
 }

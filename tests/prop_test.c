@@ -2,6 +2,12 @@
 #include "prop.h"
 #include "../src/gyt/gyt.h"
 
+#define GOLDEN_FASTCDC   "9239c68401ced5a6c893be28c692d38480f0be9d0850f233114434a2772440f7"
+#define GOLDEN_FASTCDC2P "9239c68401ced5a6c893be28c692d38480f0be9d0850f233114434a2772440f7"  /* = fastcdc here: they differ only when a cut falls <64 B past min */
+#define GOLDEN_ULTRACDC  "259a8f8afaa42a200fa4d034fa5b00208e99628bc29e35fa34f7ef93de63dff8"
+#define GOLDEN_RAM       "9c183c6dd68b534742e72be1fa5e82a9b679b458df4c4fd5dfbf7b670f4e21f6"
+#define GOLDEN_AE        "41ea3dd94d6d0280b581f0c5333db9d292bd7e6443ab266c6ea658000742bada"
+
 #include <stdlib.h>
 #include <unistd.h>
 #include <fcntl.h>
@@ -224,6 +230,114 @@ PROP(cdc_golden_boundaries) {
     String8 got = HashToHex(a, HashEnd(&h));
     CheckF(Str8Match(got, Str8Lit("9239c68401ced5a6c893be28c692d38480f0be9d0850f233114434a2772440f7")), "boundaries changed: %llu chunks, %.*s",
            (unsigned long long)n, Str8Expand(got));
+}
+
+/* ------------------------------------------------------------------ */
+/* all chunkers */
+
+/* small parameters so small inputs produce many chunks */
+internal Chunker rand_chunker(Rng *rng, ChunkAlgo a) {
+    u32 avg = 1u << RngRange(rng, 8, 12);
+    return ChunkerMake(ChunkerAlgoName(a), Max(64u, avg / 4), avg, avg * 4);
+}
+
+PROP(chunkers_partition_bounds_local) {
+    for (u32 a = 0; a < Chunk_Count; a++) {
+        Chunker c = rand_chunker(ctx->rng, (ChunkAlgo)a);
+        String8 d = RngBytes(ctx->rng, ctx->arena, (usize)RngRange(ctx->rng, 0, ctx->size * 2000));
+        if (RngChance(ctx->rng, 25)) MemZero(d.str, d.size / 2);       /* low-entropy half */
+        u64 lo_bound = c.algo == Chunk_RAM ? c.window : c.min;
+        u64 *cuts = PushArrayNoZero(ctx->arena, u64, d.size + 1), nc = 0;
+        for (usize at = 0; at < d.size;) {
+            usize n = ChunkerCut(&c, d.str + at, d.size - at);
+            b32 last = at + n == d.size;
+            CheckF(n > 0 && n <= c.max, "%s: chunk %zu > max %u", c.name, (size_t)n, c.max);
+            CheckF(last || n >= lo_bound, "%s: chunk %zu < %llu", c.name, (size_t)n, (unsigned long long)lo_bound);
+            CheckF(ChunkerCut(&c, d.str + at, d.size - at) == n, "%s: not deterministic", c.name);
+            at += n;
+            cuts[nc++] = at;
+        }
+        /* resuming at any cut reproduces the remaining cuts */
+        if (nc > 1) {
+            u64 k = RngRange(ctx->rng, 0, nc - 2);
+            for (u64 at = cuts[k], j = k + 1; at < d.size; j++) {
+                at += ChunkerCut(&c, d.str + at, d.size - at);
+                CheckF(at == cuts[j], "%s: resumed cut differs", c.name);
+            }
+        }
+    }
+}
+
+/* two-phase == serial: candidates over random segments, merged, selected */
+PROP(fastcdc2p_two_phase_equals_serial) {
+    Chunker c = rand_chunker(ctx->rng, Chunk_FastCDC2P);
+    String8 d = RngBytes(ctx->rng, ctx->arena, (usize)RngRange(ctx->rng, 0, ctx->size * 3000));
+    if (RngChance(ctx->rng, 20)) for (usize i = 0; i < d.size; i++) d.str[i] = (u8)(i % 7);  /* periodic */
+
+    u64 cap = ChunkerCandidateCap(&c, d.size) + d.size;   /* periodic data can have many */
+    ChunkCand *all = PushArrayNoZero(ctx->arena, ChunkCand, cap);
+    u64 n = 0;
+    for (u64 lo = 0; lo < d.size;) {
+        u64 hi = Min(d.size, lo + RngRange(ctx->rng, 1, 5000));
+        u64 got = ChunkerCandidates(&c, d.str, d.size, lo, hi, all + n, cap - n);
+        Check(got != ~0ull);
+        n += got;
+        lo = hi;
+    }
+    u32 *lens = PushArrayNoZero(ctx->arena, u32, d.size + 1);
+    u64 count = ChunkerSelect(&c, d.size, all, n, lens, d.size + 1);
+    u64 at = 0;
+    for (u64 k = 0; k < count; k++) {
+        usize want = ChunkerCut(&c, d.str + at, d.size - at);
+        CheckF(lens[k] == want, "chunk %llu: two-phase %u, serial %zu", (unsigned long long)k, lens[k], (size_t)want);
+        at += lens[k];
+    }
+    Check(at == d.size);
+}
+
+/* the real multi-threaded path, on input big enough to take it */
+PROP(fastcdc2p_threads_equal_serial) {
+    Chunker c = ChunkerMake("fastcdc-2p", (u32)KB(16), (u32)KB(64), (u32)KB(256));
+    String8 d = RngBytes(ctx->rng, ctx->arena, MB(17) + RngRange(ctx->rng, 0, MB(4)));
+    ChunkLens a = ChunkBuffer(ctx->arena, &c, d, 1);
+    ChunkLens b = ChunkBuffer(ctx->arena, &c, d, (u32)RngRange(ctx->rng, 2, 16));
+    Check(a.count == b.count && MemMatch(a.v, b.v, a.count * 4));
+}
+
+PROP(cdc_simd_backends_match_scalar) {
+    u8 *p = (u8*)ArenaPush(ctx->arena, 5000);
+    usize n = (usize)RngRange(ctx->rng, 0, 5000);
+    u8 top = (u8)RngRange(ctx->rng, 1, 255);
+    for (usize i = 0; i < n; i++) p[i] = (u8)(RngNext(ctx->rng) % (top + 1u));
+    u8 v = (u8)RngRange(ctx->rng, 0, 255);
+    CDC_Backend const *scalar = CDC_BackendAt(CDC_BackendCount() - 1);
+    for (u32 i = 0; i < CDC_BackendCount(); i++) {
+        if (!CDC_BackendUsable(i)) continue;
+        CDC_Backend const *b = CDC_BackendAt(i);
+        CheckF(b->max_u8(p, n) == scalar->max_u8(p, n), "%s max", b->name);
+        CheckF(b->find_ge(p, n, v) == scalar->find_ge(p, n, v), "%s find_ge", b->name);
+    }
+}
+
+/* boundaries of every chunker are format: pin them */
+PROP(chunkers_golden_boundaries) {
+    static char const *golden[Chunk_Count] = { GOLDEN_FASTCDC, GOLDEN_FASTCDC2P, GOLDEN_ULTRACDC, GOLDEN_RAM, GOLDEN_AE };
+    Rng fixed = { 42 };
+    String8 d = RngBytes(&fixed, ctx->arena, MB(4));
+    String8List bad = {0};
+    for (u32 a = 0; a < Chunk_Count; a++) {
+        Chunker c = ChunkerMake(ChunkerAlgoName((ChunkAlgo)a), (u32)KB(16), (u32)KB(64), (u32)KB(256));
+        HashCtx h;
+        HashBegin(&h);
+        for (usize at = 0; at < d.size;) {
+            u64 cut = ChunkerCut(&c, d.str + at, d.size - at);
+            HashUpdate(&h, Str8((u8*)&cut, 8));
+            at += cut;
+        }
+        String8 got = HashToHex(ctx->arena, HashEnd(&h));
+        if (!Str8Match(got, Str8C(golden[a]))) Str8ListPushF(ctx->arena, &bad, "%s=%.*s ", c.name, Str8Expand(got));
+    }
+    CheckF(bad.node_count == 0, "boundaries changed: %.*s", Str8Expand(Str8ListJoin(ctx->arena, &bad, Str8Lit(""))));
 }
 
 /* ------------------------------------------------------------------ */
@@ -758,6 +872,7 @@ PROP(repo_identical_content_is_deduped) {
 
 int main(void) {
     HashInit(b_true);
+    CDC_UseBackend(0);
     PropDef props[] = {
         PROP_ENTRY(sha256_known_vectors, 1),
         PROP_ENTRY(sha256_detected_backends_pass_selftest, 20),
@@ -769,6 +884,11 @@ int main(void) {
         PROP_ENTRY(cdc_cut_points_are_local, 0),
         PROP_ENTRY(cdc_insert_preserves_most_chunks, 30),
         PROP_ENTRY(cdc_golden_boundaries, 1),
+        PROP_ENTRY(chunkers_partition_bounds_local, 0),
+        PROP_ENTRY(fastcdc2p_two_phase_equals_serial, 0),
+        PROP_ENTRY(fastcdc2p_threads_equal_serial, 5),
+        PROP_ENTRY(cdc_simd_backends_match_scalar, 0),
+        PROP_ENTRY(chunkers_golden_boundaries, 1),
         PROP_ENTRY(diff_script_is_valid, 0),
         PROP_ENTRY(diff_is_minimal, 0),
         PROP_ENTRY(bindiff_reconstructs_new, 40),

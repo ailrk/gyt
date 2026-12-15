@@ -23,7 +23,7 @@ global CmdEntry const g_cmds[] = {
     { "stats",    Cmd_Stats,    "                          storage and dedup numbers" },
     { "sysinfo",  Cmd_Sysinfo,  "                          detected hardware, chosen backends, speeds" },
     { "cat",      Cmd_Cat,      "<hash|rev>                print a stored object" },
-    { "chunk",    Cmd_Chunk,    "<file> [<file2>]          chunk files, measure speed and overlap" },
+    { "chunk",    Cmd_Chunk,    "[--all|--algo X] <f> [<f2>] compare chunkers on your files" },
 };
 
 internal void usage(void) {
@@ -40,6 +40,8 @@ int main(int argc, char **argv) {
     Arena *arena = ArenaAlloc(GB(16));  /* virtual; the whole run lives here */
     String8 sha = OS_GetEnv(Str8Lit("GYT_SHA"));
     if (!HashUse(sha)) OS_DieF("GYT_SHA=%.*s: no such SHA-256 backend on this CPU (see gyt sysinfo)", Str8Expand(sha));
+    String8 simd = OS_GetEnv(Str8Lit("GYT_CDC_SIMD"));
+    if (!CDC_UseBackend((char*)Str8CStr(arena, simd))) OS_DieF("GYT_CDC_SIMD=%.*s: not available on this CPU", Str8Expand(simd));
 
     if (argc < 2 || Str8Match(Str8C(argv[1]), Str8Lit("-h")) || Str8Match(Str8C(argv[1]), Str8Lit("--help"))) {
         usage();

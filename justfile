@@ -10,6 +10,7 @@ srcs   := "src/base/base_arena.c \
            src/gyt/gyt_repo.c \
            src/gyt/gyt_cmd.c \
            src/gyt/gyt_diff.c \
+           src/gyt/gyt_chunk.c \
            src/main.c"
 lib    := replace(srcs, "src/main.c", "")
 libs   := "-lm"
@@ -58,12 +59,18 @@ test-arm:
     mkdir -p dist
     $cc {{warn}} -Wno-unused-function -O2 {{lib}} tests/prop.c tests/prop_test.c {{libs}} -o dist/prop-arm
     $cc {{warn}} -O2 {{srcs}} {{libs}} -o dist/gyt-arm
-    $qemu -cpu max dist/gyt-arm sysinfo | sed -n '/sha256/,/chunker/p'
+    $qemu -cpu max dist/gyt-arm sysinfo | sed -n '/sha256/,/override/p'
     PROP_N=${PROP_N:-30} $qemu -cpu max dist/prop-arm
 
 # benchmark: makes its own data, cleans up after (BENCH_MB=1024, BENCH_DIR=/tmp)
 bench: build
     sh tests/bench.sh dist/gyt
+
+# chunker comparison on generated data (CDC_MB=64, CDC_THREADS=N); nothing on disk
+cdc-bench:
+    mkdir -p dist
+    {{cc}} {{warn}} -O2 {{lib}} tests/cdc_bench.c {{libs}} -o dist/cdc_bench
+    ./dist/cdc_bench
 
 # compile_commands.json for clangd
 compdb:

@@ -123,8 +123,8 @@ typedef struct {
     Arena     *arena;
     String8    root;       /* working tree */
     String8    dir;        /* root/.gyt */
-    CDC_Params cdc;
-    String8    cdc_id;
+    Chunker    chunker;    /* for new manifests (GYT_CHUNKER) */
+    String8    cdc_id;     /* chunker.id */
     u64        whole_max;  /* files <= this are a single chunk */
     StatCache *cache;
     b32        cache_dirty; /* worktree differs from what statcache holds */
@@ -164,6 +164,10 @@ Tree     Repo_ReadTree(Arena *arena, Repo *r, Hash id);
 Commit   Repo_ReadCommit(Arena *arena, Repo *r, Hash id);
 
 Hash     Store_ChunkId(String8 data);         /* id a chunk with these bytes has */
+
+/* ---- chunking a buffer (gyt_chunk.c) ---- */
+typedef struct { u32 *v; u64 count; } ChunkLens;
+ChunkLens ChunkBuffer(Arena *arena, Chunker const *c, String8 data, u32 threads);
 
 /* ---- diff (gyt_diff.c) ---- */
 

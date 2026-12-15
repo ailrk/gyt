@@ -8,6 +8,8 @@
 #define CDC_AVG        KB(64)
 #define CDC_MAX        KB(256)
 #define WHOLE_MAX      KB(64)
+#define DEFAULT_CHUNKER "fastcdc-2p"
+#define PAR_CHUNK_MIN  MB(16)   /* splittable chunkers use all threads above this */
 #define RACY_NS        2000000000ull   /* don't trust mtimes this fresh */
 
 struct StatCache {
@@ -19,8 +21,11 @@ struct StatCache {
 /* init / open */
 
 void Repo_SetupParams(Repo *r) {
-    r->cdc       = CDC_MakeParams((u32)CDC_MIN, (u32)CDC_AVG, (u32)CDC_MAX);
-    r->cdc_id    = Str8F(r->arena, "fastcdc-gear1:%u/%u/%u", r->cdc.min, r->cdc.avg, r->cdc.max);
+    String8 algo = OS_GetEnv(Str8Lit("GYT_CHUNKER"));
+    if (!algo.size) algo = Str8Lit(DEFAULT_CHUNKER);
+    r->chunker   = ChunkerMake(Str8CStr(r->arena, algo), (u32)CDC_MIN, (u32)CDC_AVG, (u32)CDC_MAX);
+    if (!r->chunker.name) OS_DieF("GYT_CHUNKER=%.*s: unknown (try fastcdc, fastcdc-2p, ultracdc, ram, ae)", Str8Expand(algo));
+    r->cdc_id    = Str8C(r->chunker.id);
     r->whole_max = WHOLE_MAX;
     /* adapt to the machine: CPU work uses every usable core; writes on a
      * spinning disk use 2 threads (more just seeks); batches stay within
@@ -353,6 +358,7 @@ typedef struct {
     u64       chunk_count;
     Hash     *blocks;
     u64       block_count;
+    b32       deferred;    /* big file of a splittable chunker: cut after phase A */
 } SnapFile;
 
 typedef struct {
@@ -396,9 +402,11 @@ internal void snap_map_worker(void *p) {
 
         if (d.size <= r->whole_max) {
             if (d.size) { sf->chunks[0].len = (u32)d.size; sf->chunk_count = 1; }
+        } else if (r->chunker.splittable && d.size >= PAR_CHUNK_MIN) {
+            sf->deferred = b_true;          /* cut later with every thread */
         } else {
             for (usize at = 0; at < d.size;) {
-                usize n = CDC_Cut(&r->cdc, d.str + at, d.size - at);
+                usize n = ChunkerCut(&r->chunker, d.str + at, d.size - at);
                 sf->chunks[sf->chunk_count++].len = (u32)n;
                 at += n;
             }
@@ -431,12 +439,21 @@ internal void snapshot_batch(Repo *r, FileRef **files, u64 count, b32 write) {
         u64 size   = files[i]->size;
         sf->f      = files[i];
         sf->blocks = PushArrayNoZero(r->arena, Hash, size / CONTENT_BLOCK + 1);
-        if (write) sf->chunks = PushArray(r->arena, ChunkRef, size / r->cdc.min + 1);
+        if (write) sf->chunks = PushArray(r->arena, ChunkRef, size / r->chunker.min + 1);
     }
 
     /* A */
     u32 threads = (u32)Min((u64)r->threads, count);
     OS_ParallelRun(threads, snap_map_worker, &c);
+    for (u64 i = 0; i < count; i++) {           /* A': big files, two-phase on all threads */
+        SnapFile *sf = &c.files[i];
+        if (!sf->deferred) continue;
+        ArenaTemp t = ScratchGet(&r->arena, 1);
+        ChunkLens lens = ChunkBuffer(t.arena, &r->chunker, sf->map.data, r->threads);
+        for (u64 k = 0; k < lens.count; k++) sf->chunks[k].len = lens.v[k];
+        sf->chunk_count = lens.count;
+        ScratchRelease(t);
+    }
 
     /* B: build the piece list, biggest work first is unnecessary since
      * pieces are all <= 1 MiB; order is just file order */

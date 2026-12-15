@@ -1,7 +1,9 @@
 #define _GNU_SOURCE
 #include "gyt.h"
 
-#include <time.h>    /* localtime_r, strftime */
+#include <time.h>
+#include <stdio.h>   /* snprintf */
+#include <math.h>    /* sqrt */    /* localtime_r, strftime */
 
 #define SHORT_HEX 10
 
@@ -552,44 +554,91 @@ i32 Cmd_Cat(Arena *arena, String8 *args, u32 count) {
     return 0;
 }
 
-/* chunk files without a repo: chunk-size distribution, throughput, and with
- * two files, how many bytes of the second are already covered by the first */
-i32 Cmd_Chunk(Arena *arena, String8 *args, u32 count) {
-    if (count < 1 || count > 2) OS_Die(Str8Lit("usage: gyt chunk <file> [<other-version>]"));
-    CDC_Params p = CDC_MakeParams((u32)KB(16), (u32)KB(64), (u32)KB(256));
-    HashSet first = HashSetMake(arena, 1 << 16);
-    for (u32 f = 0; f < count; f++) {
-        OS_Map map = OS_FileMap(args[f]);
-        if (!map.ok) OS_DieF("cannot read %.*s", Str8Expand(args[f]));
-        String8 d = map.data;
+/* chunk files without a repo: compare chunkers on your own data.
+ *   gyt chunk [--algo NAME | --all] [--threads N] <file> [<other-version>]
+ * Per chunker: speed (1 thread, and all threads if it can split), chunk
+ * size spread, and with two files how much of the second is already
+ * covered by chunks of the first (higher = better dedup). */
 
-        u64 t0 = OS_TimeNs(), chunks = 0;
-        for (usize at = 0; at < d.size; chunks++) at += CDC_Cut(&p, d.str + at, d.size - at);
-        u64 t1 = OS_TimeNs();
+typedef struct { f64 mbps1, mbpsn; u64 count; f64 avg, sd_pct, max_pct; u64 shared; } ChunkStat;
 
-        u64 shared = 0;
-        for (usize at = 0; at < d.size;) {
-            usize n = CDC_Cut(&p, d.str + at, d.size - at);
-            Hash h = HashBytes(Str8(d.str + at, n));
-            if (f == 0)                       HashSetInsert(arena, &first, h);
-            else if (HashSetHas(&first, h))   shared += n;
-            at += n;
+internal ChunkStat chunk_measure(Arena *arena, Chunker const *c, String8 a, String8 b, u32 threads) {
+    ChunkStat st = {0};
+    ArenaTemp t = ScratchGet(&arena, 1);
+    f64 mb = (f64)a.size / (1024.0 * 1024.0);
+    u64 t0 = OS_TimeNs();
+    ChunkLens la = ChunkBuffer(t.arena, c, a, 1);
+    st.mbps1 = mb / ((f64)(OS_TimeNs() - t0) / 1e9 + 1e-9);
+    if (c->splittable && threads > 1) {
+        t0 = OS_TimeNs();
+        ChunkLens ln = ChunkBuffer(t.arena, c, a, threads);
+        st.mbpsn = mb / ((f64)(OS_TimeNs() - t0) / 1e9 + 1e-9);
+        if (ln.count != la.count || (la.count && !MemMatch(ln.v, la.v, la.count * 4))) {
+            OS_DieF("%s: parallel cuts differ from serial (bug)", c->name);
         }
-        u64 t2 = OS_TimeNs();
-
-        f64 mb = (f64)d.size / (1024.0 * 1024.0);
-        OS_PrintF("%.*s: %.*s, %llu chunks, avg %.*s\n", Str8Expand(args[f]),
-                  Str8Expand(fmt_bytes(arena, d.size)), (unsigned long long)chunks,
-                  Str8Expand(fmt_bytes(arena, chunks ? d.size / chunks : 0)));
-        OS_PrintF("  cdc %.0f MiB/s, cdc+sha256 %.0f MiB/s\n",
-                  mb / ((f64)(t1 - t0) / 1e9 + 1e-9), mb / ((f64)(t2 - t1) / 1e9 + 1e-9));
-        if (f == 1) {
-            OS_PrintF("  shared with first: %.*s (%.1f%%), new: %.*s\n",
-                      Str8Expand(fmt_bytes(arena, shared)), d.size ? 100.0 * (f64)shared / (f64)d.size : 0.0,
-                      Str8Expand(fmt_bytes(arena, d.size - shared)));
-        }
-        OS_FileUnmap(map);
     }
+    st.count = la.count;
+    if (la.count) {
+        st.avg = (f64)a.size / (f64)la.count;
+        f64 var = 0; u64 at_max = 0;
+        for (u64 i = 0; i < la.count; i++) { f64 dlt = la.v[i] - st.avg; var += dlt * dlt; at_max += la.v[i] >= c->max; }
+        st.sd_pct  = 100.0 * sqrt(var / (f64)la.count) / st.avg;
+        st.max_pct = 100.0 * (f64)at_max / (f64)la.count;
+    }
+    if (b.str) {
+        HashSet set = HashSetMake(t.arena, la.count / 4 + 64);
+        u64 at = 0;
+        for (u64 i = 0; i < la.count; i++) { HashSetInsert(t.arena, &set, HashBytes(Str8(a.str + at, la.v[i]))); at += la.v[i]; }
+        ChunkLens lb = ChunkBuffer(t.arena, c, b, threads);
+        at = 0;
+        for (u64 i = 0; i < lb.count; i++) {
+            if (HashSetHas(&set, HashBytes(Str8(b.str + at, lb.v[i])))) st.shared += lb.v[i];
+            at += lb.v[i];
+        }
+    }
+    ScratchRelease(t);
+    return st;
+}
+
+i32 Cmd_Chunk(Arena *arena, String8 *args, u32 count) {
+    String8 files[2];
+    u32 nfiles = 0, threads = OS_CoreCount();
+    char const *only = 0;
+    b32 all = b_false;
+    for (u32 i = 0; i < count; i++) {
+        if (Str8Match(args[i], Str8Lit("--all"))) all = b_true;
+        else if (Str8Match(args[i], Str8Lit("--algo")) && i + 1 < count) only = Str8CStr(arena, args[++i]);
+        else if (Str8Match(args[i], Str8Lit("--threads")) && i + 1 < count) threads = (u32)Str8ToU64(args[++i], 10);
+        else if (nfiles < 2) files[nfiles++] = args[i];
+        else nfiles = 3;
+    }
+    if (nfiles < 1 || nfiles > 2) OS_Die(Str8Lit("usage: gyt chunk [--algo NAME | --all] [--threads N] <file> [<other-version>]"));
+    OS_Map ma = OS_FileMap(files[0]), mb = {0};
+    if (!ma.ok) OS_DieF("cannot read %.*s", Str8Expand(files[0]));
+    if (nfiles == 2) { mb = OS_FileMap(files[1]); if (!mb.ok) OS_DieF("cannot read %.*s", Str8Expand(files[1])); }
+
+    OS_PrintF("%.*s: %.*s", Str8Expand(files[0]), Str8Expand(fmt_bytes(arena, ma.data.size)));
+    if (nfiles == 2) OS_PrintF(", vs %.*s: %.*s", Str8Expand(files[1]), Str8Expand(fmt_bytes(arena, mb.data.size)));
+    OS_PrintF("\n  %-11s %9s %9s %8s %9s %6s %6s", "chunker", "MB/s x1", "MB/s xN", "chunks", "avg", "sd%", "max%");
+    if (nfiles == 2) OS_PrintF("  %10s %7s", "new bytes", "shared");
+    OS_Print(Str8Lit("\n"));
+    for (u32 a = 0; a < Chunk_Count; a++) {
+        char const *name = ChunkerAlgoName((ChunkAlgo)a);
+        if (only ? !Str8Match(Str8C(only), Str8C(name)) : (!all && a != Chunk_FastCDC)) continue;
+        Chunker c = ChunkerMake(name, (u32)KB(16), (u32)KB(64), (u32)KB(256));
+        ChunkStat st = chunk_measure(arena, &c, ma.data, mb.data, threads);
+        char par[32] = "-";
+        if (st.mbpsn > 0) snprintf(par, sizeof(par), "%.0f", st.mbpsn);
+        OS_PrintF("  %-11s %9.0f %9s %8llu %9.*s %6.1f %6.1f", name, st.mbps1, par, (unsigned long long)st.count,
+                  Str8Expand(fmt_bytes(arena, (u64)st.avg)), st.sd_pct, st.max_pct);
+        if (nfiles == 2) {
+            u64 nw = mb.data.size - st.shared;
+            OS_PrintF("  %10.*s %6.2f%%", Str8Expand(fmt_bytes(arena, nw)), mb.data.size ? 100.0 * (f64)st.shared / (f64)mb.data.size : 0.0);
+        }
+        OS_Print(Str8Lit("\n"));
+    }
+    OS_FileUnmap(ma);
+    OS_FileUnmap(mb);
     return 0;
 }
 
@@ -636,10 +685,22 @@ i32 Cmd_Sysinfo(Arena *arena, String8 *args, u32 count) {
     }
     HashUse(Str8C(active));
 
-    u64 t0 = OS_TimeNs();
-    for (usize at = 0; at < n;) at += CDC_Cut(&r->cdc, buf + at, n - at);
-    f64 secs = (f64)(OS_TimeNs() - t0) / 1e9;
-    OS_PrintF("chunker:\n  * %.*s  %6.0f MiB/s\n", Str8Expand(r->cdc_id), 64.0 / secs);
-    OS_Print(Str8Lit("\noverride with GYT_SHA=<name>, GYT_THREADS=N, GYT_IO_THREADS=N\n"));
+    OS_PrintF("chunkers (64 MiB random, MB/s; * = used for new commits):\n");
+    for (u32 a = 0; a < Chunk_Count; a++) {
+        Chunker c = ChunkerMake(ChunkerAlgoName((ChunkAlgo)a), (u32)KB(16), (u32)KB(64), (u32)KB(256));
+        ChunkStat st = chunk_measure(arena, &c, d, Str8(0, 0), r->threads);
+        b32 in_use = Str8Match(Str8C(c.id), r->cdc_id);
+        OS_PrintF("  %s %-11s %6.0f x1", in_use ? "*" : " ", c.name, st.mbps1);
+        if (st.mbpsn > 0) OS_PrintF("  %6.0f x%u", st.mbpsn, r->threads);
+        OS_Print(Str8Lit("\n"));
+    }
+    OS_PrintF("cdc simd (ram):\n");
+    for (u32 i = 0; i < CDC_BackendCount(); i++) {
+        CDC_Backend const *b = CDC_BackendAt(i);
+        b32 usable = CDC_BackendUsable(i);
+        OS_PrintF("  %s %-8s %s\n", Str8Match(Str8C(b->name), Str8C(CDC_BackendName())) ? "*" : " ", b->name,
+                  usable ? "ok" : b->detect() ? "FAILED self-test, not used" : "not on this CPU");
+    }
+    OS_Print(Str8Lit("\noverride with GYT_SHA=<name>, GYT_CDC_SIMD=<name>, GYT_CHUNKER=<name>, GYT_THREADS=N, GYT_IO_THREADS=N\n"));
     return 0;
 }
