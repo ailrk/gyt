@@ -40,6 +40,7 @@ b32 Store_Has(Repo *r, ObjKind kind, String8 payload, Hash *out_id) {
  * name and rename() is atomic, so racing writers of the same object agree */
 Hash Store_Put(Repo *r, ObjKind kind, String8 payload) {
     Hash id = obj_id(kind, payload);
+    if (r->dry_store) return id;
     ArenaTemp scratch = ScratchGet(0, 0);
     String8 path = Store_ObjPath(scratch.arena, r, id);
     if (OS_StatPath(path).kind != OS_Kind_File) {
@@ -347,20 +348,43 @@ Tree Tree_Decode(Arena *arena, String8 s) {
 }
 
 /* ------------------------------------------------------------------ */
-/* Commit:
- *   tree <hex>\n parent <hex>\n* author <a>\n time <unix>\n \n <message>
+/* Commit, like git's:
+ *   tree <hex>\n parent <hex>\n*
+ *   author Name <email> <unix> <+hhmm>\n committer ...\n \n <message>
  */
+
+String8 Ident_Format(Arena *arena, Ident id) {
+    i32 tz = id.tz < 0 ? -id.tz : id.tz;
+    return Str8F(arena, "%.*s <%.*s> %lld %c%02d%02d", Str8Expand(id.name), Str8Expand(id.email),
+                 (long long)id.time, id.tz < 0 ? '-' : '+', tz / 60, tz % 60);
+}
+
+internal Ident ident_parse(Arena *arena, String8 s) {
+    Ident id = {0};
+    usize lt = Str8FindByte(s, '<'), gt = Str8FindByteRev(s, '>');
+    if (lt == STR8_NOT_FOUND || gt == STR8_NOT_FOUND || gt < lt) OS_Die(Str8Lit("malformed ident in commit"));
+    id.name  = Str8Copy(arena, Str8Trim(Str8Prefix(s, lt)));
+    id.email = Str8Copy(arena, Str8Substr(s, lt + 1, gt));
+    String8 rest = Str8Trim(Str8Skip(s, gt + 1));
+    id.time = Str8ToI64(Str8Eat(&rest, ' '));
+    if (rest.size) {
+        i32 sign = rest.str[0] == '-' ? -1 : 1;
+        u64 hhmm = Str8ToU64(Str8Skip(rest, 1), 10);
+        id.tz = sign * (i32)((hhmm / 100) * 60 + hhmm % 100);
+    }
+    return id;
+}
 
 String8 Commit_Encode(Arena *arena, Commit *c) {
     ArenaTemp scratch = ScratchGet(&arena, 1);
     String8List l = {0};
     Str8ListPushF(scratch.arena, &l, "tree %.*s\n", Str8Expand(HashToHex(scratch.arena, c->tree)));
     for (u32 i = 0; i < c->parent_count; i++) {
-        Str8ListPushF(scratch.arena, &l, "parent %.*s\n",
-                      Str8Expand(HashToHex(scratch.arena, c->parents[i])));
+        Str8ListPushF(scratch.arena, &l, "parent %.*s\n", Str8Expand(HashToHex(scratch.arena, c->parents[i])));
     }
-    Str8ListPushF(scratch.arena, &l, "author %.*s\ntime %lld\n\n%.*s",
-                  Str8Expand(c->author), (long long)c->time, Str8Expand(c->message));
+    Str8ListPushF(scratch.arena, &l, "author %.*s\ncommitter %.*s\n\n%.*s",
+                  Str8Expand(Ident_Format(scratch.arena, c->author)),
+                  Str8Expand(Ident_Format(scratch.arena, c->committer)), Str8Expand(c->message));
     String8 out = Str8ListJoin(arena, &l, Str8Lit(""));
     ScratchRelease(scratch);
     return out;
@@ -370,14 +394,15 @@ Commit Commit_Decode(Arena *arena, String8 s) {
     Commit c = {0};
     String8 t = expect_field(&s, Str8Lit("tree"));
     c.tree = eat_hash(&t, ' ');
-    c.parents = PushArray(arena, Hash, 16);
+    u64 np = 0;
+    for (String8 scan = s; Str8HasPrefix(scan, Str8Lit("parent ")); Str8Eat(&scan, '\n')) np++;
+    c.parents = PushArray(arena, Hash, np + 1);
     while (Str8HasPrefix(s, Str8Lit("parent "))) {
         String8 p = expect_field(&s, Str8Lit("parent"));
-        if (c.parent_count == 16) OS_Die(Str8Lit("commit has more than 16 parents"));
         c.parents[c.parent_count++] = eat_hash(&p, ' ');
     }
-    c.author = Str8Copy(arena, expect_field(&s, Str8Lit("author")));
-    c.time   = Str8ToI64(expect_field(&s, Str8Lit("time")));
+    c.author    = ident_parse(arena, expect_field(&s, Str8Lit("author")));
+    c.committer = ident_parse(arena, expect_field(&s, Str8Lit("committer")));
     Str8Eat(&s, '\n');
     c.message = Str8Copy(arena, s);
     return c;

@@ -11,6 +11,11 @@ srcs   := "src/base/base_arena.c \
            src/gyt/gyt_cmd.c \
            src/gyt/gyt_diff.c \
            src/gyt/gyt_chunk.c \
+           src/gyt/gyt_config.c \
+           src/gyt/gyt_index.c \
+           src/gyt/gyt_out.c \
+           src/gyt/gyt_porcelain.c \
+           src/gyt/gyt_inspect.c \
            src/main.c"
 lib    := replace(srcs, "src/main.c", "")
 libs   := "-lm"
@@ -42,11 +47,18 @@ prop:
     {{cc}} {{warn}} -O1 -g -Wno-cpp -fsanitize=address,undefined -fno-omit-frame-pointer {{lib}} tests/prop.c tests/prop_test.c {{libs}} -o dist/prop
     ./dist/prop
 
-# everything: property tests, then CLI tests on the sanitizer and optimized builds
+# behaviour against real git: random operation sequences, compared step by step
+compat steps="300" seeds="1 2 3 4 5": build
+    #!/bin/sh
+    set -e
+    for s in {{seeds}}; do bash tests/git_compat.sh dist/gyt {{steps}} $s; done
+
+# everything: property tests, CLI tests on the sanitizer and optimized builds, git compatibility
 test: prop debug
     sh tests/run.sh dist/gyt
     just build
     sh tests/run.sh dist/gyt
+    just compat 200 "1 2 3"
 
 # property tests on aarch64 under qemu (exercises the ARMv8 SHA backend);
 # cross compiler and qemu come from the flake's pinned nixpkgs

@@ -6,42 +6,47 @@ set -eu
 GYT=$(cd "$(dirname "$1")" && pwd)/$(basename "$1")
 T=$(mktemp -d "${TMPDIR:-/tmp}/gyt-test.XXXXXX")
 trap 'rm -rf "$T"' EXIT
-export GYT_AUTHOR=tester
+export GYT_CONFIG_GLOBAL="$T/globalconfig" GYT_PAGER=cat NO_COLOR=1
 pass=0
 
 ok()   { pass=$((pass + 1)); printf '  ok   %s\n' "$1"; }
 fail() { printf '  FAIL %s\n' "$1"; exit 1; }
 gyt()  { "$GYT" "$@"; }
 expect_fail() { if "$GYT" "$@" >/dev/null 2>&1; then fail "expected failure: gyt $*"; fi; }
+sum_tree() { find . -path ./.gyt -prune -o -type f -print | LC_ALL=C sort | xargs -d '\n' sha256sum; }
 
 cd "$T"
 mkdir repo && cd repo
 
-# --- init / empty state
-gyt init >/dev/null
+# --- init, identity
+gyt init -q
 [ -d .gyt/objects ] || fail "init creates .gyt"
-expect_fail init
+gyt init | grep -q "Reinitialized existing" || fail "init again reinitializes"
 gyt status | grep -q "No commits yet" || fail "status on empty repo"
-ok "init"
-
-# --- sha256 matches coreutils (content hash recorded in the manifest)
 printf 'hello gyt\n' > hello.txt
-gyt commit -m "first" >/dev/null
-gyt cat HEAD | grep -q '^tree ' || fail "cat commit"
-# chunk ids are sha256("C" || bytes): check both the SHA-NI and portable paths,
-# on a tiny file and on a multi-block one
+gyt add hello.txt
+expect_fail commit -m "no identity"
+gyt commit -m x 2>&1 | grep -q "Please tell me who you are" || fail "identity message"
+gyt config --global user.name Tester
+gyt config --global user.email tester@example.com
+[ "$(gyt config user.name)" = Tester ] || fail "config get"
+gyt config user.name Local && [ "$(gyt config user.name)" = Local ] || fail "repo config overrides global"
+ok "init / config / identity"
+
+# --- object format: chunk ids are sha256("C" || bytes); both SHA paths
 head -c 50000 /dev/urandom > mid.bin
 for mode in "" portable; do
-    rm -rf .gyt && GYT_SHA=$mode gyt init >/dev/null && GYT_SHA=$mode gyt commit -m "first" >/dev/null
+    rm -rf .gyt && GYT_SHA=$mode gyt init -q && gyt add -A && GYT_SHA=$mode gyt commit -qm first
     for f in hello.txt mid.bin; do
         want=$({ printf C; cat "$f"; } | sha256sum | cut -d' ' -f1)
-        tree=$(gyt cat HEAD | sed -n 's/^tree //p')
-        man=$(gyt cat "$tree" | awk -v f="$f" '$5 == f { print $2 }')
-        gyt cat "$man" | grep -q "^$want $(wc -c < "$f")$" || fail "sha256 ($mode) of $f"
+        man=$(gyt ls-tree HEAD "$f" | awk '{ print $3 }')
+        gyt cat-file -p "$man" | grep -q "^$want $(wc -c < "$f")$" || fail "sha256 ($mode) of $f"
     done
 done
-rm mid.bin && gyt commit -m "drop mid" >/dev/null
-ok "sha256 / object format"
+[ "$(gyt cat-file -t HEAD)" = commit ] || fail "cat-file -t"
+gyt cat-file -p HEAD | grep -q "^author Tester <tester@example.com> " || fail "commit records the author (repo config was recreated, so global)"
+gyt rm -q mid.bin && gyt commit -qm "drop mid"
+ok "object format"
 
 # --- nothing to commit
 if gyt commit -m "again" >/dev/null; then fail "empty commit should be refused"; fi
@@ -52,100 +57,158 @@ ok "clean detection"
 head -c 8000000 /dev/urandom > big.bin
 mkdir -p assets/deep && head -c 300000 /dev/urandom > "assets/deep/file with spaces.dat"
 printf '#!/bin/sh\necho hi\n' > run.sh && chmod +x run.sh
-gyt commit -m "add binaries" >/dev/null
+gyt add -A && gyt commit -qm "add binaries"
 before=$(du -sb .gyt/objects | cut -f1)
 { head -c 4000000 big.bin; printf 'INSERTED BYTES'; tail -c +4000001 big.bin; } > big2.bin
 mv big2.bin big.bin
-gyt status | grep -q "modified: big.bin" || fail "status sees modification"
-gyt commit -m "edit middle" >/dev/null
+gyt status | grep -q "modified:   big.bin" || fail "status sees modification"
+gyt status -s | grep -q "^ M big.bin" || fail "short status"
+gyt commit -qam "edit middle"
 after=$(du -sb .gyt/objects | cut -f1)
 growth=$((after - before))
 [ "$growth" -lt 1500000 ] || fail "dedup: insert grew store by $growth bytes"
 ok "dedup on insert (store grew $growth bytes for an 8 MB file)"
 
-# --- branches and checkout round-trip
-sum_tree() { find . -path ./.gyt -prune -o -type f -print | LC_ALL=C sort | xargs -d '\n' sha256sum; }
-gyt branch feature >/dev/null
+# --- branches and switching
+gyt branch feature
 gyt branch | grep -q "^  feature$" || fail "branch listed"
-gyt branch | grep -q "^\* main$" || fail "current branch marked"
+gyt branch | grep -q "^\* master$" || fail "current branch marked"
 expect_fail branch feature
 expect_fail branch "bad name"
-
-gyt checkout feature >/dev/null
+gyt switch -q feature
 rm "assets/deep/file with spaces.dat"
 printf 'feature work\n' > notes.txt
-gyt commit -m "feature commit" >/dev/null
+gyt add -A && gyt commit -qm "feature commit"
 feature_sum=$(sum_tree)
-
-gyt checkout main >/dev/null
-[ -f "assets/deep/file with spaces.dat" ] || fail "checkout restores deleted file"
-[ ! -e notes.txt ] || fail "checkout removes file not in target"
+gyt switch -q master
+[ -f "assets/deep/file with spaces.dat" ] || fail "switch restores deleted file"
+[ ! -e notes.txt ] || fail "switch removes file not in target"
 [ -x run.sh ] || fail "exec bit restored"
 main_sum=$(sum_tree)
-
-gyt checkout feature >/dev/null
+gyt checkout -q feature
 [ "$(sum_tree)" = "$feature_sum" ] || fail "feature tree round-trips"
 [ ! -d assets/deep ] || fail "empty dirs pruned"
-gyt checkout main >/dev/null
-[ "$(sum_tree)" = "$main_sum" ] || fail "main tree round-trips"
-ok "branch / checkout round-trip"
+gyt checkout -q master
+[ "$(sum_tree)" = "$main_sum" ] || fail "master tree round-trips"
+ok "branch / switch / checkout"
 
-# --- dirty checkout refused, -f discards
+# --- local changes: carried when safe, refused when they'd be lost
 printf 'dirty\n' >> hello.txt
-expect_fail checkout feature
-gyt checkout -f feature >/dev/null
-[ "$(sum_tree)" = "$feature_sum" ] || fail "forced checkout discards changes"
-gyt checkout main >/dev/null
-ok "dirty checkout protection"
+gyt switch -q feature 2>/dev/null || fail "unrelated local change should carry over"
+grep -q dirty hello.txt || fail "local change kept"
+gyt switch -q master
+printf 'x\n' > notes.txt
+expect_fail switch feature                       # untracked file in the way
+rm notes.txt
+gyt switch -qf feature
+[ "$(sum_tree)" = "$feature_sum" ] || fail "forced switch discards changes"
+rm notes.txt && gyt checkout -qf feature
+[ -f notes.txt ] || fail "checkout -f on the current branch restores files"
+gyt switch -q master
+ok "local changes"
 
-# --- checkout -b, detached HEAD, revisions
-gyt checkout -b topic >/dev/null
-gyt branch | grep -q "^\* topic$" || fail "checkout -b switches"
-gyt checkout HEAD~2 >/dev/null
+# --- staging: add / restore / reset / rm / mv
+printf 'v2\n' > hello.txt
+gyt add hello.txt
+gyt status --porcelain | grep -q "^M  hello.txt" || fail "staged"
+gyt restore --staged hello.txt
+gyt status --porcelain | grep -q "^ M hello.txt" || fail "unstaged"
+gyt restore hello.txt
+[ "$(cat hello.txt)" = "hello gyt" ] || fail "restore from index"
+gyt mv run.sh run2.sh
+gyt status --porcelain | grep -q "^R  run.sh -> run2.sh" || fail "mv shows a rename"
+gyt reset -q --hard
+[ -f run.sh ] && [ ! -e run2.sh ] || fail "reset --hard"
+gyt rm -q --cached hello.txt
+gyt status --porcelain | grep -q "^D  hello.txt" || fail "rm --cached"
+gyt reset -q
+gyt status --porcelain | grep -q . && fail "reset unstages"
+ok "add / restore / reset / rm / mv"
+
+# --- revisions and log
+gyt switch -q -c topic
+gyt branch --show-current | grep -q "^topic$" || fail "switch -c"
+gyt checkout -q HEAD~2
 gyt status | grep -q "HEAD detached" || fail "detached head"
 [ "$(cat hello.txt)" = "hello gyt" ] || fail "HEAD~2 content"
-prefix=$(gyt log -n 1 main | sed -n '1s/commit \(.......\).*/\1/p')
-gyt checkout "$prefix" >/dev/null
-gyt log -n 1 | grep -q "^commit $prefix" || fail "checkout by hash prefix"
-gyt checkout main >/dev/null
-[ "$(gyt log | grep -c '^commit')" = 4 ] || fail "log length"
-gyt log -n 1 | grep -q "HEAD -> main" || fail "log decorations"
-ok "revisions / log"
+prefix=$(gyt rev-parse --short master)
+gyt checkout -q "$prefix"
+[ "$(gyt rev-parse HEAD)" = "$(gyt rev-parse master)" ] || fail "checkout by hash prefix"
+gyt switch -q master
+[ "$(gyt log --oneline | wc -l)" = 4 ] || fail "log length"
+gyt log -n 1 --decorate | grep -q "HEAD -> master" || fail "log decorations"
+[ "$(gyt log --oneline feature..master | wc -l)" = 0 ] || fail "log range"
+gyt tag v1 HEAD~1
+[ "$(gyt rev-parse v1)" = "$(gyt rev-parse HEAD~1)" ] || fail "tag"
+gyt show HEAD~1:hello.txt | grep -q "hello gyt" || fail "show rev:path"
+ok "revisions / log / tag / show"
 
-# --- stat cache is used, and bypassable
-gyt status >/dev/null
-GYT_NO_CACHE=1 gyt status | grep -q "working tree clean" || fail "no-cache status"
-ok "stat cache"
+# --- ignore and attributes
+printf '*.tmp\nbuild/\n!keep.tmp\n' > .gitignore
+printf 'secret\n' > .gytignore
+mkdir -p build && touch a.tmp keep.tmp build/out secret
+gyt status --porcelain | grep -q "a.tmp\|build\|secret" && fail ".gitignore/.gytignore honored"
+gyt status --porcelain | grep -q "keep.tmp" || fail "negated pattern re-includes"
+gyt check-ignore a.tmp build/out secret >/dev/null || fail "check-ignore"
+expect_fail add a.tmp
+printf '*.dat gyt-chunker=fastcdc gyt-chunk-size=16k\nnotes.bin -diff\n' > .gitattributes
+gyt add -A && gyt commit -qm "ignores and attributes"
+head -c 200000 /dev/urandom > x.dat && gyt add x.dat && gyt commit -qm dat
+gyt cat-file -p "$(gyt ls-tree HEAD x.dat | awk '{ print $3 }')" | grep -q "^chunker fastcdc-gear1:4096/16384/65536" || fail "attribute picks the chunker"
+printf 'text\n' > notes.bin && gyt add notes.bin && gyt commit -qm n && printf 'text2\n' > notes.bin
+gyt diff | grep -q "^binary:" || fail "-diff attribute forces the binary report"
+gyt restore notes.bin
+ok "ignore / attributes"
+
+# --- merge: fast-forward and file-level three-way
+gyt switch -q -c side
+printf 'side\n' > side.txt && gyt add side.txt && gyt commit -qm side
+gyt switch -q master
+gyt merge side | grep -q "Fast-forward" || fail "fast-forward merge"
+[ -f side.txt ] || fail "ff merge brought the file"
+gyt switch -q -c side2 HEAD~1
+printf 'two\n' > two.txt && gyt add two.txt && gyt commit -qm two
+gyt switch -q master
+printf 'three\n' > three.txt && gyt add three.txt && gyt commit -qm three
+gyt merge side2 | grep -q "Merge made by" || fail "three-way merge"
+[ -f two.txt ] && [ -f three.txt ] || fail "merge has both sides"
+gyt cat-file -p HEAD | grep -c "^parent " | grep -q 2 || fail "merge commit has two parents"
+ok "merge"
 
 # --- corruption is detected
 obj=$(find .gyt/objects -type f | head -n 1)
 chmod u+w "$obj"
 printf 'x' >> "$obj"
-GYT_NO_CACHE=1 gyt checkout -f feature >/dev/null 2>&1 && gyt checkout -f main >/dev/null 2>&1 \
-    && gyt stats >/dev/null 2>&1 && GYT_NO_CACHE=1 gyt log >/dev/null 2>&1 \
-    && find .gyt/objects -type f | while read -r f; do gyt cat "$(echo "$f" | sed 's|.*/objects/||; s|/||')" >/dev/null 2>&1 || exit 1; done \
-    && fail "corrupt object went unnoticed"
+caught=0
+for f in $(find .gyt/objects -type f); do
+    id=$(echo "$f" | sed 's|.*/objects/||; s|/||')
+    gyt cat-file -p "$id" >/dev/null 2>&1 || caught=1
+done
+[ $caught = 1 ] || fail "corrupt object went unnoticed"
 ok "corruption detected"
 
 # --- diff
-cd "$T" && rm -rf dr && mkdir dr && cd dr && gyt init >/dev/null
-printf 'a\nb\nc\n' > t.txt && head -c 3000000 /dev/urandom > b.bin && gyt commit -m base >/dev/null
+cd "$T" && rm -rf dr && mkdir dr && cd dr && gyt init -q
+printf 'a\nb\nc\n' > t.txt && head -c 3000000 /dev/urandom > b.bin && gyt add -A && gyt commit -qm base
 gyt diff | grep -q . && fail "diff of clean tree is empty"
 printf 'a\nB\nc\n' > t.txt
 { head -c 1000000 b.bin; printf 'hello'; tail -c +1000001 b.bin; } > x && mv x b.bin
-out=$(NO_COLOR=1 gyt diff)
+out=$(gyt diff)
+echo "$out" | grep -q '^diff --git a/t.txt b/t.txt' || fail "git-style diff header"
 echo "$out" | grep -q '^-b$' && echo "$out" | grep -q '^+B$' || fail "text diff lines"
 echo "$out" | grep -q 'pattern:  insertion' || fail "binary pattern"
 echo "$out" | grep -q '@ 0xf4240  insert    +5 B' || fail "exact insert offset"
-gyt diff --stat | grep -q 'b.bin.*+5 B -0 B in 1 region' || fail "diff --stat"
+gyt diff --stat | grep -q 'b.bin | Bin 3000000 -> 3000005 bytes' || fail "diff --stat"
 gyt diff -- t.txt | grep -q b.bin && fail "path filter"
-gyt commit -m two >/dev/null
+gyt add -A
+gyt diff | grep -q . && fail "diff is worktree vs index"
+gyt diff --cached --name-status | grep -q "^M	b.bin" || fail "diff --cached"
+gyt commit -qm two
 gyt diff HEAD~1 HEAD --stat | grep -q '2 files changed' || fail "diff between revs"
-cd "$T/repo"
 ok "diff"
 
 # --- standalone chunk tool
-gyt chunk big.bin | grep -q chunks || fail "chunk"
+gyt chunk "$T/repo/big.bin" | grep -q chunks || fail "chunk"
 ok "chunk tool"
 
 printf '%d passed\n' "$pass"

@@ -9,6 +9,7 @@
 #include <time.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <pthread.h>
 #include <sched.h>
 #include <sys/sysinfo.h>
@@ -40,12 +41,34 @@ void OS_Print(String8 s) { OS_WriteAll(OS_STDOUT, s); }
 global OS_DieHook *g_die_hook;
 void OS_SetDieHook(OS_DieHook *hook) { g_die_hook = hook; }
 
+/* like git: "fatal: ..." on stderr, exit 128 */
 void OS_Die(String8 msg) {
     if (g_die_hook) g_die_hook(msg);
-    OS_WriteAll(OS_STDERR, Str8Lit("gyt: "));
+    OS_WriteAll(OS_STDERR, Str8Lit("fatal: "));
     OS_WriteAll(OS_STDERR, msg);
     OS_WriteAll(OS_STDERR, Str8Lit("\n"));
-    _exit(1);
+    OS_PagerFinish();
+    _exit(128);
+}
+
+void OS_ErrorF(char const *fmt, ...) {
+    char buf[4096];
+    va_list args;
+    va_start(args, fmt);
+    int n = vsnprintf(buf, sizeof(buf), fmt, args);
+    va_end(args);
+    OS_WriteAll(OS_STDERR, Str8Lit("error: "));
+    OS_WriteAll(OS_STDERR, Str8(buf, Clamp(0, n, (int)sizeof(buf) - 1)));
+    OS_WriteAll(OS_STDERR, Str8Lit("\n"));
+}
+
+void OS_EPrintF(char const *fmt, ...) {
+    char buf[8192];
+    va_list args;
+    va_start(args, fmt);
+    int n = vsnprintf(buf, sizeof(buf), fmt, args);
+    va_end(args);
+    OS_WriteAll(OS_STDERR, Str8(buf, Clamp(0, n, (int)sizeof(buf) - 1)));
 }
 
 void OS_DieF(char const *fmt, ...) {
@@ -110,6 +133,22 @@ String8 OS_FileRead(Arena *arena, String8 path) {
     }
     close(fd);
     return result;
+}
+
+String8 OS_FileReadPrefix(Arena *arena, String8 path, usize n) {
+    i32 fd;
+    WithCPath(p, path, fd = open(p, O_RDONLY | O_CLOEXEC));
+    if (fd < 0) return Str8(0, 0);
+    u8 *buf = (u8*)ArenaPushAligned(arena, n + 1, 1);
+    usize got = 0;
+    while (got < n) {
+        isize k = read(fd, buf + got, n - got);
+        if (k < 0 && errno == EINTR) continue;
+        if (k <= 0) break;
+        got += (usize)k;
+    }
+    close(fd);
+    return Str8(buf, got);
 }
 
 OS_Map OS_FileMap(String8 path) {
@@ -236,6 +275,12 @@ String8 OS_GetEnv(String8 name) {
     return v ? Str8C(v) : Str8(0, 0);
 }
 
+void OS_SetEnv(String8 name, String8 value) {
+    ArenaTemp scratch = ScratchGet(0, 0);
+    setenv(Str8CStr(scratch.arena, name), Str8CStr(scratch.arena, value), 1);
+    ScratchRelease(scratch);
+}
+
 String8 OS_GetCwd(Arena *arena) {
     char buf[4096];
     if (!getcwd(buf, sizeof(buf))) OS_Die(Str8Lit("getcwd failed"));
@@ -345,4 +390,71 @@ OS_StorageKind OS_StorageOf(String8 path) {
     }
     ScratchRelease(scratch);
     return kind;
+}
+
+/* ------------------------------------------------------------------ */
+/* processes: editor and pager, both through /bin/sh like git */
+
+i32 OS_RunShell(String8 cmd, String8 arg) {
+    ArenaTemp scratch = ScratchGet(0, 0);
+    char *script = Str8CStr(scratch.arena, Str8Cat2(scratch.arena, cmd, Str8Lit(" \"$@\"")));
+    char *c = Str8CStr(scratch.arena, cmd), *a = Str8CStr(scratch.arena, arg);
+    pid_t pid = fork();
+    if (pid == 0) {
+        execl("/bin/sh", "sh", "-c", script, c, a, (char*)0);
+        _exit(127);
+    }
+    i32 code = -1;
+    if (pid > 0) {
+        int st = 0;
+        while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
+        code = WIFEXITED(st) ? WEXITSTATUS(st) : 128;
+    }
+    ScratchRelease(scratch);
+    return code;
+}
+
+global pid_t g_pager_pid;
+
+void OS_PagerStart(String8 cmd) {
+    if (g_pager_pid || !cmd.size || Str8Match(cmd, Str8Lit("cat"))) return;
+    int fds[2];
+    if (pipe(fds) != 0) return;
+    ArenaTemp scratch = ScratchGet(0, 0);
+    char *c = Str8CStr(scratch.arena, cmd);
+    pid_t pid = fork();
+    if (pid == 0) {
+        dup2(fds[0], 0);
+        close(fds[0]); close(fds[1]);
+        setenv("LESS", getenv("LESS") ? getenv("LESS") : "FRX", 0);
+        execl("/bin/sh", "sh", "-c", c, (char*)0);
+        _exit(127);
+    }
+    ScratchRelease(scratch);
+    if (pid < 0) { close(fds[0]); close(fds[1]); return; }
+    dup2(fds[1], 1);
+    close(fds[0]); close(fds[1]);
+    g_pager_pid = pid;
+}
+
+void OS_PagerFinish(void) {
+    if (!g_pager_pid) return;
+    close(1);
+    int st;
+    while (waitpid(g_pager_pid, &st, 0) < 0 && errno == EINTR) {}
+    g_pager_pid = 0;
+}
+
+/* local timezone offset in minutes east of UTC at time t */
+i32 OS_TzOffsetMinutes(i64 t) {
+    time_t tt = (time_t)t;
+    struct tm tm;
+    localtime_r(&tt, &tm);
+    return (i32)(tm.tm_gmtoff / 60);
+}
+
+b32 OS_ChDir(String8 path) {
+    int rc;
+    WithCPath(p, path, rc = chdir(p));
+    return rc == 0;
 }

@@ -18,7 +18,8 @@ trap cleanup EXIT
 trap 'exit 130' INT TERM
 
 CORES=$(nproc)
-export GYT_AUTHOR=bench
+export GYT_AUTHOR_NAME=bench GYT_AUTHOR_EMAIL=bench@example.com GYT_COMMITTER_NAME=bench GYT_COMMITTER_EMAIL=bench@example.com
+export GYT_CONFIG_GLOBAL=/dev/null GYT_PAGER=cat
 
 now_ns() { date +%s%N; }
 # t VAR cmd...: run cmd quietly, store elapsed ms in VAR
@@ -26,7 +27,9 @@ t() { _v=$1; shift; _a=$(now_ns); "$@" >/dev/null; _b=$(now_ns); eval "$_v=$(( (
 mbps() { [ "$2" -gt 0 ] && echo $(( $1 * 1000 / $2 )) || echo "-"; }   # MB, ms
 store() { du -sb .gyt/objects | cut -f1; }
 human() { awk -v b="$1" 'BEGIN { split("B KiB MiB GiB", u); i = 1; while (b >= 1024 && i < 4) { b /= 1024; i++ } printf (i == 1 ? "%d %s" : "%.1f %s"), b, u[i] }'; }
-fresh() { rm -rf "$W/r" && mkdir -p "$W/r" && cd "$W/r" && "$GYT" init >/dev/null; }
+fresh() { rm -rf "$W/r" && mkdir -p "$W/r" && cd "$W/r" && "$GYT" init -q; }
+# snapshot everything, the way the old one-step commit did
+commit_all() { "$GYT" add -A && "$GYT" commit -q "$@"; }
 row() { printf '  %-44s %10s %12s\n' "$1" "$2" "$3"; }
 section() { printf '\n%s\n' "$1"; row "" "time" "$2"; }
 
@@ -48,13 +51,13 @@ section "1. commit throughput vs threads (one ${MB} MB file)" "MB/s"
 for th in 1 2 4 8 $CORES; do
     [ "$th" -le "$CORES" ] || continue
     fresh; cp "$W/big.bin" .
-    t ms env GYT_THREADS=$th "$GYT" commit -m x
+    t ms env GYT_THREADS=$th sh -c "\"$GYT\" add -A && \"$GYT\" commit -qm x"
     row "$th threads" "${ms} ms" "$(mbps "$MB" "$ms")"
 done
 
 # ---------------------------------------------------------------------------
 section "2. hashing and chunking alone" "MB/s"
-fresh; cp "$W/big.bin" .; "$GYT" commit -m x >/dev/null
+fresh; cp "$W/big.bin" .; commit_all -m x
 t ms env GYT_THREADS=1 GYT_NO_CACHE=1 GYT_SHA=portable "$GYT" status
 row "portable SHA-256" "${ms} ms" "$(mbps "$MB" "$ms")"
 t ms env GYT_THREADS=1 GYT_NO_CACHE=1 "$GYT" status
@@ -71,27 +74,27 @@ section "3. size scaling (should be linear)" "MB/s"
 for frac in 4 2 1; do
     sz=$((MB / frac))
     fresh; head -c "${sz}M" "$W/big.bin" > big.bin
-    t ms "$GYT" commit -m x
+    t ms commit_all -m x
     row "${sz} MB" "${ms} ms" "$(mbps "$sz" "$ms")"
 done
 
 # ---------------------------------------------------------------------------
 section "4. many small files ($nsmall x 4 KiB)" "files/s"
 fresh; cp -r "$W/small" .
-t ms "$GYT" commit -m x;                     row "commit" "${ms} ms" "$(mbps "$nsmall" "$ms")"
+t ms commit_all -m x;                         row "commit (add -A + commit)" "${ms} ms" "$(mbps "$nsmall" "$ms")"
 sleep 3; "$GYT" status >/dev/null            # let mtimes age past the racy window, fill cache
 t ms "$GYT" status;                          row "status (stat cache)" "${ms} ms" "$(mbps "$nsmall" "$ms")"
 t ms env GYT_NO_CACHE=1 "$GYT" status;       row "status (no cache)" "${ms} ms" "$(mbps "$nsmall" "$ms")"
 echo x >> small/seed0_aaa
-t ms "$GYT" commit -m y;                     row "commit after 1 file changed" "${ms} ms" "-"
+t ms commit_all -m y;                         row "commit after 1 file changed" "${ms} ms" "-"
 
 # ---------------------------------------------------------------------------
 section "5. incremental edits to the ${MB} MB file" "store grew"
-fresh; cp "$W/big.bin" .; "$GYT" commit -m base >/dev/null
+fresh; cp "$W/big.bin" .; commit_all -m base
 edit() {
     label=$1; shift
     before=$(store); "$@"
-    t ms "$GYT" commit -m "$label"
+    t ms commit_all -m "$label"
     row "$label" "${ms} ms" "$(human $(( $(store) - before )))"
 }
 mid=$(( MB * 1024 * 1024 / 2 ))
@@ -99,27 +102,27 @@ ins()  { { head -c $mid big.bin; printf 'hello'; tail -c +$((mid + 1)) big.bin; 
 over() { head -c 1M /dev/urandom | dd of=big.bin bs=1M seek=$((MB / 3)) conv=notrunc 2>/dev/null; }
 app()  { head -c 10M /dev/urandom >> big.bin; }
 dup()  { cp big.bin copy.bin; }
-touchit() { rm -f copy.bin; "$GYT" commit -m rm >/dev/null; touch big.bin; }
+touchit() { rm -f copy.bin; commit_all -m rm; touch big.bin; }
 edit "insert 5 bytes in the middle" ins
 edit "overwrite 1 MB in place" over
 edit "append 10 MB" app
 edit "add an identical copy" dup
 touchit; before=$(store)
-t ms "$GYT" commit -m touch || true
+t ms commit_all -m touch || true
 row "touch only (re-read, nothing new)" "${ms} ms" "$(human $(( $(store) - before )))"
 
 # ---------------------------------------------------------------------------
 section "6. diff and checkout" "MB/s"
-fresh; cp "$W/big.bin" .; "$GYT" commit -m one >/dev/null; "$GYT" branch other >/dev/null
-over; "$GYT" commit -m two >/dev/null
+fresh; cp "$W/big.bin" .; commit_all -m one; "$GYT" branch other >/dev/null
+over; commit_all -m two
 t ms "$GYT" diff other HEAD;                 row "diff of the two commits (binary analysis)" "${ms} ms" "-"
-t ms "$GYT" checkout other;                  row "switch (1 MB differs, file rewritten)" "${ms} ms" "$(mbps "$MB" "$ms")"
+t ms "$GYT" checkout -q other;                  row "switch (1 MB differs, file rewritten)" "${ms} ms" "$(mbps "$MB" "$ms")"
 rm big.bin
-t ms "$GYT" checkout -f other;               row "restore deleted ${MB} MB file" "${ms} ms" "$(mbps "$MB" "$ms")"
+t ms "$GYT" checkout -qf other;               row "restore deleted ${MB} MB file" "${ms} ms" "$(mbps "$MB" "$ms")"
 
 # ---------------------------------------------------------------------------
 section "7. storage overhead" "bytes"
-fresh; cp "$W/big.bin" .; "$GYT" commit -m x >/dev/null
+fresh; cp "$W/big.bin" .; commit_all -m x
 row "logical" "" "$(human $((MB * 1024 * 1024)))"
 row "objects on disk (du)" "" "$(human $(store))"
 row "object files" "" "$(find .gyt/objects -type f | wc -l)"

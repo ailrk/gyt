@@ -34,6 +34,8 @@ void    OS_WriteAll(i32 fd, String8 s);
 void    OS_Print(String8 s);                       /* stdout */
 void    OS_Die(String8 msg) __attribute__((noreturn));
 void    OS_DieF(char const *fmt, ...) __attribute__((noreturn, format(printf, 1, 2)));
+void    OS_ErrorF(char const *fmt, ...) __attribute__((format(printf, 1, 2)));   /* "error: ..." */
+void    OS_EPrintF(char const *fmt, ...) __attribute__((format(printf, 1, 2)));  /* plain stderr */
 /* called with the message before OS_Die exits; tests use it to turn a die
  * into a failed case instead of killing the run */
 typedef void OS_DieHook(String8 msg);
@@ -43,6 +45,7 @@ void    OS_PrintF(char const *fmt, ...) __attribute__((format(printf, 1, 2)));
 /* files */
 OS_Stat OS_StatPath(String8 path);                 /* does not follow symlinks */
 String8 OS_FileRead(Arena *arena, String8 path);   /* empty on error */
+String8 OS_FileReadPrefix(Arena *arena, String8 path, usize n);  /* first n bytes (fewer at EOF) */
 OS_Map  OS_FileMap(String8 path);
 void    OS_FileUnmap(OS_Map m);
 b32     OS_FileWriteAtomic(String8 path, String8 data, u32 mode); /* tmp + rename */
@@ -87,8 +90,16 @@ typedef enum { OS_Storage_Unknown, OS_Storage_Solid, OS_Storage_Rotational, OS_S
 OS_StorageKind OS_StorageOf(String8 path);   /* the device holding path */
 u32     OS_ThreadId(void);
 
+/* processes */
+i32     OS_RunShell(String8 cmd, String8 arg);    /* sh -c 'cmd "$@"' arg; waits; exit code */
+void    OS_PagerStart(String8 cmd);               /* stdout -> pager until OS_PagerFinish */
+void    OS_PagerFinish(void);
+
 /* misc */
+i32     OS_TzOffsetMinutes(i64 unix_time);
+b32     OS_ChDir(String8 path);
 String8 OS_GetEnv(String8 name);                   /* empty if unset */
+void    OS_SetEnv(String8 name, String8 value);
 String8 OS_GetCwd(Arena *arena);
 i64     OS_TimeUnix(void);
 u64     OS_TimeUnixNs(void);                       /* wall clock, ns */

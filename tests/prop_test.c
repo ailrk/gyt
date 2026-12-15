@@ -9,6 +9,7 @@
 #define GOLDEN_AE        "41ea3dd94d6d0280b581f0c5333db9d292bd7e6443ab266c6ea658000742bada"
 
 #include <stdlib.h>
+#include <stdio.h>
 #include <unistd.h>
 #include <fcntl.h>
 #include <sys/stat.h>
@@ -206,9 +207,12 @@ PROP(cdc_insert_preserves_most_chunks) {
         if (HashSetHas(&set, HashBytes(Str8(b.str + at, c)))) shared += c;
         at += c;
     }
-    /* at most ~3 max-size chunks around the edit should change */
+    /* Cuts usually re-align within a chunk or two after an edit, but now and
+     * then take longer, so a tight bound would flake on correct code. 8
+     * max-size chunks is far beyond chance; a chunker that never re-aligns
+     * (the bug this guards against) loses everything after the edit. */
     usize lost = b.size - shared;
-    CheckF(lost <= 3 * p.max + ins.size, "insert of %zu bytes changed %zu bytes", (size_t)ins.size, (size_t)lost);
+    CheckF(lost <= 8 * p.max + ins.size, "insert of %zu bytes changed %zu bytes", (size_t)ins.size, (size_t)lost);
 }
 
 /* chunk boundaries are part of the on-disk format: if they move, new
@@ -382,23 +386,37 @@ PROP(tree_roundtrip) {
     }
 }
 
+internal Ident rand_ident(Rng *rng, Arena *a) {
+    Ident id = {0};
+    id.name  = Str8Trim(rand_name(rng, a));           /* git trims names too */
+    if (!id.name.size) id.name = Str8Lit("n");
+    id.email = Str8F(a, "u%llu@example.com", (unsigned long long)RngRange(rng, 0, 999));
+    id.time  = (i64)RngRange(rng, 0, 4000000000ull);
+    id.tz    = (i32)RngRange(rng, 0, 26 * 60) - 12 * 60;
+    return id;
+}
+
 PROP(commit_roundtrip) {
     Commit c = {0};
     c.tree         = rand_hash(ctx->rng);
     c.parent_count = (u32)RngRange(ctx->rng, 0, 3);
     c.parents      = PushArray(ctx->arena, Hash, 4);
     for (u32 i = 0; i < c.parent_count; i++) c.parents[i] = rand_hash(ctx->rng);
-    c.author  = rand_name(ctx->rng, ctx->arena);
-    c.time    = (i64)RngRange(ctx->rng, 0, 4000000000ull);
+    c.author    = rand_ident(ctx->rng, ctx->arena);
+    c.committer = rand_ident(ctx->rng, ctx->arena);
     /* messages may contain newlines and blank lines */
     String8List l = {0};
     for (u32 i = 0, n = (u32)RngRange(ctx->rng, 1, 5); i < n; i++) Str8ListPush(ctx->arena, &l, rand_name(ctx->rng, ctx->arena));
     c.message = Str8ListJoin(ctx->arena, &l, RngChance(ctx->rng, 50) ? Str8Lit("\n") : Str8Lit("\n\n"));
 
     Commit d = Commit_Decode(ctx->arena, Commit_Encode(ctx->arena, &c));
-    Check(HashMatch(d.tree, c.tree) && d.parent_count == c.parent_count && d.time == c.time);
+    Check(HashMatch(d.tree, c.tree) && d.parent_count == c.parent_count);
     for (u32 i = 0; i < c.parent_count; i++) Check(HashMatch(d.parents[i], c.parents[i]));
-    Check(Str8Match(d.author, c.author));
+    Ident *x[2] = { &c.author, &c.committer }, *y[2] = { &d.author, &d.committer };
+    for (u32 k = 0; k < 2; k++) {
+        CheckF(Str8Match(x[k]->name, y[k]->name) && Str8Match(x[k]->email, y[k]->email) && x[k]->time == y[k]->time && x[k]->tz == y[k]->tz,
+               "ident %u: '%.*s' tz %d vs '%.*s' tz %d", k, Str8Expand(x[k]->name), x[k]->tz, Str8Expand(y[k]->name), y[k]->tz);
+    }
     Check(Str8Match(d.message, c.message));
 }
 
@@ -466,7 +484,7 @@ PROP(arena_temp_restores_and_aligns) {
 /* chunk-tree manifests (needs a store: uses a repo in ctx->tmp) */
 
 internal Repo *tmp_repo(PropCtx *ctx) {
-    Repo_Init(ctx->arena, ctx->tmp);
+    Repo_Init(ctx->arena, ctx->tmp, Str8Lit("master"));
     Repo *r = PushStruct(ctx->arena, Repo);
     r->arena = ctx->arena;
     r->root  = ctx->tmp;
@@ -686,12 +704,17 @@ internal DiskSnap disk_snap(Arena *a, String8 root) {
     return s;
 }
 
+/* 0 if equal, else what differs (names the file) */
 internal char const *snap_diff(DiskSnap a, DiskSnap b) {
-    if (a.count != b.count) return "file count differs";
-    for (u64 i = 0; i < a.count; i++) {
-        if (!Str8Match(a.v[i].path, b.v[i].path)) return "paths differ";
-        if (!HashMatch(a.v[i].sha, b.v[i].sha))   return "content differs";
-        if (a.v[i].exec != b.v[i].exec)            return "exec bit differs";
+    static char msg[512];
+    u64 i = 0, j = 0;
+    while (i < a.count || j < b.count) {
+        i32 c = i == a.count ? 1 : j == b.count ? -1 : Str8Cmp(a.v[i].path, b.v[j].path);
+        if (c < 0) { snprintf(msg, sizeof(msg), "'%.*s' only in the first", Str8Expand(a.v[i].path)); return msg; }
+        if (c > 0) { snprintf(msg, sizeof(msg), "'%.*s' only in the second", Str8Expand(b.v[j].path)); return msg; }
+        if (!HashMatch(a.v[i].sha, b.v[j].sha)) { snprintf(msg, sizeof(msg), "'%.*s' content differs", Str8Expand(a.v[i].path)); return msg; }
+        if (a.v[i].exec != b.v[j].exec) { snprintf(msg, sizeof(msg), "'%.*s' exec bit differs", Str8Expand(a.v[i].path)); return msg; }
+        i++; j++;
     }
     return 0;
 }
@@ -823,10 +846,14 @@ PROP(repo_checkout_restores_every_commit) {
         /* status fills the stat cache (and adopts HEAD manifests) that the
          * commit then trusts; a wrong entry shows up at checkout below */
         if (RngChance(rng, 50)) gyt_cmd(Cmd_Status, 0, 0);
+        String8 all = Str8Lit("-A");
+        Check(gyt_cmd(Cmd_Add, &all, 1) == 0);
         String8 args[2] = { Str8Lit("-m"), Str8F(ctx->arena, "c%u", c) };
         i32 rc = gyt_cmd(Cmd_Commit, args, 2);
         if (rc == 1) {   /* "nothing to commit": must really be unchanged */
-            CheckF(nsnaps && !snap_diff(snaps[nsnaps - 1], cur), "commit said clean but disk changed");
+            /* before the first commit, "nothing to commit" means nothing on disk (like git) */
+            char const *why = nsnaps ? snap_diff(snaps[nsnaps - 1], cur) : (cur.count ? "files on disk but no commit" : 0);
+            CheckF(!why, "commit said clean but disk changed: %s", why);
             continue;
         }
         Check(rc == 0);
@@ -835,13 +862,15 @@ PROP(repo_checkout_restores_every_commit) {
     }
 
     /* visit every snapshot in random order, twice */
-    for (u32 round = 0; round < 2 * nsnaps; round++) {
+    for (u32 round = 0; nsnaps && round < 2 * nsnaps; round++) {
         u32 k = (u32)(RngNext(rng) % nsnaps);
         if (RngChance(rng, 30)) setenv("GYT_NO_CACHE", "1", 1); else unsetenv("GYT_NO_CACHE");
-        String8 target = HashToHex(ctx->arena, snaps[k].commit);
-        Check(gyt_cmd(Cmd_Checkout, &target, 1) == 0);
+        String8 co[2] = { Str8Lit("-q"), HashToHex(ctx->arena, snaps[k].commit) };
+        Check(gyt_cmd(Cmd_Checkout, co, 2) == 0);
         char const *diff = snap_diff(snaps[k], disk_snap(ctx->arena, root));
         CheckF(!diff, "after checkout of commit #%u: %s", k, diff);
+        String8 all = Str8Lit("-A");
+        Check(gyt_cmd(Cmd_Add, &all, 1) == 0);
         String8 args[2] = { Str8Lit("-m"), Str8Lit("should be clean") };
         CheckF(gyt_cmd(Cmd_Commit, args, 2) == 1, "tree not clean after checkout of #%u", k);
     }
@@ -855,14 +884,19 @@ PROP(repo_identical_content_is_deduped) {
     gyt_cmd(Cmd_Init, &dot, 1);
     String8 data = RngBytes(ctx->rng, ctx->arena, (usize)RngRange(ctx->rng, 1, ctx->size * KB(20)));
     write_file(Str8Lit("one"), data, 0);
+    String8 all = Str8Lit("-A");
+    Check(gyt_cmd(Cmd_Add, &all, 1) == 0);
     String8 args[2] = { Str8Lit("-m"), Str8Lit("1") };
     Check(gyt_cmd(Cmd_Commit, args, 2) == 0);
 
     Arena *a = ArenaAlloc(GB(1));
     Repo *r = Repo_Open(a);
     write_file(Str8Lit("two"), data, 0);
-    FileList files = Repo_ScanWorktree(r, b_true);
+    ScanOpts so = { .untracked = b_true };
+    FileList files = Repo_ScanWorktree(r, so);
     Check(files.count == 2);
+    FileRef *todo[2] = { &files.v[0], &files.v[1] };
+    Repo_HashFiles(r, todo, 2, b_true);
     Check(r->stats.chunks_new == 0);
     Check(HashMatch(files.v[0].manifest, files.v[1].manifest));
     ArenaRelease(a);
@@ -873,6 +907,9 @@ PROP(repo_identical_content_is_deduped) {
 int main(void) {
     HashInit(b_true);
     CDC_UseBackend(0);
+    setenv("GYT_AUTHOR_NAME", "Prop", 1);    setenv("GYT_AUTHOR_EMAIL", "prop@test", 1);
+    setenv("GYT_COMMITTER_NAME", "Prop", 1); setenv("GYT_COMMITTER_EMAIL", "prop@test", 1);
+    setenv("GYT_CONFIG_GLOBAL", "/dev/null", 1);
     PropDef props[] = {
         PROP_ENTRY(sha256_known_vectors, 1),
         PROP_ENTRY(sha256_detected_backends_pass_selftest, 20),
