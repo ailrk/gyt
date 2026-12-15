@@ -56,6 +56,7 @@ Hash Store_Put(Repo *r, ObjKind kind, String8 payload) {
         OS_Close(fd);
         if (!OS_Rename(tmp, path)) OS_DieF("cannot rename object %.*s", Str8Expand(path));
         if (kind == Obj_Chunk) AtomicFetchAdd(&r->stats.chunks_new, 1);
+        AtomicFetchAdd(&r->stats.objects_new, 1);
         AtomicFetchAdd(&r->stats.bytes_new, payload.size);
     }
     ScratchRelease(scratch);
@@ -153,40 +154,155 @@ internal String8 expect_field(String8 *s, String8 key) {
 }
 
 /* ------------------------------------------------------------------ */
-/* Manifest:
- *   chunker <id>\n size <n>\n content <hex>\n
- *   <hex> <len>\n ...
+/* Manifest (text):
+ *   chunker <id>\n size <n>\n content <hex>\n chunks <n>\n depth <d>\n
+ *   depth 0: <chunk-hex> <len>\n ...
+ *   depth d: <node-hex> <bytes> <chunks>\n ...
+ *
+ * Node (binary, little endian):
+ *   u8 level, then entries: level 1 -> 32 B id + u32 len
+ *                           level k -> 32 B id + u64 bytes + u64 chunks
  */
 
+#define TREE_INLINE   64      /* at most this many entries in the manifest */
+#define TREE_TARGET   64      /* average entries per node */
+#define TREE_MAX      256
+
 String8 Manifest_Encode(Arena *arena, Manifest *m) {
-    usize cap = 64 + m->chunker.size + HASH_HEX_LEN + m->chunk_count * (HASH_HEX_LEN + 1 + 20 + 1);
+    u64 n = m->depth ? m->top_count : m->chunk_count;
+    usize cap = 128 + m->chunker.size + HASH_HEX_LEN + n * (HASH_HEX_LEN + 3 + 2 * 20);
     u8 *buf = (u8*)ArenaPushAligned(arena, cap, 1), *p = buf;
     p = PutBytes(p, Str8Lit("chunker ")); p = PutBytes(p, m->chunker);
     p = PutBytes(p, Str8Lit("\nsize "));  p = PutU64(p, m->size);
-    p = PutBytes(p, Str8Lit("\ncontent ")); p = PutHashHex(p, m->content); *p++ = '\n';
-    for (u64 i = 0; i < m->chunk_count; i++) {
-        p = PutHashHex(p, m->chunks[i].id); *p++ = ' ';
-        p = PutU64(p, m->chunks[i].len);    *p++ = '\n';
+    p = PutBytes(p, Str8Lit("\ncontent ")); p = PutHashHex(p, m->content);
+    p = PutBytes(p, Str8Lit("\nchunks ")); p = PutU64(p, m->chunk_count);
+    p = PutBytes(p, Str8Lit("\ndepth ")); p = PutU64(p, m->depth); *p++ = '\n';
+    for (u64 i = 0; i < n; i++) {
+        if (m->depth) {
+            p = PutHashHex(p, m->top[i].id);  *p++ = ' ';
+            p = PutU64(p, m->top[i].bytes);   *p++ = ' ';
+            p = PutU64(p, m->top[i].chunks);  *p++ = '\n';
+        } else {
+            p = PutHashHex(p, m->chunks[i].id); *p++ = ' ';
+            p = PutU64(p, m->chunks[i].len);    *p++ = '\n';
+        }
     }
     return Str8Range(buf, p);
 }
 
+/* decodes the header and the manifest's own entries (does not expand) */
 Manifest Manifest_Decode(Arena *arena, String8 s) {
     Manifest m = {0};
-    m.chunker = Str8Copy(arena, expect_field(&s, Str8Lit("chunker")));
-    m.size    = Str8ToU64(expect_field(&s, Str8Lit("size")), 10);
-    String8 c = expect_field(&s, Str8Lit("content"));
-    m.content = eat_hash(&c, ' ');
+    m.chunker     = Str8Copy(arena, expect_field(&s, Str8Lit("chunker")));
+    m.size        = Str8ToU64(expect_field(&s, Str8Lit("size")), 10);
+    String8 c     = expect_field(&s, Str8Lit("content"));
+    m.content     = eat_hash(&c, ' ');
+    u64 chunks    = Str8ToU64(expect_field(&s, Str8Lit("chunks")), 10);
+    m.depth       = (u32)Str8ToU64(expect_field(&s, Str8Lit("depth")), 10);
     u64 lines = 0;
     for (usize i = 0; i < s.size; i++) lines += s.str[i] == '\n';
-    m.chunks = PushArrayNoZero(arena, ChunkRef, lines);
-    while (s.size) {
-        String8 line = Str8Eat(&s, '\n');
-        ChunkRef *ref = &m.chunks[m.chunk_count++];
-        ref->id  = eat_hash(&line, ' ');
-        ref->len = (u32)Str8ToU64(line, 10);
+    if (m.depth == 0) {
+        if (lines != chunks) OS_Die(Str8Lit("manifest chunk count mismatch"));
+        m.chunks = PushArrayNoZero(arena, ChunkRef, lines);
+        while (s.size) {
+            String8 line = Str8Eat(&s, '\n');
+            ChunkRef *ref = &m.chunks[m.chunk_count++];
+            ref->id  = eat_hash(&line, ' ');
+            ref->len = (u32)Str8ToU64(line, 10);
+        }
+    } else {
+        m.chunk_count = chunks;
+        m.top = PushArrayNoZero(arena, NodeRef, lines);
+        while (s.size) {
+            String8 line = Str8Eat(&s, '\n');
+            NodeRef *ref = &m.top[m.top_count++];
+            ref->id     = eat_hash(&line, ' ');
+            ref->bytes  = Str8ToU64(Str8Eat(&line, ' '), 10);
+            ref->chunks = Str8ToU64(line, 10);
+        }
     }
     return m;
+}
+
+internal b32 tree_boundary(Hash id) {
+    u64 k;
+    MemCopy(&k, id.b, 8);
+    return k % TREE_TARGET == 0;
+}
+
+internal void put_le(u8 *p, u64 v, u32 n) { for (u32 i = 0; i < n; i++) p[i] = (u8)(v >> (8*i)); }
+internal u64  get_le(u8 const *p, u32 n) { u64 v = 0; for (u32 i = 0; i < n; i++) v |= (u64)p[i] << (8*i); return v; }
+
+Hash Repo_PutManifest(Repo *r, Manifest *m) {
+    ArenaTemp scratch = ScratchGet(&r->arena, 1);
+    m->depth = 0;
+    m->top_count = 0;
+    if (m->chunk_count > TREE_INLINE) {
+        /* level entries start as the chunks themselves */
+        u64 n = m->chunk_count;
+        NodeRef *cur = PushArrayNoZero(scratch.arena, NodeRef, n);
+        for (u64 i = 0; i < n; i++) { cur[i].id = m->chunks[i].id; cur[i].bytes = m->chunks[i].len; cur[i].chunks = 1; }
+        u32 level = 0;
+        while (n > TREE_INLINE) {
+            level++;
+            u32 esize = level == 1 ? 36 : 48;
+            NodeRef *up = PushArrayNoZero(scratch.arena, NodeRef, n);
+            u64 nup = 0;
+            u8 *node = (u8*)ArenaPushAligned(scratch.arena, 1 + TREE_MAX * 48, 1);
+            u64 start = 0;
+            for (u64 i = 0; i < n; i++) {
+                b32 cut = tree_boundary(cur[i].id) || i + 1 - start == TREE_MAX || i + 1 == n;
+                if (!cut) continue;
+                node[0] = (u8)level;
+                u8 *p = node + 1;
+                NodeRef ref = {0};
+                for (u64 k = start; k <= i; k++) {
+                    MemCopy(p, cur[k].id.b, 32);
+                    if (level == 1) put_le(p + 32, cur[k].bytes, 4);
+                    else { put_le(p + 32, cur[k].bytes, 8); put_le(p + 40, cur[k].chunks, 8); }
+                    p += esize;
+                    ref.bytes  += cur[k].bytes;
+                    ref.chunks += cur[k].chunks;
+                }
+                ref.id = Store_Put(r, Obj_Node, Str8Range(node, p));
+                up[nup++] = ref;
+                start = i + 1;
+            }
+            cur = up;
+            n = nup;
+        }
+        m->depth     = level;
+        m->top       = cur;
+        m->top_count = n;
+    }
+    Hash id = Store_Put(r, Obj_Manifest, Manifest_Encode(scratch.arena, m));
+    ScratchRelease(scratch);
+    return id;
+}
+
+/* append the chunks under `ref` (a level-`level` node) to out */
+internal void expand_node(Repo *r, NodeRef ref, u32 level, ChunkRef *out, u64 *count, u64 cap) {
+    ArenaTemp scratch = ScratchGet(0, 0);
+    String8 node = Store_GetKind(scratch.arena, r, ref.id, Obj_Node);
+    u32 esize = level == 1 ? 36 : 48;
+    if (node.size < 1 || node.str[0] != level || (node.size - 1) % esize) OS_Die(Str8Lit("malformed chunk-tree node"));
+    u64 before = *count;
+    for (u8 *p = node.str + 1; p < node.str + node.size; p += esize) {
+        if (level == 1) {
+            if (*count == cap) OS_Die(Str8Lit("chunk-tree has more chunks than its manifest says"));
+            MemCopy(out[*count].id.b, p, 32);
+            out[*count].len = (u32)get_le(p + 32, 4);
+            (*count)++;
+        } else {
+            NodeRef child;
+            MemCopy(child.id.b, p, 32);
+            child.bytes  = get_le(p + 32, 8);
+            child.chunks = get_le(p + 40, 8);
+            expand_node(r, child, level - 1, out, count, cap);
+        }
+    }
+    if (*count - before != ref.chunks) OS_Die(Str8Lit("chunk-tree node count mismatch"));
+    ScratchRelease(scratch);
 }
 
 /* ------------------------------------------------------------------ */
@@ -271,6 +387,12 @@ Manifest Repo_ReadManifest(Arena *arena, Repo *r, Hash id) {
     ArenaTemp scratch = ScratchGet(&arena, 1);
     Manifest m = Manifest_Decode(arena, Store_GetKind(scratch.arena, r, id, Obj_Manifest));
     ScratchRelease(scratch);
+    if (m.depth) {
+        m.chunks = PushArrayNoZero(arena, ChunkRef, m.chunk_count);
+        u64 n = 0;
+        for (u64 i = 0; i < m.top_count; i++) expand_node(r, m.top[i], m.depth, m.chunks, &n, m.chunk_count);
+        if (n != m.chunk_count) OS_Die(Str8Lit("manifest chunk count mismatch"));
+    }
     return m;
 }
 

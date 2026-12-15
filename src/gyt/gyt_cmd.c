@@ -419,6 +419,20 @@ i32 Cmd_Cat(Arena *arena, String8 *args, u32 count) {
     if (!HashFromHex(args[0], &id)) id = Repo_Resolve(r, args[0]);
     ObjKind kind;
     String8 payload = Store_Get(arena, r, id, &kind);
+    if (kind == Obj_Node && payload.size) {        /* binary: print as text */
+        u32 level = payload.str[0], esize = level == 1 ? 36 : 48;
+        OS_PrintF("node level %u\n", level);
+        for (u8 *p = payload.str + 1; p + esize <= payload.str + payload.size; p += esize) {
+            Hash h;
+            MemCopy(h.b, p, 32);
+            u64 a = 0, b = 0;
+            for (u32 k = 0; k < (level == 1 ? 4u : 8u); k++) a |= (u64)p[32 + k] << (8*k);
+            if (level > 1) for (u32 k = 0; k < 8; k++) b |= (u64)p[40 + k] << (8*k);
+            if (level == 1) OS_PrintF("%.*s %llu\n", Str8Expand(HashToHex(arena, h)), (unsigned long long)a);
+            else OS_PrintF("%.*s %llu %llu\n", Str8Expand(HashToHex(arena, h)), (unsigned long long)a, (unsigned long long)b);
+        }
+        return 0;
+    }
     OS_Print(payload);
     return 0;
 }

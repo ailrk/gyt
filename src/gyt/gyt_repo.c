@@ -469,7 +469,7 @@ internal void snapshot_batch(Repo *r, FileRef **files, u64 count, b32 write) {
             m.size        = sf->map.data.size;
             m.chunks      = sf->chunks;
             m.chunk_count = sf->chunk_count;
-            f->manifest   = Store_Put(r, Obj_Manifest, Manifest_Encode(scratch.arena, &m));
+            f->manifest   = Repo_PutManifest(r, &m);
             r->stats.bytes_seen += m.size;
             ScratchRelease(scratch);
         }

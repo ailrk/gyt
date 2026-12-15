@@ -27,15 +27,33 @@ typedef enum {
     Obj_Manifest = 'M',
     Obj_Tree     = 'T',
     Obj_Commit   = 'K',
+    Obj_Node     = 'N',    /* chunk-tree node inside a big manifest (binary) */
 } ObjKind;
 
 typedef struct { Hash id; u32 len; } ChunkRef;
 
+/* reference to a chunk-tree node: what's under it */
+typedef struct { Hash id; u64 bytes; u64 chunks; } NodeRef;
+
+/*
+ * A file's chunk list. Big lists are stored as a content-defined tree
+ * ("prolly tree"): chunk refs are grouped into nodes, a group ending after
+ * any entry whose id is 0 mod 64 (max 256 per node); nodes are grouped the
+ * same way until <= 64 remain, and those go in the manifest. An edit
+ * rewrites one node per level instead of the whole list.
+ *
+ *   depth 0: the manifest lists chunks directly (small files)
+ *   depth d: the manifest lists level-d nodes; a level-1 node lists chunks,
+ *            a level-k node lists level-(k-1) nodes
+ */
 typedef struct {
     String8   chunker;     /* id of the chunker that cut it, e.g. "whole" */
     Hash      content;     /* hash of the whole file, chunker-independent */
     u64       size;
-    ChunkRef *chunks;
+    u32       depth;
+    NodeRef  *top;         /* depth > 0: the manifest's own entries */
+    u64       top_count;
+    ChunkRef *chunks;      /* the full chunk list (expanded by Repo_ReadManifest) */
     u64       chunk_count;
 } Manifest;
 
@@ -81,6 +99,7 @@ typedef struct {
     u64 chunks_new;
     u64 bytes_new;         /* stored payload bytes added */
     u64 bytes_seen;        /* logical bytes chunked */
+    u64 objects_new;
 } SnapStats;
 
 typedef struct StatCache StatCache;
@@ -135,7 +154,8 @@ Tree     Tree_Decode(Arena *arena, String8 s);
 String8  Commit_Encode(Arena *arena, Commit *c);
 Commit   Commit_Decode(Arena *arena, String8 s);
 
-Manifest Repo_ReadManifest(Arena *arena, Repo *r, Hash id);
+Manifest Repo_ReadManifest(Arena *arena, Repo *r, Hash id);   /* expands the tree */
+Hash     Repo_PutManifest(Repo *r, Manifest *m);               /* builds the tree; uses chunks */
 Tree     Repo_ReadTree(Arena *arena, Repo *r, Hash id);
 Commit   Repo_ReadCommit(Arena *arena, Repo *r, Hash id);
 

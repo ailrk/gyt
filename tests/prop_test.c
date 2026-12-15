@@ -329,6 +329,65 @@ PROP(arena_temp_restores_and_aligns) {
 }
 
 /* ------------------------------------------------------------------ */
+/* chunk-tree manifests (needs a store: uses a repo in ctx->tmp) */
+
+internal Repo *tmp_repo(PropCtx *ctx) {
+    Repo_Init(ctx->arena, ctx->tmp);
+    Repo *r = PushStruct(ctx->arena, Repo);
+    r->arena = ctx->arena;
+    r->root  = ctx->tmp;
+    r->dir   = Str8PathJoin(ctx->arena, ctx->tmp, Str8Lit(".gyt"));
+    Repo_SetupParams(r);
+    return r;
+}
+
+internal Manifest rand_manifest(Rng *rng, Arena *a, u64 n) {
+    Manifest m = {0};
+    m.chunker     = Str8Lit("test");
+    m.content     = rand_hash(rng);
+    m.chunk_count = n;
+    m.chunks      = PushArrayNoZero(a, ChunkRef, n + 1);
+    for (u64 i = 0; i < n; i++) { m.chunks[i].id = rand_hash(rng); m.chunks[i].len = (u32)RngRange(rng, 1, 1 << 20); m.size += m.chunks[i].len; }
+    return m;
+}
+
+PROP(manifest_tree_roundtrip) {
+    Repo *r = tmp_repo(ctx);
+    u64 n = RngRange(ctx->rng, 0, RngChance(ctx->rng, 30) ? 70 : ctx->size * 300);
+    Manifest m = rand_manifest(ctx->rng, ctx->arena, n);
+    Hash id = Repo_PutManifest(r, &m);
+    Manifest d = Repo_ReadManifest(ctx->arena, r, id);
+    Check(d.chunk_count == n && d.size == m.size && HashMatch(d.content, m.content));
+    for (u64 i = 0; i < n; i++) CheckF(HashMatch(d.chunks[i].id, m.chunks[i].id) && d.chunks[i].len == m.chunks[i].len, "chunk %llu", (unsigned long long)i);
+    Check(n > 64 ? d.depth > 0 && d.top_count <= 64 : d.depth == 0);
+}
+
+/* one changed / inserted / deleted chunk rewrites ~one node per level */
+PROP(manifest_tree_edit_is_local) {
+    Repo *r = tmp_repo(ctx);
+    u64 n = RngRange(ctx->rng, 1000, 1000 + ctx->size * 300);
+    Manifest m = rand_manifest(ctx->rng, ctx->arena, n);
+    Repo_PutManifest(r, &m);
+    Manifest m2 = m;
+    m2.chunks = PushArrayNoZero(ctx->arena, ChunkRef, n + 1);
+    MemCopy(m2.chunks, m.chunks, sizeof(ChunkRef) * n);
+    u64 pos = RngRange(ctx->rng, 0, n - 1);
+    switch (RngNext(ctx->rng) % 3) {
+        case 0: m2.chunks[pos].id = rand_hash(ctx->rng); break;
+        case 1: MemMove(&m2.chunks[pos + 1], &m2.chunks[pos], sizeof(ChunkRef) * (n - pos));
+                m2.chunks[pos].id = rand_hash(ctx->rng); m2.chunk_count++; break;
+        default: MemMove(&m2.chunks[pos], &m2.chunks[pos + 1], sizeof(ChunkRef) * (n - pos - 1)); m2.chunk_count--; break;
+    }
+    u64 before = r->stats.objects_new;
+    Hash id = Repo_PutManifest(r, &m2);
+    u64 written = r->stats.objects_new - before;
+    Manifest d = Repo_ReadManifest(ctx->arena, r, id);
+    /* manifest + up to 2 nodes per level (an edit at a boundary touches two) */
+    CheckF(written <= 1 + 2 * d.depth + 1, "%llu objects for one edit, depth %u", (unsigned long long)written, d.depth);
+    Check(d.chunk_count == m2.chunk_count);
+}
+
+/* ------------------------------------------------------------------ */
 /* generic diff */
 
 typedef struct { u8 *a, *b; } ByteSeqCtx;
@@ -694,6 +753,8 @@ int main(void) {
         PROP_ENTRY(bindiff_reconstructs_new, 40),
         PROP_ENTRY(bindiff_single_insert_is_exact, 40),
         PROP_ENTRY(manifest_roundtrip, 0),
+        PROP_ENTRY(manifest_tree_roundtrip, 40),
+        PROP_ENTRY(manifest_tree_edit_is_local, 40),
         PROP_ENTRY(tree_roundtrip, 0),
         PROP_ENTRY(commit_roundtrip, 0),
         PROP_ENTRY(str8_eat_join_roundtrip, 0),
