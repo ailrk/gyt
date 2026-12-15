@@ -31,7 +31,7 @@ gyt cat HEAD | grep -q '^tree ' || fail "cat commit"
 # chunk ids are sha256("C" || bytes): check both the SHA-NI and portable paths,
 # on a tiny file and on a multi-block one
 head -c 50000 /dev/urandom > mid.bin
-for mode in hw portable; do
+for mode in "" portable; do
     rm -rf .gyt && GYT_SHA=$mode gyt init >/dev/null && GYT_SHA=$mode gyt commit -m "first" >/dev/null
     for f in hello.txt mid.bin; do
         want=$({ printf C; cat "$f"; } | sha256sum | cut -d' ' -f1)

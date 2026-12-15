@@ -21,6 +21,7 @@ global CmdEntry const g_cmds[] = {
     { "branch",   Cmd_Branch,   "[name]                    list branches, or create one at HEAD" },
     { "checkout", Cmd_Checkout, "[-f] [-b] <branch|rev>    switch the working tree" },
     { "stats",    Cmd_Stats,    "                          storage and dedup numbers" },
+    { "sysinfo",  Cmd_Sysinfo,  "                          detected hardware, chosen backends, speeds" },
     { "cat",      Cmd_Cat,      "<hash|rev>                print a stored object" },
     { "chunk",    Cmd_Chunk,    "<file> [<file2>]          chunk files, measure speed and overlap" },
 };
@@ -32,12 +33,13 @@ internal void usage(void) {
     }
     OS_Print(Str8Lit("\nrevs: HEAD, <branch>, <hash prefix>, each with optional ~N\n"
                      "env:  GYT_AUTHOR (commit author), GYT_NO_CACHE=1 (ignore stat cache),\n"
-                     "      GYT_THREADS=N (default: all cores), GYT_SHA=portable (no SHA-NI)\n"));
+                     "      GYT_THREADS=N, GYT_IO_THREADS=N (default: from the machine), GYT_SHA=<backend>\n"));
 }
 
 int main(int argc, char **argv) {
     Arena *arena = ArenaAlloc(GB(16));  /* virtual; the whole run lives here */
-    HashInit(!Str8Match(OS_GetEnv(Str8Lit("GYT_SHA")), Str8Lit("portable")));
+    String8 sha = OS_GetEnv(Str8Lit("GYT_SHA"));
+    if (!HashUse(sha)) OS_DieF("GYT_SHA=%.*s: no such SHA-256 backend on this CPU (see gyt sysinfo)", Str8Expand(sha));
 
     if (argc < 2 || Str8Match(Str8C(argv[1]), Str8Lit("-h")) || Str8Match(Str8C(argv[1]), Str8Lit("--help"))) {
         usage();

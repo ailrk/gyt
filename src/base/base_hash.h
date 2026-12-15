@@ -16,8 +16,21 @@ typedef struct {
     u32 buf_len;
 } HashCtx;
 
-void    HashInit(b32 allow_hw);     /* pick SHA-NI if the CPU has it; call once from main */
-char const *HashImplName(void);
+/* backends: hardware-specific block functions behind one interface */
+typedef void HashBlocksFn(u32 *state, u8 const *p, usize nblocks);
+typedef struct {
+    char const   *name;      /* "sha-ni", "armv8", "portable" */
+    char const   *desc;
+    b32         (*detect)(void);
+    HashBlocksFn *blocks;
+} HashBackend;
+
+u32                HashBackendCount(void);
+HashBackend const *HashBackendAt(u32 i);
+b32                HashBackendUsable(u32 i);   /* CPU has it and it passes a self-test */
+b32                HashUse(String8 name);      /* "" = best usable; false if not usable */
+void               HashInit(b32 allow_hw);     /* best usable (or portable); call once from main */
+char const        *HashImplName(void);
 void    HashBegin(HashCtx *ctx);
 void    HashUpdate(HashCtx *ctx, String8 data);
 Hash    HashEnd(HashCtx *ctx);

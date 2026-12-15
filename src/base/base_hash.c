@@ -6,6 +6,15 @@
 #define HASH_HAVE_X86 1
 #endif
 
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#include <sys/auxv.h>
+#ifndef HWCAP_SHA2
+#define HWCAP_SHA2 (1 << 6)
+#endif
+#define HASH_HAVE_ARM 1
+#endif
+
 global u32 const sha256_k[64] = {
     0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,0x923f82a4,0xab1c5ed5,
     0xd807aa98,0x12835b01,0x243185be,0x550c7dc3,0x72be5d74,0x80deb1fe,0x9bdc06a7,0xc19bf174,
@@ -90,24 +99,109 @@ internal void sha256_blocks_shani(u32 *state, u8 const *p, usize n) {
 }
 #endif
 
-typedef void Sha256BlocksFn(u32 *state, u8 const *p, usize n);
-global Sha256BlocksFn *g_sha256_blocks = sha256_blocks_portable;
-global char const     *g_sha256_impl   = "portable";
+#if HASH_HAVE_ARM
+/* ARMv8 crypto extensions: sha256h/h2 do 4 rounds, su0/su1 the schedule.
+ * State stays ABCD / EFGH. */
+__attribute__((target("+sha2")))
+internal void sha256_blocks_armv8(u32 *state, u8 const *p, usize n) {
+    uint32x4_t s0 = vld1q_u32(&state[0]), s1 = vld1q_u32(&state[4]);
+    for (usize b = 0; b < n; b++, p += 64) {
+        uint32x4_t abcd = s0, efgh = s1;
+        uint32x4_t w[4];
+        for (u32 i = 0; i < 4; i++) {
+            w[i] = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(p + 16*i)));
+        }
+#pragma GCC unroll 16
+        for (u32 i = 0; i < 16; i++) {
+            uint32x4_t wk = vaddq_u32(w[i & 3], vld1q_u32(&sha256_k[4*i]));
+            if (i < 12) {   /* schedule the words for group i + 4 */
+                w[i & 3] = vsha256su1q_u32(vsha256su0q_u32(w[i & 3], w[(i + 1) & 3]), w[(i + 2) & 3], w[(i + 3) & 3]);
+            }
+            uint32x4_t t = s0;
+            s0 = vsha256hq_u32(s0, s1, wk);
+            s1 = vsha256h2q_u32(s1, t, wk);
+        }
+        s0 = vaddq_u32(s0, abcd);
+        s1 = vaddq_u32(s1, efgh);
+    }
+    vst1q_u32(&state[0], s0);
+    vst1q_u32(&state[4], s1);
+}
+#endif
 
-void HashInit(b32 allow_hw) {
-    g_sha256_blocks = sha256_blocks_portable;
-    g_sha256_impl   = "portable";
+/* ------------------------------------------------------------------ */
+/* backends: picked once at startup; a hardware backend is only used if
+ * the CPU says it has the feature AND it agrees with the portable code on
+ * a self-test, so a broken fast path can never write bad hashes */
+
+internal b32 detect_always(void) { return b_true; }
 #if HASH_HAVE_X86
+internal b32 detect_shani(void) {
     u32 a, b, c, d;
     b32 sse41 = __get_cpuid(1, &a, &b, &c, &d) && (c & bit_SSE4_1);
     b32 sha   = __get_cpuid_count(7, 0, &a, &b, &c, &d) && (b & (1u << 29));
-    if (allow_hw && sse41 && sha) {
-        g_sha256_blocks = sha256_blocks_shani;
-        g_sha256_impl   = "sha-ni";
-    }
-#else
-    Unused(allow_hw);
+    return sse41 && sha;
+}
 #endif
+#if HASH_HAVE_ARM
+internal b32 detect_armv8(void) { return (getauxval(AT_HWCAP) & HWCAP_SHA2) != 0; }
+#endif
+
+/* best first */
+global HashBackend const g_hash_backends[] = {
+#if HASH_HAVE_X86
+    { "sha-ni",   "x86 SHA extensions",     detect_shani,  sha256_blocks_shani },
+#endif
+#if HASH_HAVE_ARM
+    { "armv8",    "ARMv8 SHA2 extensions",  detect_armv8,  sha256_blocks_armv8 },
+#endif
+    { "portable", "plain C",                detect_always, sha256_blocks_portable },
+};
+
+global HashBlocksFn *g_sha256_blocks = sha256_blocks_portable;
+global char const   *g_sha256_impl   = "portable";
+
+u32 HashBackendCount(void) { return ArrayCount(g_hash_backends); }
+HashBackend const *HashBackendAt(u32 i) { return &g_hash_backends[i]; }
+
+internal Hash hash_with(HashBlocksFn *fn, String8 data) {
+    HashBlocksFn *saved = g_sha256_blocks;
+    g_sha256_blocks = fn;
+    Hash h = HashBytes(data);
+    g_sha256_blocks = saved;
+    return h;
+}
+
+b32 HashBackendUsable(u32 i) {
+    HashBackend const *b = &g_hash_backends[i];
+    if (!b->detect()) return b_false;
+    if (b->blocks == sha256_blocks_portable) return b_true;
+    /* self-test: lengths around block and padding boundaries */
+    u8 buf[1031];
+    u64 x = 0x243f6a8885a308d3ull;
+    for (u32 k = 0; k < sizeof(buf); k++) { x = x * 6364136223846793005ull + 1442695040888963407ull; buf[k] = (u8)(x >> 56); }
+    u32 lens[] = { 0, 3, 55, 56, 63, 64, 65, 127, 128, 200, 1031 };
+    for (u32 k = 0; k < ArrayCount(lens); k++) {
+        String8 d = Str8(buf, lens[k]);
+        if (!HashMatch(hash_with(b->blocks, d), hash_with(sha256_blocks_portable, d))) return b_false;
+    }
+    return b_true;
+}
+
+b32 HashUse(String8 name) {
+    for (u32 i = 0; i < ArrayCount(g_hash_backends); i++) {
+        HashBackend const *b = &g_hash_backends[i];
+        if (name.size && !Str8Match(name, Str8C(b->name))) continue;
+        if (!HashBackendUsable(i)) { if (name.size) return b_false; continue; }
+        g_sha256_blocks = b->blocks;
+        g_sha256_impl   = b->name;
+        return b_true;
+    }
+    return b_false;
+}
+
+void HashInit(b32 allow_hw) {
+    if (!allow_hw || !HashUse(Str8(0, 0))) HashUse(Str8Lit("portable"));
 }
 
 char const *HashImplName(void) { return g_sha256_impl; }

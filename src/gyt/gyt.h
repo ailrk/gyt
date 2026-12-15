@@ -130,6 +130,9 @@ typedef struct {
     b32        cache_dirty; /* worktree differs from what statcache holds */
     u32        threads;    /* worker threads for CPU work (hashing) */
     u32        io_threads; /* worker threads that write files */
+    u64        batch_bytes;/* max bytes mapped/in flight per batch */
+    OS_SysInfo sys;
+    OS_StorageKind storage;
     SnapStats  stats;      /* updated atomically */
 } Repo;
 
@@ -224,5 +227,6 @@ i32 Cmd_Stats(Arena *arena, String8 *args, u32 count);
 i32 Cmd_Cat(Arena *arena, String8 *args, u32 count);
 i32 Cmd_Chunk(Arena *arena, String8 *args, u32 count);
 i32 Cmd_Diff(Arena *arena, String8 *args, u32 count);
+i32 Cmd_Sysinfo(Arena *arena, String8 *args, u32 count);
 
 #endif /* GYT_H */

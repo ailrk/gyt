@@ -251,7 +251,6 @@ i32 Cmd_Branch(Arena *arena, String8 *args, u32 count) {
  */
 
 #define OUT_BATCH_FILES 256
-#define OUT_BATCH_BYTES GB(4)
 #define OUT_JOB_BYTES   MB(4)
 
 typedef struct {
@@ -380,7 +379,7 @@ internal void materialize_batch(Repo *r, FileRef **files, u64 count) {
 internal void materialize_all(Repo *r, FileRef **files, u64 count) {
     for (u64 lo = 0; lo < count;) {
         u64 hi = lo, bytes = 0;
-        while (hi < count && hi - lo < OUT_BATCH_FILES && (hi == lo || bytes + files[hi]->size <= OUT_BATCH_BYTES)) {
+        while (hi < count && hi - lo < OUT_BATCH_FILES && (hi == lo || bytes + files[hi]->size <= r->batch_bytes)) {
             bytes += files[hi]->size;
             hi++;
         }
@@ -591,5 +590,56 @@ i32 Cmd_Chunk(Arena *arena, String8 *args, u32 count) {
         }
         OS_FileUnmap(map);
     }
+    return 0;
+}
+
+/* what gyt detected about this machine and what it chose; works outside a repo */
+i32 Cmd_Sysinfo(Arena *arena, String8 *args, u32 count) {
+    Unused(args);
+    if (count) OS_Die(Str8Lit("sysinfo takes no arguments"));
+    Repo tmp = {0};
+    tmp.arena = arena;
+    tmp.root  = OS_GetCwd(arena);
+    Repo_SetupParams(&tmp);
+    Repo *r = &tmp;
+
+    char const *storage[] = { "unknown", "solid state", "rotational", "memory (tmpfs)" };
+    OS_PrintF("cpu:      %s, %u usable threads\n", r->sys.arch, r->sys.cores);
+    OS_PrintF("memory:   %.*s total, %.*s available\n", Str8Expand(fmt_bytes(arena, r->sys.ram_total)),
+              Str8Expand(fmt_bytes(arena, r->sys.ram_available)));
+    OS_PrintF("storage:  %s (%.*s)\n", storage[r->storage], Str8Expand(r->root));
+    OS_PrintF("chosen:   %u hash threads, %u write threads, batches of %.*s\n", r->threads, r->io_threads,
+              Str8Expand(fmt_bytes(arena, r->batch_bytes)));
+
+    /* throughput on 64 MiB of pseudo-random bytes, one thread */
+    usize n = MB(64);
+    u8 *buf = (u8*)ArenaPush(arena, n);
+    u64 x = 0x9e3779b97f4a7c15ull;
+    for (usize i = 0; i < n; i += 8) { x ^= x << 13; x ^= x >> 7; x ^= x << 17; MemCopy(buf + i, &x, 8); }
+    String8 d = Str8(buf, n);
+
+    char const *active = HashImplName();
+    OS_Print(Str8Lit("sha256:\n"));
+    for (u32 i = 0; i < HashBackendCount(); i++) {
+        HashBackend const *b = HashBackendAt(i);
+        b32 detected = b->detect(), usable = HashBackendUsable(i);
+        b32 is_active = Str8Match(Str8C(b->name), Str8C(active));
+        if (!usable) {
+            OS_PrintF("    %-9s %-24s %s\n", b->name, b->desc, detected ? "FAILED self-test, not used" : "not on this CPU");
+            continue;
+        }
+        HashUse(Str8C(b->name));
+        u64 t0 = OS_TimeNs();
+        HashBytes(d);
+        f64 secs = (f64)(OS_TimeNs() - t0) / 1e9;
+        OS_PrintF("  %s %-9s %-24s %6.0f MiB/s\n", is_active ? "*" : " ", b->name, b->desc, 64.0 / secs);
+    }
+    HashUse(Str8C(active));
+
+    u64 t0 = OS_TimeNs();
+    for (usize at = 0; at < n;) at += CDC_Cut(&r->cdc, buf + at, n - at);
+    f64 secs = (f64)(OS_TimeNs() - t0) / 1e9;
+    OS_PrintF("chunker:\n  * %.*s  %6.0f MiB/s\n", Str8Expand(r->cdc_id), 64.0 / secs);
+    OS_Print(Str8Lit("\noverride with GYT_SHA=<name>, GYT_THREADS=N, GYT_IO_THREADS=N\n"));
     return 0;
 }

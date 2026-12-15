@@ -11,6 +11,9 @@
 #include <sys/stat.h>
 #include <pthread.h>
 #include <sched.h>
+#include <sys/sysinfo.h>
+#include <sys/sysmacros.h>
+#include <sys/vfs.h>
 #include <stdarg.h>
 #include <stdio.h>   /* vsnprintf only */
 
@@ -291,3 +294,55 @@ u32 OS_CoreCount(void) {
 }
 
 u32 OS_ThreadId(void) { return (u32)gettid(); }
+
+OS_SysInfo OS_GetSysInfo(void) {
+    OS_SysInfo si = {0};
+    si.cores     = OS_CoreCount();
+    si.page_size = (u32)sysconf(_SC_PAGESIZE);
+    struct sysinfo s;
+    if (sysinfo(&s) == 0) {
+        si.ram_total     = (u64)s.totalram * s.mem_unit;
+        si.ram_available = ((u64)s.freeram + (u64)s.bufferram) * s.mem_unit;
+    }
+    /* MemAvailable counts reclaimable page cache too; prefer it */
+    ArenaTemp scratch = ScratchGet(0, 0);
+    String8 mi = OS_FileRead(scratch.arena, Str8Lit("/proc/meminfo"));
+    usize at = Str8FindSubstr(mi, Str8Lit("MemAvailable:"));
+    if (at != STR8_NOT_FOUND) {
+        String8 v = Str8Trim(Str8Skip(mi, at + 13));
+        si.ram_available = Str8ToU64(v, 10) * 1024;
+    }
+    ScratchRelease(scratch);
+#if defined(__x86_64__)
+    si.arch = "x86_64";
+#elif defined(__aarch64__)
+    si.arch = "aarch64";
+#else
+    si.arch = "other";
+#endif
+    return si;
+}
+
+OS_StorageKind OS_StorageOf(String8 path) {
+    ArenaTemp scratch = ScratchGet(0, 0);
+    char *p = Str8CStr(scratch.arena, path);
+    OS_StorageKind kind = OS_Storage_Unknown;
+    struct statfs fs;
+    struct stat st;
+    if (statfs(p, &fs) == 0 && (fs.f_type == 0x01021994 /* tmpfs */ || fs.f_type == 0x858458f6 /* ramfs */)) {
+        kind = OS_Storage_Memory;
+    } else if (stat(p, &st) == 0) {
+        /* a partition has no queue/ of its own; its parent disk does */
+        u32 maj = major(st.st_dev), min = minor(st.st_dev);
+        String8 tries[2] = {
+            Str8F(scratch.arena, "/sys/dev/block/%u:%u/queue/rotational", maj, min),
+            Str8F(scratch.arena, "/sys/dev/block/%u:%u/../queue/rotational", maj, min),
+        };
+        for (u32 i = 0; i < 2 && kind == OS_Storage_Unknown; i++) {
+            String8 v = Str8Trim(OS_FileRead(scratch.arena, tries[i]));
+            if (v.size) kind = v.str[0] == '1' ? OS_Storage_Rotational : OS_Storage_Solid;
+        }
+    }
+    ScratchRelease(scratch);
+    return kind;
+}

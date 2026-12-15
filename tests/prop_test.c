@@ -71,6 +71,26 @@ PROP(sha256_known_vectors) {
     }
 }
 
+/* a backend the CPU claims to support must agree with portable; otherwise
+ * it would be silently skipped and hw == portable would pass trivially */
+PROP(sha256_detected_backends_pass_selftest) {
+    Unused(ctx);
+    for (u32 i = 0; i < HashBackendCount(); i++) {
+        HashBackend const *b = HashBackendAt(i);
+        if (b->detect()) CheckF(HashBackendUsable(i), "backend %s detected but fails self-test", b->name);
+    }
+    /* and each usable one hashes random data like portable */
+    for (u32 i = 0; i < HashBackendCount(); i++) {
+        if (!HashBackendUsable(i)) continue;
+        String8 d = RngBytes(ctx->rng, ctx->arena, (usize)RngRange(ctx->rng, 0, 100000));
+        Check(HashUse(Str8C(HashBackendAt(i)->name)));
+        Hash h = HashBytes(d);
+        Check(HashUse(Str8Lit("portable")));
+        CheckF(HashMatch(h, HashBytes(d)), "backend %s disagrees", HashBackendAt(i)->name);
+    }
+    HashInit(b_true);
+}
+
 PROP(sha256_streaming_eq_oneshot) {
     String8 d = RngBytes(ctx->rng, ctx->arena, (usize)RngRange(ctx->rng, 0, ctx->size * 50));
     Check(HashMatch(sha_split(ctx->rng, d), HashBytes(d)));
@@ -740,6 +760,7 @@ int main(void) {
     HashInit(b_true);
     PropDef props[] = {
         PROP_ENTRY(sha256_known_vectors, 1),
+        PROP_ENTRY(sha256_detected_backends_pass_selftest, 20),
         PROP_ENTRY(sha256_streaming_eq_oneshot, 0),
         PROP_ENTRY(sha256_hw_eq_portable, 0),
         PROP_ENTRY(hash_hex_roundtrip, 0),

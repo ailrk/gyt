@@ -22,10 +22,20 @@ void Repo_SetupParams(Repo *r) {
     r->cdc       = CDC_MakeParams((u32)CDC_MIN, (u32)CDC_AVG, (u32)CDC_MAX);
     r->cdc_id    = Str8F(r->arena, "fastcdc-gear1:%u/%u/%u", r->cdc.min, r->cdc.avg, r->cdc.max);
     r->whole_max = WHOLE_MAX;
+    /* adapt to the machine: CPU work uses every usable core; writes on a
+     * spinning disk use 2 threads (more just seeks); batches stay within
+     * a quarter of RAM so data read in one phase is still cached in the next */
+    r->sys       = OS_GetSysInfo();
+    r->storage   = r->root.size ? OS_StorageOf(r->root) : OS_Storage_Unknown;
     String8 t    = OS_GetEnv(Str8Lit("GYT_THREADS"));
-    r->threads   = t.size ? (u32)Str8ToU64(t, 10) : OS_CoreCount();
+    r->threads   = t.size ? (u32)Str8ToU64(t, 10) : r->sys.cores;
     r->threads   = Clamp(1, r->threads, 256);
-    r->io_threads = r->threads;
+    String8 io   = OS_GetEnv(Str8Lit("GYT_IO_THREADS"));
+    r->io_threads = io.size ? (u32)Str8ToU64(io, 10)
+                  : r->storage == OS_Storage_Rotational ? Min(2u, r->threads) : r->threads;
+    r->io_threads = Clamp(1, r->io_threads, 256);
+    u64 ram = r->sys.ram_total ? r->sys.ram_total : GB(4);
+    r->batch_bytes = Clamp(MB(64), ram / 4, GB(4));
 }
 
 void Repo_Init(Arena *arena, String8 path) {
@@ -335,7 +345,6 @@ void Repo_SaveCache(Repo *r, FileList files) {
  */
 
 #define BATCH_FILES 2048
-#define BATCH_BYTES GB(4)
 
 typedef struct {
     FileRef  *f;
@@ -453,7 +462,7 @@ internal void snapshot_batch(Repo *r, FileRef **files, u64 count, b32 write) {
         }
     }
     c.next = 0;
-    threads = (u32)Min((u64)r->threads, c.job_count);
+    threads = (u32)Min((u64)(write ? r->io_threads : r->threads), c.job_count);
     OS_ParallelRun(threads ? threads : 1, snap_hash_worker, &c);
 
     /* C */
@@ -568,7 +577,7 @@ FileList Repo_ScanWorktree(Repo *r, b32 snapshot) {
 
     for (u64 lo = 0; lo < todo_count;) {
         u64 hi = lo, bytes = 0;
-        while (hi < todo_count && hi - lo < BATCH_FILES && (hi == lo || bytes + todo[hi]->size <= BATCH_BYTES)) {
+        while (hi < todo_count && hi - lo < BATCH_FILES && (hi == lo || bytes + todo[hi]->size <= r->batch_bytes)) {
             bytes += todo[hi]->size;
             hi++;
         }

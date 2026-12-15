@@ -72,6 +72,19 @@ void    OS_MemRelease(void *ptr, usize size);
 typedef void OS_ThreadFn(void *ctx);
 void    OS_ParallelRun(u32 count, OS_ThreadFn *fn, void *ctx);
 u32     OS_CoreCount(void);
+
+/* what the machine looks like, for choosing threads and batch sizes */
+typedef struct {
+    u32         cores;          /* usable (affinity), not just installed */
+    u64         ram_total;
+    u64         ram_available;
+    u32         page_size;
+    char const *arch;
+} OS_SysInfo;
+OS_SysInfo OS_GetSysInfo(void);
+
+typedef enum { OS_Storage_Unknown, OS_Storage_Solid, OS_Storage_Rotational, OS_Storage_Memory } OS_StorageKind;
+OS_StorageKind OS_StorageOf(String8 path);   /* the device holding path */
 u32     OS_ThreadId(void);
 
 /* misc */

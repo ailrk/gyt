@@ -47,6 +47,20 @@ test: prop debug
     just build
     sh tests/run.sh dist/gyt
 
+# property tests on aarch64 under qemu (exercises the ARMv8 SHA backend);
+# cross compiler and qemu come from the flake's pinned nixpkgs
+test-arm:
+    #!/bin/sh
+    set -eu
+    out=$(nix build --no-link --print-out-paths --inputs-from . nixpkgs#qemu-user nixpkgs#pkgsCross.aarch64-multiplatform.stdenv.cc)
+    qemu=$(echo "$out" | grep qemu-user)/bin/qemu-aarch64
+    cc=$(echo "$out" | grep -v -- -man | grep gcc-wrapper)/bin/aarch64-unknown-linux-gnu-gcc
+    mkdir -p dist
+    $cc {{warn}} -Wno-unused-function -O2 {{lib}} tests/prop.c tests/prop_test.c {{libs}} -o dist/prop-arm
+    $cc {{warn}} -O2 {{srcs}} {{libs}} -o dist/gyt-arm
+    $qemu -cpu max dist/gyt-arm sysinfo | sed -n '/sha256/,/chunker/p'
+    PROP_N=${PROP_N:-30} $qemu -cpu max dist/prop-arm
+
 # benchmark: makes its own data, cleans up after (BENCH_MB=1024, BENCH_DIR=/tmp)
 bench: build
     sh tests/bench.sh dist/gyt
