@@ -373,6 +373,31 @@ chmod u+w "$f" && printf 'X' | dd of="$f" bs=1 seek=20 conv=notrunc 2>/dev/null
 if gyt cat-file -p "$c" >/dev/null 2>&1; then fail "a damaged compressed object is caught"; fi
 ok "compression"
 
+# --- fsck: whole repositories pass, every kind of damage is reported
+cd "$T" && rm -rf fk && mkdir fk && cd fk && gyt init -q
+head -c 3000000 /dev/urandom > big.bin && seq 1 5000 > t.txt && mkdir d && echo 1 > d/1
+GYT_PACK=always gyt add -A && gyt commit -qm one && echo x >> t.txt && gyt commit -qam two
+gyt fsck 2>&1 | grep -q "no problems" || fail "fsck: a whole repository"
+gyt fsck --deep -q || fail "fsck --deep"
+copy() { rm -rf ../fkc && mkdir ../fkc && cp -a .gyt ../fkc/ && chmod -R u+w ../fkc/.gyt && cd ../fkc; }
+copy; f=$(find .gyt/objects -type f ! -path '*/pack/*' | head -1); printf X | dd of="$f" bs=1 seek=10 conv=notrunc 2>/dev/null
+gyt fsck -q > out.txt && fail "fsck: corrupt loose object exits 1"; grep -q "corrupt (hash mismatch)" out.txt || fail "fsck: corrupt loose object"
+cd ../fk; copy; p=$(ls .gyt/objects/pack/*.pack); printf X | dd of="$p" bs=1 seek=1500000 conv=notrunc 2>/dev/null
+gyt fsck -q > out.txt && fail "fsck: corrupt pack exits 1"; grep -q "entry [0-9]*: object .* is corrupt" out.txt || fail "fsck: corrupt pack entry"
+cd ../fk; copy; tree=$(gyt cat-file -p HEAD | sed -n 's/^tree //p'); rm -f ".gyt/objects/$(echo "$tree" | cut -c1-2)/$(echo "$tree" | cut -c3-)"
+gyt fsck -q | grep -q "^missing tree $tree" || fail "fsck: missing object"
+cd ../fk; copy; echo garbage > .gyt/refs/heads/bad
+gyt fsck -q | grep -q "refs/heads/bad: invalid ref" || fail "fsck: bad ref"
+cd ../fk; copy; truncate -s 500 "$(ls .gyt/objects/pack/*.idx)"
+gyt fsck -q | grep -q "damaged and can't be read" || fail "fsck: damaged pack index"
+cd ../fk; copy; gyt switch -q -c side && echo s > s && gyt add s && gyt commit -qm side && gyt switch -q master && gyt branch -D side >/dev/null
+gyt fsck -q | grep -q dangling && fail "fsck: the reflog keeps a deleted branch's commits"
+gyt reflog expire --expire=now --all && gyt fsck -q | grep -q "^dangling commit" || fail "fsck: dangling commit"
+touch .gyt/objects/ab/x.tmp1 && gyt fsck -q | grep -q "notice: leftover file objects/ab/x.tmp1" || fail "fsck: leftovers"
+gyt fsck -q >/dev/null || fail "fsck: dangling commits and leftovers aren't errors"
+cd "$T/fk" && rm -rf ../fkc
+ok "fsck"
+
 # --- corruption is detected
 obj=$(find .gyt/objects -type f ! -path '*/pack/*' | head -n 1)
 chmod u+w "$obj"

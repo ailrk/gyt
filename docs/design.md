@@ -116,8 +116,21 @@ Rules the store follows:
   into place. A crash never leaves a half-written object under a real id.
   Several threads (or processes) may write the same object at the same time;
   they all produce identical bytes and the last rename wins harmlessly.
+- **Durable before referenced.** A rename survives a crash only if the data
+  reached the disk first, or the filesystem may keep the new name with an
+  empty file. So, unless `core.fsync` is off (or `GYT_FSYNC=0`): refs, the
+  index, `HEAD`, config and pack indexes (all written as temporary file +
+  rename) are flushed before the rename and their directory after it; a
+  pack's data is flushed before its index is written; and loose objects,
+  which an `add` may write by the hundred, are not flushed one by one but
+  remembered and flushed together (with their fan-out directories) right
+  before a ref or the index is written, the moment something starts
+  pointing at them; past 256 of them the whole filesystem is flushed in
+  one call (`syncfs`). On an NVMe disk that costs about 1 ms per command.
+  Reflog appends and working-tree files are not flushed, as in git.
 - **Verified reads.** Every read recomputes the hash and compares it with the
-  id. Corruption is detected the moment the object is used.
+  id. Corruption is detected the moment the object is used, and
+  `gyt fsck` checks everything at once (9.3).
 - **Fan-out directories.** The 256 directories `00`..`ff` are created at
   `init`, so storing an object never needs a `mkdir`.
 
@@ -989,6 +1002,7 @@ types; it is the place to start reading. The modules, lowest first:
 | `gyt_store` | objects on disk, formats, chunk-tree manifests |
 | `gyt_pack` | packs: many objects in one file, for operations that write a lot |
 | `gyt_gc` | gc: repacking, pruning unreachable objects, automatic gc |
+| `gyt_fsck` | fsck: every object, pack and ref checked |
 | `gyt_chunk` | chunking a buffer (two-phase on all threads when possible) |
 | `gyt_repo` | init and open, refs, revisions, ancestry, the hashing pipeline, trees |
 | `gyt_config` | git-style config files, identities |
@@ -1034,8 +1048,30 @@ uses scratch.
 Like git, gyt stops at the first fatal error: `OS_Die` prints
 `fatal: <message>` and exits with code 128. There is no error propagation
 through return values. Because objects and refs are always written to a
-temporary file and renamed, stopping at any point leaves the repository
-consistent.
+temporary file and renamed (and flushed in the right order, 3.1), stopping
+at any point, even by a power cut, leaves the repository consistent.
+
+`gyt fsck` checks that it is:
+
+1. every stored copy of every object, each loose file and each pack entry,
+   in parallel: the record decodes and hashes to its id; each pack index is
+   sorted, has a consistent fanout and only points inside its pack; a pack
+   whose index can't be read is reported by name;
+2. from every root (refs, HEAD, the index, the reflogs, a merge or rebase
+   in progress), every referenced object exists and has the right kind,
+   tree entries agree with their manifests (size and content hash),
+   manifests and chunk-tree nodes add up (sizes, chunk counts, levels) and
+   chunks have the sizes their manifests say; `--deep` also recomputes
+   each file version's content hash from its chunks;
+3. refs that don't parse or point nowhere are errors; leftovers of
+   interrupted writes (temporary objects and packs, ref lock files, a dead
+   gc's lock) are notices.
+
+Unreachable commits that no other unreachable commit has as parent are
+listed as `dangling commit` (`--unreachable` lists every unreachable
+object). The exit status is 1 only for real problems. Decoding errors
+inside the walk are caught (a die hook jumps back) and reported like any
+other. It checks 300 MB in 0.05 s from the page cache on 4 cores.
 
 ### 9.4 Portability
 
@@ -1089,5 +1125,5 @@ What is missing, roughly in order:
    benchmark), and format-aware chunkers as plugins (tensor boundaries in
    model files, entries in archives).
 3. **Interactive rebase, annotated tags.**
-4. **Windows** (`os_win32.c`), `fsck`, and the CRDT
+4. **Windows** (`os_win32.c`) and the CRDT
    mode (syncing application state between peers, local-first style).

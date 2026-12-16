@@ -28,6 +28,7 @@
  *   gyt_store     objects on disk, codecs, chunk-tree manifests
  *   gyt_pack      many objects in one file (for operations that write a lot)
  *   gyt_gc        repacking and pruning (gc, and gc --auto after commit/fetch/push)
+ *   gyt_fsck      checking every object, pack and ref
  *   gyt_chunk     chunking a buffer (two-phase on all threads when possible)
  *   gyt_repo      init/open, refs, revisions, ancestry, hashing pipeline, trees
  *   gyt_config    git-style config files, identities
@@ -200,6 +201,10 @@ typedef struct {
     u32        compress;      /* level for new objects, 0 = off (core.compression, GYT_COMPRESS) */
     PackState  packs;
     String8    reflog_msg;    /* why refs are moving, for the reflog (Repo_SetReflogMsg) */
+    /* loose objects written but not yet flushed (Store_Durable) */
+    u32        dur_lock, dur_count;
+    b32        dur_overflow;
+    Hash       dur_ids[256];
     b32        no_stat_cache; /* GYT_NO_CACHE: re-hash tracked files instead of trusting stat info */
     SnapStats  stats;         /* updated atomically */
 } Repo;
@@ -227,6 +232,7 @@ String8  Store_GetKind(Arena *arena, Repo *r, Hash id, ObjKind want);
 b32      Store_Exists(Repo *r, Hash id);
 String8  Store_ObjPath(Arena *arena, Repo *r, Hash id);
 Hash     Store_ChunkId(String8 data);                            /* id a chunk with these bytes has */
+Hash     Store_ObjId(ObjKind kind, String8 payload);             /* id of any object */
 ObjKind  Store_KindOf(Repo *r, Hash id);                         /* 0 if missing */
 /* records: an object as stored ("gy1" kind payload, or "gyz" compressed) */
 String8  Store_EncodeRecord(Arena *arena, Repo *r, ObjKind kind, String8 payload);   /* compressed if worth it */
@@ -234,6 +240,7 @@ b32      Store_DecodeRecord(Arena *arena, String8 rec, ObjKind *kind, String8 *p
 b32      Store_RecordIsCompressed(String8 rec);
 String8  Store_GetRecord(Arena *arena, Repo *r, Hash id, ObjKind *kind);   /* checked, as stored */
 Hash     Store_PutRecord(Repo *r, String8 rec);              /* checked, stored as is; zero id if malformed */
+void     Store_Durable(Repo *r);   /* loose objects written so far reach the disk; before refs/index point at them */
 u64      Store_FindPrefix(Arena *arena, Repo *r, String8 hex, Hash **out);  /* loose and packed ids starting with hex */
 
 /* packs (gyt_pack.c). An operation that writes many objects brackets its
@@ -255,6 +262,8 @@ u32       Pack_List(Arena *arena, Repo *r, PackInfo **out);  /* sealed packs, re
 u64       Pack_Ids(Arena *arena, Repo *r, String8 name, Hash **out);
 void      Pack_Delete(Repo *r, String8 name);
 void      Pack_RemoveStale(Repo *r, u64 older_than_ns);      /* dead writers' tmp files */
+b32       Pack_Entry(Repo *r, String8 name, u64 k, Hash *id, String8 *rec);   /* fsck: entry k, as stored */
+String8List Pack_Verify(Arena *arena, Repo *r, String8 name);  /* fsck: structural problems */
 
 /* gc (gyt_gc.c) */
 void      Gc_Auto(Repo *r, b32 quiet);          /* cheap repack when there are many loose objects or packs */
@@ -616,6 +625,6 @@ CmdFn Cmd_Init, Cmd_Add, Cmd_Rm, Cmd_Mv, Cmd_Commit, Cmd_Status, Cmd_Restore, Cm
       Cmd_Config, Cmd_RevParse, Cmd_CatFile, Cmd_LsFiles, Cmd_LsTree, Cmd_HashObject,
       Cmd_CheckIgnore, Cmd_CheckAttr,
       Cmd_Clone, Cmd_Fetch, Cmd_Pull, Cmd_Push, Cmd_Remote, Cmd_LsRemote, Cmd_Serve, Cmd_Daemon, Cmd_HttpBackend,
-      Cmd_Stats, Cmd_Chunk, Cmd_Sysinfo, Cmd_Gc, Cmd_Reflog, Cmd_Stash, Cmd_Rebase;
+      Cmd_Stats, Cmd_Chunk, Cmd_Sysinfo, Cmd_Gc, Cmd_Reflog, Cmd_Stash, Cmd_Rebase, Cmd_Fsck;
 
 #endif /* GYT_H */

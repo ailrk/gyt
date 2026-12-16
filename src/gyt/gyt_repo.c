@@ -40,6 +40,9 @@ void Repo_SetupParams(Repo *r) {
     if (!cz.size && r->dir.size) cz = Config_GetOr(r->arena, r, Str8Lit("core.compression"), Str8Lit(""));
     r->compress  = !cz.size ? 1 : Str8Match(cz, Str8Lit("false")) || Str8Match(cz, Str8Lit("off")) ? 0
                  : Str8Match(cz, Str8Lit("true")) ? 1 : (u32)Min(Str8ToU64(cz, 10), 3ull);
+    String8 fs   = OS_GetEnv(Str8Lit("GYT_FSYNC"));
+    if (!fs.size && r->dir.size) fs = Config_GetOr(r->arena, r, Str8Lit("core.fsync"), Str8Lit(""));
+    OS_SetFsync(!(Str8Match(fs, Str8Lit("0")) || Str8Match(fs, Str8Lit("false")) || Str8Match(fs, Str8Lit("off")) || Str8Match(fs, Str8Lit("no"))));
     String8 pm   = OS_GetEnv(Str8Lit("GYT_PACK"));
     r->pack_mode = Str8Match(pm, Str8Lit("always")) ? 1 : Str8Match(pm, Str8Lit("never")) ? -1 : 0;
 }
@@ -255,6 +258,7 @@ b32 Repo_ReadRef(Repo *r, String8 full, Hash *out) {
 }
 
 void Repo_WriteSymref(Repo *r, String8 full, String8 target) {
+    Store_Durable(r);
     ArenaTemp scratch = ScratchGet(0, 0);
     String8 path = Str8PathJoin(scratch.arena, r->dir, full);
     OS_MkDirP(Str8PathDir(path));
@@ -263,6 +267,7 @@ void Repo_WriteSymref(Repo *r, String8 full, String8 target) {
 }
 
 b32 Repo_UpdateRef(Repo *r, String8 full, Hash old, Hash neu, String8 *why) {
+    Store_Durable(r);
     ArenaTemp scratch = ScratchGet(0, 0);
     String8 path = Str8PathJoin(scratch.arena, r->dir, full);
     String8 lock = Str8Cat2(scratch.arena, path, Str8Lit(".lock"));
@@ -286,8 +291,10 @@ b32 Repo_UpdateRef(Repo *r, String8 full, Hash old, Hash neu, String8 *why) {
             ok = b_true;
         } else {
             OS_WriteAll(fd, Str8Cat2(scratch.arena, HashToHex(scratch.arena, neu), Str8Lit("\n")));
+            if (OS_FsyncOn()) OS_FileSync(fd);
             OS_Close(fd);
             ok = OS_Rename(lock, path);
+            if (ok && OS_FsyncOn()) OS_PathSync(Str8PathDir(path));
             if (!ok) { *why = Str8Lit("failed to write"); OS_FileDelete(lock); }
             else reflog_ref_moved(r, full, cur, neu);
         }
@@ -297,6 +304,7 @@ b32 Repo_UpdateRef(Repo *r, String8 full, Hash old, Hash neu, String8 *why) {
 }
 
 void Repo_WriteRef(Repo *r, String8 full, Hash id) {
+    Store_Durable(r);
     ArenaTemp scratch = ScratchGet(0, 0);
     String8 path = Str8PathJoin(scratch.arena, r->dir, full);
     OS_MkDirP(Str8PathDir(path));
@@ -363,6 +371,7 @@ internal Hash head_commit_now(Repo *r) {
 }
 
 void Repo_SetHeadBranch(Repo *r, String8 name) {
+    Store_Durable(r);
     ArenaTemp scratch = ScratchGet(0, 0);
     Hash old = head_commit_now(r), neu = {0};
     b32 same = Str8Match(head_target(scratch.arena, r), Str8F(scratch.arena, "refs/heads/%.*s", Str8Expand(name)));
@@ -373,6 +382,7 @@ void Repo_SetHeadBranch(Repo *r, String8 name) {
 }
 
 void Repo_SetHeadDetached(Repo *r, Hash id) {
+    Store_Durable(r);
     ArenaTemp scratch = ScratchGet(0, 0);
     Hash old = head_commit_now(r);
     String8 body = Str8Cat2(scratch.arena, HashToHex(scratch.arena, id), Str8Lit("\n"));

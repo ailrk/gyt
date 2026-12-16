@@ -253,16 +253,49 @@ b32 OS_FileAppend(String8 path, String8 data) {
     return ok;
 }
 
+global b32 g_fsync;
+
+void OS_SetFsync(b32 on) { g_fsync = on; }
+b32  OS_FsyncOn(void)    { return g_fsync; }
+
+b32 OS_FileSync(i32 fd) {
+    while (fdatasync(fd) != 0) { if (errno != EINTR) return b_false; }
+    return b_true;
+}
+
+b32 OS_PathSync(String8 path) {
+    i32 fd;
+    WithCPath(p, path, fd = open(p, O_RDONLY | O_CLOEXEC));
+    if (fd < 0) return b_false;
+    b32 ok = fsync(fd) == 0;
+    close(fd);
+    return ok;
+}
+
+b32 OS_SyncFS(String8 path) {
+    i32 fd;
+    WithCPath(p, path, fd = open(p, O_RDONLY | O_CLOEXEC));
+    if (fd < 0) return b_false;
+    b32 ok = syncfs(fd) == 0;
+    close(fd);
+    return ok;
+}
+
 b32 OS_FileWriteAtomic(String8 path, String8 data, u32 mode) {
     ArenaTemp scratch = ScratchGet(0, 0);
     String8 tmp = Str8F(scratch.arena, "%.*s.tmp%d", Str8Expand(path), OS_GetPid());
     b32 ok = b_false;
     i32 fd = OS_FileCreate(tmp, mode);
     if (fd >= 0) {
-        OS_WriteAll(fd, data);
+        ok = OS_WriteFull(fd, data);
+        if (ok && g_fsync) ok = OS_FileSync(fd);
         close(fd);
-        ok = OS_Rename(tmp, path);
+        ok = ok && OS_Rename(tmp, path);
         if (!ok) OS_FileDelete(tmp);
+        else if (g_fsync) {
+            String8 dir = Str8PathDir(path);
+            OS_PathSync(dir.size ? dir : Str8Lit("."));
+        }
     }
     ScratchRelease(scratch);
     return ok;

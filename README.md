@@ -57,6 +57,8 @@ What is different:
   was, how many bytes changed, where, and a small graph of the file.
 - `.gitattributes` can pick how files are chunked:
   `*.sqlite gyt-chunk-size=16k`.
+- Writes are crash-safe (flushed in the right order, as git's `core.fsync`),
+  and `gyt fsck` checks every object, pack and reference.
 - Objects are compressed (gyt's own deflate-class codec, no library);
   data that is already compressed is detected and stored as is at no cost.
 - Renames are detected by similarity, like git; big files are compared by

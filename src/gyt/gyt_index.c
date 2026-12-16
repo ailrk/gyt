@@ -561,6 +561,7 @@ void Index_Load(Repo *r) {
 
 void Index_Save(Repo *r) {
     if (!r->index_dirty) return;
+    Store_Durable(r);                             /* what the index names is on disk first */
     ArenaTemp scratch = ScratchGet(0, 0);
     u64 now = OS_TimeUnixNs();
     usize cap = 32;

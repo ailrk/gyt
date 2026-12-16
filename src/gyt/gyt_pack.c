@@ -304,6 +304,7 @@ String8 Pack_End(Repo *r) {
     if (!w) return Str8(0, 0);
     String8 sealed = {0};
     r->packs.w = 0;                                 /* no writers are running: callers end after joining */
+    if (w->count && OS_FsyncOn()) OS_FileSync(w->fd);   /* the data before the index that makes it visible */
     OS_Close(w->fd);
     if (w->read_fd >= 0) OS_Close(w->read_fd);
     ArenaTemp t = ScratchGet(0, 0);
@@ -513,4 +514,48 @@ void Pack_RemoveStale(Repo *r, u64 older_than_ns) {
         if (tmp_idx && OS_StatPath(path).mtime_ns < older_than_ns) OS_FileDelete(path);
     }
     ScratchRelease(t);
+}
+
+/* ------------------------------------------------------------------ */
+/* for fsck */
+
+/* entry k of a pack: its id and record, as a slice of the mapped pack */
+b32 Pack_Entry(Repo *r, String8 name, u64 k, Hash *id, String8 *rec) {
+    PackFile *p = pack_by_name(r, name);
+    if (!p || k >= p->count) return b_false;
+    u8 const *e = p->idx.data.str + IDX_HEADER + k * IDX_ENTRY;
+    MemCopy(id->b, e, 32);
+    u64 off = get_le(e + 32, 8), len = get_le(e + 40, 8);
+    if (off < 8 || off > p->pack.data.size || len > p->pack.data.size - off) return b_false;
+    *rec = Str8(p->pack.data.str + off, len);
+    return b_true;
+}
+
+/* the index is sorted without duplicates, the fanout agrees with it, and
+ * every entry lies inside the pack; problems as text, one per line */
+String8List Pack_Verify(Arena *arena, Repo *r, String8 name) {
+    String8List errs = {0};
+    PackFile *p = pack_by_name(r, name);
+    if (!p) { Str8ListPushF(arena, &errs, "%.*s: cannot be opened", Str8Expand(name)); return errs; }
+    u8 const *fan = p->idx.data.str + 16, *ent = p->idx.data.str + IDX_HEADER;
+    u64 prev_fan = 0;
+    for (u32 b = 0; b < 256; b++) {
+        u64 f = get_le(fan + b * 4, 4);
+        if (f < prev_fan || f > p->count) { Str8ListPushF(arena, &errs, "%.*s: index fanout is inconsistent", Str8Expand(name)); break; }
+        prev_fan = f;
+    }
+    u64 bad_order = 0, bad_range = 0, bad_bucket = 0;
+    for (u64 k = 0; k < p->count; k++) {
+        u8 const *e = ent + k * IDX_ENTRY;
+        if (k && MemCmp(e - IDX_ENTRY, e, 32) >= 0) bad_order++;
+        u64 off = get_le(e + 32, 8), len = get_le(e + 40, 8);
+        if (off < 8 || off > p->pack.data.size || len > p->pack.data.size - off || len < 4) bad_range++;
+        u32 b = e[0];
+        u64 lo = b ? get_le(fan + (b - 1) * 4, 4) : 0, hi = get_le(fan + b * 4, 4);
+        if (k < lo || k >= hi) bad_bucket++;
+    }
+    if (bad_order)  Str8ListPushF(arena, &errs, "%.*s: index not sorted (%llu entries)", Str8Expand(name), (unsigned long long)bad_order);
+    if (bad_range)  Str8ListPushF(arena, &errs, "%.*s: %llu entries point outside the pack", Str8Expand(name), (unsigned long long)bad_range);
+    if (bad_bucket) Str8ListPushF(arena, &errs, "%.*s: %llu entries in the wrong fanout bucket", Str8Expand(name), (unsigned long long)bad_bucket);
+    return errs;
 }

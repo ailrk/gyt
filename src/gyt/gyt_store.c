@@ -17,6 +17,7 @@ internal Hash obj_id(ObjKind kind, String8 payload) {
 }
 
 Hash Store_ChunkId(String8 data) { return obj_id(Obj_Chunk, data); }
+Hash Store_ObjId(ObjKind kind, String8 payload) { return obj_id(kind, payload); }
 
 String8 Store_ObjPath(Arena *arena, Repo *r, Hash id) {
     ArenaTemp scratch = ScratchGet(&arena, 1);
@@ -101,7 +102,7 @@ b32 Store_DecodeRecord(Arena *arena, String8 rec, ObjKind *kind, String8 *payloa
 
 b32 Store_RecordIsCompressed(String8 rec) { return rec.size >= LZ_HEADER && MemMatch(rec.str, LZ_MAGIC, 3); }
 
-internal void write_loose(Repo *r, String8 path, String8 rec) {
+internal void write_loose(String8 path, String8 rec) {
     ArenaTemp scratch = ScratchGet(0, 0);
     String8 tmp = Str8F(scratch.arena, "%.*s.tmp%d.%u", Str8Expand(path), OS_GetPid(), OS_ThreadId());
     i32 fd = OS_FileCreate(tmp, 0444);
@@ -113,8 +114,40 @@ internal void write_loose(Repo *r, String8 path, String8 rec) {
     OS_WriteAll(fd, rec);
     OS_Close(fd);
     if (!OS_Rename(tmp, path)) OS_DieF("cannot rename object %.*s", Str8Expand(path));
-    Unused(r);
     ScratchRelease(scratch);
+}
+
+/* crash safety, the cheap way: loose objects aren't flushed one by one as
+ * they're written (an add may write hundreds); they're remembered, and
+ * flushed together, with their directories, right before something that
+ * points at them (a ref, the index) is written. Past 256 of them the whole
+ * filesystem is flushed in one call instead. */
+internal void durable_note(Repo *r, Hash id) {
+    if (!OS_FsyncOn()) return;
+    while (__atomic_exchange_n(&r->dur_lock, 1, __ATOMIC_ACQUIRE)) {}
+    if (r->dur_count < ArrayCount(r->dur_ids)) r->dur_ids[r->dur_count++] = id;
+    else r->dur_overflow = b_true;
+    __atomic_store_n(&r->dur_lock, 0, __ATOMIC_RELEASE);
+}
+
+void Store_Durable(Repo *r) {
+    if (!OS_FsyncOn() || (!r->dur_count && !r->dur_overflow)) return;
+    ArenaTemp t = ScratchGet(0, 0);
+    if (r->dur_overflow) {
+        OS_SyncFS(Str8PathJoin(t.arena, r->dir, Str8Lit("objects")));
+    } else {
+        b32 dirs[256] = {0};
+        for (u32 i = 0; i < r->dur_count; i++) {
+            OS_PathSync(Store_ObjPath(t.arena, r, r->dur_ids[i]));
+            dirs[r->dur_ids[i].b[0]] = b_true;
+        }
+        for (u32 d = 0; d < 256; d++) {
+            if (dirs[d]) OS_PathSync(Str8F(t.arena, "%.*s/objects/%02x", Str8Expand(r->dir), d));
+        }
+    }
+    r->dur_count = 0;
+    r->dur_overflow = b_false;
+    ScratchRelease(t);
 }
 
 /* a record whose id is known (and checked by the caller): loose, or into
@@ -128,7 +161,8 @@ internal b32 put_record(Repo *r, Hash id, ObjKind kind, String8 rec) {
     } else if (r->packs.w) {
         fresh = Pack_Put(r, id, rec) == 1;
     } else {
-        write_loose(r, path, rec);
+        write_loose(path, rec);
+        durable_note(r, id);
         fresh = b_true;
     }
     if (fresh) {

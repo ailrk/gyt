@@ -48,7 +48,15 @@ String8 OS_FileRead(Arena *arena, String8 path);   /* empty on error */
 String8 OS_FileReadPrefix(Arena *arena, String8 path, usize n);  /* first n bytes (fewer at EOF) */
 OS_Map  OS_FileMap(String8 path);
 void    OS_FileUnmap(OS_Map m);
-b32     OS_FileWriteAtomic(String8 path, String8 data, u32 mode); /* tmp + rename */
+b32     OS_FileWriteAtomic(String8 path, String8 data, u32 mode); /* tmp + rename (+ fsync, see below) */
+/* durability: with OS_SetFsync(on), OS_FileWriteAtomic flushes the file
+ * before the rename and the directory after it, so a crash leaves the old
+ * file or the complete new one, never an empty one */
+void    OS_SetFsync(b32 on);
+b32     OS_FsyncOn(void);
+b32     OS_FileSync(i32 fd);                       /* data (and size) to disk */
+b32     OS_PathSync(String8 path);                 /* a file or directory, by name */
+b32     OS_SyncFS(String8 path);                   /* everything on that filesystem (syncfs) */
 b32     OS_FileAppend(String8 path, String8 data);                /* creates it; one write (O_APPEND) */
 i32     OS_FileCreate(String8 path, u32 mode);     /* O_TRUNC; -1 on error */
 i32     OS_FileCreateExclusive(String8 path, u32 mode); /* fails if it exists (lock files); -1 on error */

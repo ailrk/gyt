@@ -51,6 +51,7 @@ global CmdEntry const g_cmds[] = {
     { "hash-object",  Cmd_HashObject,  "low-level commands",                "Compute object ID and optionally store it", "" },
     { "check-ignore", Cmd_CheckIgnore, "low-level commands",                "Debug gitignore / exclude files", "" },
     { "check-attr",   Cmd_CheckAttr,   "low-level commands",                "Display gitattributes information", 0 },
+    { "fsck",         Cmd_Fsck,        "gyt extras",                        "Verify the connectivity and validity of the objects", 0 },
     { "gc",           Cmd_Gc,          "gyt extras",                        "Pack objects and remove unreachable ones", 0 },
     { "stats",        Cmd_Stats,       "gyt extras",                        "Storage and dedup numbers", 0 },
     { "sysinfo",      Cmd_Sysinfo,     "gyt extras",                        "Detected hardware, chosen backends and their speed", 0 },
