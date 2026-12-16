@@ -51,8 +51,10 @@ void    OS_FileUnmap(OS_Map m);
 b32     OS_FileWriteAtomic(String8 path, String8 data, u32 mode); /* tmp + rename */
 i32     OS_FileCreate(String8 path, u32 mode);     /* O_TRUNC; -1 on error */
 i32     OS_FileCreateExclusive(String8 path, u32 mode); /* fails if it exists (lock files); -1 on error */
+i32     OS_FileOpenRead(String8 path);          /* -1 on error */
 void    OS_Close(i32 fd);
 b32     OS_FileWriteAt(i32 fd, String8 data, u64 offset);   /* pwrite, safe across threads */
+b32     OS_FileReadAt(i32 fd, void *buf, u64 size, u64 offset);   /* pread, all or nothing */
 b32     OS_FileResize(i32 fd, u64 size);
 b32     OS_Rename(String8 from, String8 to);
 void    OS_FileDelete(String8 path);
@@ -131,6 +133,7 @@ i64     OS_TimeUnix(void);
 u64     OS_TimeUnixNs(void);                       /* wall clock, ns */
 u64     OS_TimeNs(void);                           /* monotonic */
 i32     OS_GetPid(void);
+b32     OS_ProcessAlive(i32 pid);                  /* a process with this id exists */
 b32     OS_IsTerminal(i32 fd);
 void    OS_Exit(i32 code) __attribute__((noreturn));
 

@@ -36,6 +36,8 @@ void Repo_SetupParams(Repo *r) {
     u64 ram = r->sys.ram_total ? r->sys.ram_total : GB(4);
     r->batch_bytes = Clamp(MB(64), ram / 4, GB(4));
     r->no_stat_cache = OS_GetEnv(Str8Lit("GYT_NO_CACHE")).size > 0;
+    String8 pm   = OS_GetEnv(Str8Lit("GYT_PACK"));
+    r->pack_mode = Str8Match(pm, Str8Lit("always")) ? 1 : Str8Match(pm, Str8Lit("never")) ? -1 : 0;
 }
 
 /* like git init: safe to run again on an existing repository. A bare
@@ -47,6 +49,7 @@ void Repo_Init(Arena *arena, String8 path, String8 branch, b32 bare) {
     String8 objects = Str8PathJoin(arena, dir, Str8Lit("objects"));
     OS_MkDir(objects);
     for (u32 i = 0; i < 256; i++) OS_MkDir(Str8F(arena, "%.*s/%02x", Str8Expand(objects), i));
+    OS_MkDir(Str8PathJoin(arena, objects, Str8Lit("pack")));
     OS_MkDirP(Str8PathJoin(arena, dir, Str8Lit("refs/heads")));
     OS_MkDirP(Str8PathJoin(arena, dir, Str8Lit("refs/tags")));
     OS_MkDirP(Str8PathJoin(arena, dir, Str8Lit("info")));
@@ -292,31 +295,18 @@ String8List Repo_Refs(Arena *arena, Repo *r, String8 kind) {
  * Refs are tried in git's order: refs/<name>, refs/tags/<name>, refs/heads/<name>,
  * refs/remotes/<name>, refs/remotes/<name>/HEAD. */
 
-internal ObjKind object_kind(Repo *r, Hash id) {
-    ArenaTemp scratch = ScratchGet(0, 0);
-    String8 head = OS_FileReadPrefix(scratch.arena, Store_ObjPath(scratch.arena, r, id), 4);
-    ObjKind k = head.size == 4 ? (ObjKind)head.str[3] : (ObjKind)0;
-    ScratchRelease(scratch);
-    return k;
-}
-
 /* unique object with this hex prefix; commits win over other kinds */
 internal b32 resolve_prefix(Repo *r, String8 prefix, Hash *out) {
     if (prefix.size < 4 || prefix.size > HASH_HEX_LEN || !Str8IsHex(prefix)) return b_false;
     if (prefix.size == HASH_HEX_LEN) return HashFromHex(prefix, out) && Store_Exists(r, *out);
     ArenaTemp scratch = ScratchGet(0, 0);
-    String8 dir = Str8F(scratch.arena, "%.*s/objects/%.2s", Str8Expand(r->dir), (char*)prefix.str);
-    String8 rest = Str8Skip(prefix, 2);
-    OS_NameList names = OS_DirList(scratch.arena, dir);
+    Hash *ids = 0;
+    u64 n = Store_FindPrefix(scratch.arena, r, prefix, &ids);
     u32 any = 0, commits = 0;
     Hash any_id = {0}, commit_id = {0};
-    for (u32 i = 0; i < names.count; i++) {
-        String8 name = names.names[i];
-        if (name.size != HASH_HEX_LEN - 2 || !Str8HasPrefix(name, rest)) continue;
-        Hash h;
-        if (!HashFromHex(Str8Cat2(scratch.arena, Str8Prefix(prefix, 2), name), &h)) continue;
-        any++; any_id = h;
-        if (object_kind(r, h) == Obj_Commit) { commits++; commit_id = h; }
+    for (u64 i = 0; i < n; i++) {
+        any++; any_id = ids[i];
+        if (Store_KindOf(r, ids[i]) == Obj_Commit) { commits++; commit_id = ids[i]; }
     }
     ScratchRelease(scratch);
     if (commits == 1) { *out = commit_id; return b_true; }
@@ -363,7 +353,7 @@ b32 Repo_TryResolve(Repo *r, String8 rev, Hash *out) {
         while (nd < ops.size && ops.str[nd] >= '0' && ops.str[nd] <= '9') nd++;
         u64 n = nd ? Str8ToU64(Str8Prefix(ops, nd), 10) : 1;
         ops = Str8Skip(ops, nd);
-        if (object_kind(r, id) != Obj_Commit) { ok = b_false; break; }
+        if (Store_KindOf(r, id) != Obj_Commit) { ok = b_false; break; }
         if (op == '~') {
             for (u64 k = 0; k < n && ok; k++) {
                 Commit c = Repo_ReadCommit(scratch.arena, r, id);
@@ -662,6 +652,15 @@ internal void snapshot_batch(Repo *r, FileRef **files, u64 count, b32 write) {
 /* hash (and with `store`, chunk and store) files, in batches that bound
  * mapped bytes and open files */
 void Repo_HashFiles(Repo *r, FileRef **todo, u64 todo_count, b32 store) {
+    /* many new objects: one pack file instead of a file per object. The
+     * estimate counts a chunk and a manifest per file plus a chunk per
+     * average chunk size; already stored objects make it an overestimate. */
+    b32 packing = b_false;
+    if (store) {
+        u64 bytes = 0;
+        for (u64 i = 0; i < todo_count; i++) bytes += todo[i]->size;
+        packing = Pack_Wanted(r, 2 * todo_count + bytes / CDC_AVG) && Pack_Begin(r);
+    }
     for (u64 lo = 0; lo < todo_count;) {
         u64 hi = lo, bytes = 0;
         while (hi < todo_count && hi - lo < BATCH_FILES && (hi == lo || bytes + todo[hi]->size <= r->batch_bytes)) {
@@ -671,6 +670,7 @@ void Repo_HashFiles(Repo *r, FileRef **todo, u64 todo_count, b32 store) {
         snapshot_batch(r, todo + lo, hi - lo, store);
         lo = hi;
     }
+    if (packing) Pack_End(r);
 }
 
 /* ------------------------------------------------------------------ */

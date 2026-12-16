@@ -43,6 +43,7 @@ i32 Cmd_Stats(Arena *arena, String8 *args, u32 count) {
     String8 objdir = Str8PathJoin(arena, r->dir, Str8Lit("objects"));
     OS_NameList fan = OS_DirList(arena, objdir);
     for (u32 i = 0; i < fan.count; i++) {
+        if (Str8Match(fan.names[i], Str8Lit("pack"))) continue;   /* counted from the indexes below */
         ArenaTemp scratch = ScratchGet(&arena, 1);
         String8 sub = Str8PathJoin(scratch.arena, objdir, fan.names[i]);
         OS_NameList objs = OS_DirList(scratch.arena, sub);
@@ -54,6 +55,9 @@ i32 Cmd_Stats(Arena *arena, String8 *args, u32 count) {
         }
         ScratchRelease(scratch);
     }
+    PackStats ps = Pack_Stats(r);
+    objects += ps.objects;
+    stored  += ps.bytes;
 
     OS_PrintF("commits:            %llu\n", (unsigned long long)commits);
     OS_PrintF("all snapshots:      %.*s\n", Str8Expand(Fmt_Bytes(arena, snapshot_bytes)));

@@ -1,5 +1,7 @@
 #include "gyt.h"
 
+#define PACK_ROLL MB(128)   /* receiving: seal the pack after this many bytes */
+
 /*
  * The wire protocol, the same over every transport (a child process's
  * pipes, ssh, or a TCP socket): frames of
@@ -346,12 +348,17 @@ TransferStats Proto_RecvObjects(Conn *c, Repo *r, char const *label) {
     }
     Conn_SendDone(c);
     Conn_Flush(c);
-    /* receive, verifying every id */
+    /* receive, verifying every id. A big transfer goes into packs, sealed
+     * every PACK_ROLL bytes so an interrupted one keeps most of its work
+     * (only what's sealed survives; fetch picks up the rest). */
     u64 t0 = OS_TimeNs();
+    b32 packing = Pack_Wanted(r, nwant) && Pack_Begin(r);
+    u64 since_seal = 0;
     for (;;) {
         ArenaTemp o = ArenaTempBegin(t.arena);
         Frame f = Conn_Recv(t.arena, c);
         if (f.type == F_DONE) { ArenaTempEnd(o); break; }
+        if (packing && since_seal >= PACK_ROLL) { Pack_End(r); packing = Pack_Begin(r); since_seal = 0; }
         if (f.type != F_OBJ || f.payload.size < 33) OS_Die(Str8Lit("protocol error: expected an object"));
         ObjKind kind = (ObjKind)f.payload.str[0];
         if (kind != Obj_Chunk && kind != Obj_Node && kind != Obj_Manifest && kind != Obj_Tree && kind != Obj_Commit) {
@@ -362,9 +369,11 @@ TransferStats Proto_RecvObjects(Conn *c, Repo *r, char const *label) {
         Hash id = Store_Put(r, kind, Str8Skip(f.payload, 33));
         if (!HashMatch(id, claimed)) OS_Die(Str8Lit("received a corrupt object (hash mismatch)"));
         st.objects++; st.bytes += f.payload.size - 33;
+        since_seal += f.payload.size;
         ArenaTempEnd(o);
         if ((st.objects & 255) == 0 && label) progress(label, st.objects, nwant, st.bytes, t0, b_false);
     }
+    if (packing) Pack_End(r);
     if (label && nwant) progress(label, st.objects, nwant, st.bytes, t0, b_true);
     ScratchRelease(t);
     return st;

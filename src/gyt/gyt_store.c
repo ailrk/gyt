@@ -25,6 +25,7 @@ String8 Store_ObjPath(Arena *arena, Repo *r, Hash id) {
 }
 
 b32 Store_Exists(Repo *r, Hash id) {
+    if (Pack_Has(r, id)) return b_true;
     ArenaTemp scratch = ScratchGet(0, 0);
     b32 has = OS_StatPath(Store_ObjPath(scratch.arena, r, id)).kind == OS_Kind_File;
     ScratchRelease(scratch);
@@ -33,13 +34,22 @@ b32 Store_Exists(Repo *r, Hash id) {
 
 
 /* safe to call from many threads at once: each writer uses its own tmp
- * name and rename() is atomic, so racing writers of the same object agree */
+ * name and rename() is atomic, so racing writers of the same object agree.
+ * While a pack is open (Pack_Begin), new objects go into it instead. */
 Hash Store_Put(Repo *r, ObjKind kind, String8 payload) {
     Hash id = obj_id(kind, payload);
     if (r->dry_store) return id;
+    if (Pack_Has(r, id)) return id;
     ArenaTemp scratch = ScratchGet(0, 0);
     String8 path = Store_ObjPath(scratch.arena, r, id);
-    if (OS_StatPath(path).kind != OS_Kind_File) {
+    if (OS_StatPath(path).kind == OS_Kind_File) {
+        /* already loose */
+    } else if (r->packs.w) {
+        if (Pack_Put(r, id, kind, payload) == 1) {
+            if (kind == Obj_Chunk) AtomicFetchAdd(&r->stats.chunks_new, 1);
+            AtomicFetchAdd(&r->stats.objects_new, 1);
+        }
+    } else {
         String8 tmp = Str8F(scratch.arena, "%.*s.tmp%d.%u", Str8Expand(path), OS_GetPid(), OS_ThreadId());
         i32 fd = OS_FileCreate(tmp, 0444);
         if (fd < 0) {                       /* fan-out dir missing (old repo) */
@@ -106,7 +116,14 @@ String8 Store_Get(Arena *arena, Repo *r, Hash id, ObjKind *out_kind) {
     ArenaTemp scratch = ScratchGet(&arena, 1);
     String8 path = Store_ObjPath(scratch.arena, r, id);
     String8 hex  = HashToHex(scratch.arena, id);
-    String8 data = OS_FileRead(arena, path);
+    String8 data = {0};
+    if (!Pack_ReadRaw(arena, r, id, &data, ~(u64)0)) {
+        data = OS_FileRead(arena, path);
+        if (!data.size) {                       /* maybe packed by another process since we looked */
+            Pack_Reload(r);
+            Pack_ReadRaw(arena, r, id, &data, ~(u64)0);
+        }
+    }
     if (data.size < OBJ_HEADER || !MemMatch(data.str, OBJ_MAGIC, 3)) {
         OS_DieF("missing or malformed object %.*s", Str8Expand(hex));
     }
@@ -118,6 +135,46 @@ String8 Store_Get(Arena *arena, Repo *r, Hash id, ObjKind *out_kind) {
     ScratchRelease(scratch);
     if (out_kind) *out_kind = kind;
     return payload;
+}
+
+ObjKind Store_KindOf(Repo *r, Hash id) {
+    ArenaTemp scratch = ScratchGet(0, 0);
+    String8 head = {0};
+    if (!Pack_ReadRaw(scratch.arena, r, id, &head, OBJ_HEADER)) {
+        head = OS_FileReadPrefix(scratch.arena, Store_ObjPath(scratch.arena, r, id), OBJ_HEADER);
+    }
+    ObjKind k = head.size == OBJ_HEADER && MemMatch(head.str, OBJ_MAGIC, 3) ? (ObjKind)head.str[3] : (ObjKind)0;
+    ScratchRelease(scratch);
+    return k;
+}
+
+/* every stored id (loose or packed) whose hex starts with `hex` (>= 2 digits), each once */
+u64 Store_FindPrefix(Arena *arena, Repo *r, String8 hex, Hash **out) {
+    Hash *packed = 0;
+    u64 np = Pack_FindPrefix(arena, r, hex, &packed);
+    ArenaTemp scratch = ScratchGet(&arena, 1);
+    String8 dir = Str8F(scratch.arena, "%.*s/objects/%.2s", Str8Expand(r->dir), (char*)hex.str);
+    String8 rest = Str8Skip(hex, 2);
+    OS_NameList names = OS_DirList(scratch.arena, dir);
+    Hash *v = PushArrayNoZero(arena, Hash, np + names.count + 1);
+    u64 n = 0;
+    for (u64 i = 0; i < np; i++) {
+        b32 dup = b_false;
+        for (u64 k = 0; k < n && !dup; k++) dup = HashMatch(v[k], packed[i]);
+        if (!dup) v[n++] = packed[i];
+    }
+    for (u32 i = 0; i < names.count; i++) {
+        String8 name = names.names[i];
+        if (name.size != HASH_HEX_LEN - 2 || !Str8HasPrefix(name, rest)) continue;
+        Hash h;
+        if (!HashFromHex(Str8Cat2(scratch.arena, Str8Prefix(hex, 2), name), &h)) continue;
+        b32 dup = b_false;
+        for (u64 k = 0; k < n && !dup; k++) dup = HashMatch(v[k], h);
+        if (!dup) v[n++] = h;
+    }
+    ScratchRelease(scratch);
+    *out = v;
+    return n;
 }
 
 String8 Store_GetKind(Arena *arena, Repo *r, Hash id, ObjKind want) {

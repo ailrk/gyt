@@ -10,6 +10,7 @@
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
+#include <signal.h>
 #include <sys/socket.h>
 #include <netdb.h>
 #include <netinet/in.h>
@@ -204,6 +205,12 @@ i32 OS_FileCreateExclusive(String8 path, u32 mode) {
     return fd;
 }
 
+i32 OS_FileOpenRead(String8 path) {
+    i32 fd;
+    WithCPath(p, path, fd = open(p, O_RDONLY | O_CLOEXEC));
+    return fd;
+}
+
 void OS_Close(i32 fd) { close(fd); }
 
 b32 OS_FileWriteAt(i32 fd, String8 data, u64 offset) {
@@ -213,6 +220,17 @@ b32 OS_FileWriteAt(i32 fd, String8 data, u64 offset) {
         if (n < 0 && errno == EINTR) continue;
         if (n <= 0) return b_false;
         done += (usize)n;
+    }
+    return b_true;
+}
+
+b32 OS_FileReadAt(i32 fd, void *buf, u64 size, u64 offset) {
+    u64 done = 0;
+    while (done < size) {
+        isize n = pread(fd, (u8*)buf + done, size - done, (off_t)(offset + done));
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) return b_false;
+        done += (u64)n;
     }
     return b_true;
 }
@@ -322,6 +340,7 @@ u64 OS_TimeNs(void) {
 }
 
 i32  OS_GetPid(void)     { return (i32)getpid(); }
+b32  OS_ProcessAlive(i32 pid) { return pid > 0 && (kill(pid, 0) == 0 || errno == EPERM); }
 b32  OS_IsTerminal(i32 fd) { return isatty(fd) == 1; }
 void OS_Exit(i32 code)   { _exit(code); }
 

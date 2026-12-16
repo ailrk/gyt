@@ -176,11 +176,11 @@ gyt cat-file -p HEAD | grep -c "^parent " | grep -q 2 || fail "merge commit has 
 ok "merge"
 
 # --- corruption is detected
-obj=$(find .gyt/objects -type f | head -n 1)
+obj=$(find .gyt/objects -type f ! -path '*/pack/*' | head -n 1)
 chmod u+w "$obj"
 printf 'x' >> "$obj"
 caught=0
-for f in $(find .gyt/objects -type f); do
+for f in $(find .gyt/objects -type f ! -path '*/pack/*'); do
     id=$(echo "$f" | sed 's|.*/objects/||; s|/||')
     gyt cat-file -p "$id" >/dev/null 2>&1 || caught=1
 done
@@ -210,5 +210,40 @@ ok "diff"
 # --- standalone chunk tool
 gyt chunk "$T/repo/big.bin" | grep -q chunks || fail "chunk"
 ok "chunk tool"
+
+# --- packs: an operation writing many objects puts them in one pack file
+cd "$T" && rm -rf pk && mkdir pk && cd pk && gyt init -q
+loose() { find .gyt/objects -type f ! -path '*/pack/*' | wc -l; }
+mkdir many && i=0; while [ $i -lt 600 ]; do printf 'file %d\n' $i > many/f$i; i=$((i + 1)); done
+head -c 3000000 /dev/urandom > big.bin
+gyt add -A                                            # ~1250 objects: packed by size
+[ "$(ls .gyt/objects/pack/*.idx | wc -l)" = 1 ] || fail "big add writes one pack"
+[ "$(loose)" = 0 ] || fail "big add writes no loose objects"
+gyt commit -qm packed
+printf 'one more\n' > small.txt && gyt add small.txt   # 2 objects: loose
+[ "$(ls .gyt/objects/pack/*.idx | wc -l)" = 1 ] || fail "small add stays loose"
+gyt commit -qm small
+[ -z "$(gyt status --short)" ] || fail "clean after packed commit"
+sum=$(sum_tree)
+rm -rf many big.bin && gyt checkout -q -- . 2>/dev/null || gyt restore .
+[ "$(sum_tree)" = "$sum" ] || fail "restore from a pack"
+m=$(gyt cat-file -p HEAD^{tree} 2>/dev/null | awk '$5 == "big.bin" { print $2 }')
+[ -n "$m" ] || m=$(gyt cat-file -p "$(gyt cat-file -p HEAD | sed -n 's/^tree //p')" | awk '$5 == "big.bin" { print $2 }')
+gyt cat-file -t "$(echo "$m" | cut -c1-10)" | grep -q manifest || fail "short id of a packed object"
+gyt stats | grep -q "in 1[0-9][0-9][0-9] objects" || fail "stats counts packed objects"
+GYT_PACK=never sh -c 'printf x > n1 && "$0" add n1' "$GYT"
+[ "$(ls .gyt/objects/pack/*.idx | wc -l)" = 1 ] || fail "GYT_PACK=never"
+GYT_PACK=always sh -c 'printf y > n2 && "$0" add n2' "$GYT"
+[ "$(ls .gyt/objects/pack/*.idx | wc -l)" = 2 ] || fail "GYT_PACK=always"
+touch .gyt/objects/pack/tmp-999999-0.pack             # left by a writer that died
+GYT_PACK=always sh -c 'printf z > n3 && "$0" add n3' "$GYT"
+[ ! -e .gyt/objects/pack/tmp-999999-0.pack ] || fail "stale tmp pack removed"
+# flip a byte in the middle of the pack: reads notice
+pack=$(ls -S .gyt/objects/pack/*.pack | head -n 1)
+chmod u+w "$pack"
+printf 'X' | dd of="$pack" bs=1 seek=$(( $(wc -c < "$pack") / 2 )) conv=notrunc 2>/dev/null
+rm big.bin
+if gyt restore big.bin 2>/dev/null; then fail "corrupt pack went unnoticed"; fi
+ok "packs"
 
 printf '%d passed\n' "$pass"

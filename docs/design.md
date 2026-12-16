@@ -86,7 +86,9 @@ working tree  <──>  index (staging area)  <──>  HEAD commit  <──>  r
 
 ### 3.1 Objects and the store
 
-Objects live in `.gyt/objects/ab/cdef...`, one file each, named by their id.
+Objects live in `.gyt/objects/ab/cdef...`, one file each, named by their id
+("loose" objects), or in packs when one operation writes many of them
+(section 3.1.1).
 
 ```
 file contents:  "gy1" | kind | payload
@@ -118,6 +120,47 @@ Rules the store follows:
   id. Corruption is detected the moment the object is used.
 - **Fan-out directories.** The 256 directories `00`..`ff` are created at
   `init`, so storing an object never needs a `mkdir`.
+
+#### 3.1.1 Packs
+
+Creating a file per object is the slow part of storing a lot of data: a
+1.3 GB directory is about 37,000 objects, and the filesystem spends more
+time creating inodes and directory entries than gyt spends hashing. So an
+operation that will write many objects (`PACK_MIN_OBJECTS`, 1024)
+appends them to one pack file instead:
+
+```
+objects/pack/pack-<hex>.pack   "gypack1\n", then objects back to back,
+                               each exactly the bytes of a loose object
+objects/pack/pack-<hex>.idx    "gyidx1\n\0", u64 count, u32 fanout[256],
+                               then { id[32], u64 offset, u64 length } sorted by id
+```
+
+`<hex>` is the hash of the sorted ids. Two places pack: the hashing
+pipeline (`add`, `commit -a`) when its estimate of new objects is over the
+threshold, and receiving objects (`clone`, `fetch`, `push` to a server).
+Small operations keep writing loose objects, so a pack is never a handful
+of objects. `GYT_PACK=always` / `never` overrides the choice.
+
+- **Writing.** `Pack_Begin` opens `objects/pack/tmp-<pid>-<n>.pack`;
+  while it is open `Store_Put` reserves an offset under a spinlock and
+  `pwrite`s the object there, so all threads append to one file. An
+  in-memory table of what the open pack holds keeps the write-once rule
+  and lets a read find an object written moments ago.
+- **Sealing.** `Pack_End` sorts the entries, renames the pack to its final
+  name and then writes the `.idx` (tmp + rename). Readers only look at
+  `.idx` files, so a pack becomes visible complete or not at all. A process
+  that dies leaves its tmp file, and the next writer deletes tmp files whose
+  process is gone. Receiving seals every 128 MB, so an interrupted clone
+  keeps most of what arrived.
+- **Reading.** Packs are mapped when first needed; a lookup is a binary
+  search within the fanout bucket. `Store_Get` and `Store_Exists` look in
+  packs, then loose files; a miss in `Store_Get` rescans the pack
+  directory once, for packs other processes sealed. Reads are verified
+  by hash exactly as for loose objects.
+
+Packs are never rewritten. Combining small packs and loose objects into
+bigger packs, and dropping unreachable objects, is the job of a future `gc`.
 
 ### 3.2 Chunking
 
@@ -568,7 +611,8 @@ on very large repositories.
 
 Objects are sent bottom-up: chunks, then nodes, manifests, trees, and
 commits last (oldest first). If a transfer is cut off, the receiver keeps
-what arrived, and nothing it has points at something it doesn't have. A
+what arrived (when it was packing, what was sealed: everything but the last
+128 MB at most), and nothing it has points at something it doesn't have. A
 later `fetch` asks again, the bitmap step skips everything already stored,
 and the transfer continues where it stopped.
 
@@ -658,8 +702,10 @@ Numbers from `just bench` on a 12-core Ryzen 5900X, data in memory (tmpfs):
 | checkout: restore a 1 GB file | 0.46 s |
 | push / clone, same machine | about 500 MB/s |
 
-On a real disk, the first commit and clone are limited by writing one file
-per chunk; packfiles will address that.
+On a real disk, writing a file per chunk used to limit the first commit and
+clone; operations that write many objects now put them in a pack (3.1.1).
+Staging 300 MB in 10,000 files from page cache went from 1.09 s to 0.46 s
+on btrfs, and restoring them from 1.1 s to about 0.6 s.
 
 ---
 
@@ -680,6 +726,7 @@ types; it is the place to start reading. The modules, lowest first:
 | module | role |
 |---|---|
 | `gyt_store` | objects on disk, formats, chunk-tree manifests |
+| `gyt_pack` | packs: many objects in one file, for operations that write a lot |
 | `gyt_chunk` | chunking a buffer (two-phase on all threads when possible) |
 | `gyt_repo` | init and open, refs, revisions, ancestry, the hashing pipeline, trees |
 | `gyt_config` | git-style config files, identities |
@@ -770,8 +817,9 @@ comparison.
 
 What is missing, roughly in order:
 
-1. **Packfiles.** Each chunk is one file today. A 20 GB repository at 64 KiB
-   chunks is about 330,000 files, which some filesystems handle poorly.
+1. **`gc` and repacking.** Packs are written by operations that store a
+   lot; nothing yet combines small packs and loose objects, or removes
+   unreachable objects.
 2. **http(s) transport**, and parallel object receive (clone runs at about
    500 MB/s on one core today).
 3. **Content merges** with conflict markers for text, and similarity-based

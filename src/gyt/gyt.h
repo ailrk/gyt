@@ -16,13 +16,15 @@
  *
  *   ref -> Commit -> Tree -> { Tree | Manifest } ; Manifest -> [Node] -> [Chunk]
  *
- * Every object is stored once under .gyt/objects/ab/cdef..., keyed by
- * SHA-256(kind_byte || payload). Manifests, trees and commits are text
+ * Every object is stored once, keyed by SHA-256(kind_byte || payload):
+ * loose under .gyt/objects/ab/cdef..., or in .gyt/objects/pack/ when one
+ * operation writes many. Manifests, trees and commits are text
  * (`gyt cat-file -p` shows them); chunk-tree nodes are binary.
  *
  * Modules, lowest first (each section below names its file):
  *
  *   gyt_store     objects on disk, codecs, chunk-tree manifests
+ *   gyt_pack      many objects in one file (for operations that write a lot)
  *   gyt_chunk     chunking a buffer (two-phase on all threads when possible)
  *   gyt_repo      init/open, refs, revisions, ancestry, hashing pipeline, trees
  *   gyt_config    git-style config files, identities
@@ -148,6 +150,20 @@ typedef struct {
     u64 objects_new;       /* objects of any kind written */
 } SnapStats;
 
+/* packs: objects appended to one file plus a sorted index (gyt_pack.c).
+ * Zero-initialized with the Repo; everything inside is guarded by `lock`
+ * or published with atomics, so packs work from any thread. */
+typedef struct PackFile   PackFile;
+typedef struct PackWriter PackWriter;
+typedef struct {
+    u32         lock;       /* spinlock */
+    b32         loaded;     /* the pack directory has been read */
+    Arena      *arena;      /* pack list and names (not the per-command arena: any thread may reload) */
+    PackFile   *list;       /* sealed packs; grows by publishing a new array */
+    u32         count;
+    PackWriter *w;          /* the pack being written, or 0 */
+} PackState;
+
 typedef struct {
     Arena     *arena;
     String8    root;       /* working tree (bare: same as dir) */
@@ -172,6 +188,8 @@ typedef struct {
     OS_StorageKind storage;
 
     b32        dry_store;     /* Store_Put computes ids but writes nothing (hash-object) */
+    i32        pack_mode;     /* GYT_PACK: -1 never, 0 by size, 1 always */
+    PackState  packs;
     b32        no_stat_cache; /* GYT_NO_CACHE: re-hash tracked files instead of trusting stat info */
     SnapStats  stats;         /* updated atomically */
 } Repo;
@@ -199,6 +217,23 @@ String8  Store_GetKind(Arena *arena, Repo *r, Hash id, ObjKind want);
 b32      Store_Exists(Repo *r, Hash id);
 String8  Store_ObjPath(Arena *arena, Repo *r, Hash id);
 Hash     Store_ChunkId(String8 data);                            /* id a chunk with these bytes has */
+ObjKind  Store_KindOf(Repo *r, Hash id);                         /* 0 if missing */
+u64      Store_FindPrefix(Arena *arena, Repo *r, String8 hex, Hash **out);  /* loose and packed ids starting with hex */
+
+/* packs (gyt_pack.c). An operation that writes many objects brackets its
+ * writes with Pack_Begin/Pack_End; Store_Put then appends to one pack file
+ * instead of creating a file per object. Everything else is loose, as before. */
+#define PACK_MIN_OBJECTS 1024     /* fewer new objects than this: loose files */
+typedef struct { u64 packs, objects, bytes; } PackStats;
+b32       Pack_Wanted(Repo *r, u64 objects);    /* by GYT_PACK and size */
+b32       Pack_Begin(Repo *r);                  /* false if one is already open */
+void      Pack_End(Repo *r);                    /* seal it: write the index, make it visible */
+b32       Pack_Has(Repo *r, Hash id);           /* sealed packs and the open one */
+i32       Pack_Put(Repo *r, Hash id, ObjKind kind, String8 payload);  /* 1 written, 0 already there, -1 no open pack */
+b32       Pack_ReadRaw(Arena *arena, Repo *r, Hash id, String8 *out, u64 max); /* "gy1"+kind+payload, first `max` bytes */
+void      Pack_Reload(Repo *r);                 /* pick up packs other processes sealed */
+u64       Pack_FindPrefix(Arena *arena, Repo *r, String8 hex, Hash **out);
+PackStats Pack_Stats(Repo *r);
 
 String8  Manifest_Encode(Arena *arena, Manifest *m);
 Manifest Manifest_Decode(Arena *arena, String8 s);
