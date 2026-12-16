@@ -535,14 +535,22 @@ i32 Cmd_LsFiles(Arena *arena, String8 *args, u32 count) {
     Repo *r = Repo_OpenWork(arena);
     String8 here = Str8Lit(".");
     Pathspec ps = first_path < count ? Pathspec_Make(arena, r, args + first_path, count - first_path) : Pathspec_Make(arena, r, &here, 1);
-    ScanOpts so = { .untracked = others, .include_ignored = ignored, .ps = &ps };
-    WorkState ws = Repo_State(r, so);
+    /* the working tree is only scanned when the question is about it */
+    b32 scan = modified || deleted || others;
+    WorkState ws = {0};
+    if (scan) {
+        ScanOpts so = { .untracked = others, .include_ignored = ignored, .ps = &ps };
+        ws = Repo_State(r, so);
+    } else {
+        Index_Load(r);
+        ws.index = r->index;
+    }
     Out o = Out_Make(arena, r);
     o.color = b_false;
     for (u64 i = 0; i < ws.index.count && (cached || modified || deleted); i++) {
         FileRef *ix = &ws.index.v[i];
         if (!Pathspec_Match(&ps, ix->path)) continue;
-        FileRef *w = FileList_Find(ws.work, ix->path);
+        FileRef *w = scan ? FileList_Find(ws.work, ix->path) : ix;
         b32 is_del = !w, is_mod = w && !File_Same(w, ix);
         if (!(cached || (modified && (is_mod || is_del)) || (deleted && is_del))) continue;
         if (stage) OutF(&o, "%s %.*s 0\t", ix->exec ? "100755" : "100644", Str8Expand(HashToHex(arena, ix->manifest)));

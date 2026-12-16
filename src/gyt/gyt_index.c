@@ -16,7 +16,6 @@
  */
 
 #define INDEX_MAGIC "gytindex2"
-#define RACY_NS     2000000000ull   /* stat info this fresh isn't trusted */
 
 /* ------------------------------------------------------------------ */
 /* paths */
@@ -531,7 +530,12 @@ internal String8 index_path(Arena *arena, Repo *r) { return Str8PathJoin(arena, 
 void Index_Load(Repo *r) {
     if (r->index_loaded) return;
     r->index_loaded = b_true;
-    String8 s = OS_FileRead(r->arena, index_path(r->arena, r));
+    String8 path = index_path(r->arena, r);
+    /* racy entries, as in git: a file changed in the same timestamp tick
+     * as the index was written can't be told apart by its stat info, so
+     * stat info at or after the index file's own mtime isn't trusted */
+    u64 index_mtime = OS_StatPath(path).mtime_ns;
+    String8 s = OS_FileRead(r->arena, path);
     String8 header = Str8Eat(&s, '\n');
     u64 lines = 0;
     for (usize i = 0; i < s.size; i++) lines += s.str[i] == '\n';
@@ -544,6 +548,7 @@ void Index_Load(Repo *r) {
         FileRef *f = &r->index.v[r->index.count];
         f->size     = Str8ToU64(Str8Eat(&line, ' '), 10);
         f->mtime_ns = Str8ToU64(Str8Eat(&line, ' '), 10);
+        if (f->mtime_ns >= index_mtime) f->mtime_ns = 0;
         f->exec     = Str8ToU64(Str8Eat(&line, ' '), 10) != 0;
         String8 m = Str8Eat(&line, ' '), c = Str8Eat(&line, ' ');
         if (!HashFromHex(m, &f->manifest) || !HashFromHex(c, &f->content)) OS_Die(Str8Lit("index file is corrupt"));
@@ -563,16 +568,14 @@ void Index_Save(Repo *r) {
     if (!r->index_dirty) return;
     Store_Durable(r);                             /* what the index names is on disk first */
     ArenaTemp scratch = ScratchGet(0, 0);
-    u64 now = OS_TimeUnixNs();
     usize cap = 32;
     for (u64 i = 0; i < r->index.count; i++) cap += 20 + 1 + 20 + 3 + 2 * (HASH_HEX_LEN + 1) + r->index.v[i].path.size + 1;
     u8 *buf = (u8*)ArenaPushAligned(scratch.arena, cap, 1), *p = buf;
     p = PutBytes(p, Str8Lit(INDEX_MAGIC "\n"));
     for (u64 i = 0; i < r->index.count; i++) {
         FileRef *f = &r->index.v[i];
-        u64 mt = f->mtime_ns + RACY_NS >= now ? 0 : f->mtime_ns;   /* too fresh to trust */
         p = PutU64(p, f->size);      *p++ = ' ';
-        p = PutU64(p, mt);           *p++ = ' ';
+        p = PutU64(p, f->mtime_ns);  *p++ = ' ';
         *p++ = f->exec ? '1' : '0';  *p++ = ' ';
         p = PutHashHex(p, f->manifest); *p++ = ' ';
         p = PutHashHex(p, f->content);  *p++ = ' ';

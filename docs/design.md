@@ -437,10 +437,13 @@ unchanged files takes 32 ms.
 
 **Racy timestamps.** A file modified twice within the clock's granularity
 could keep the same modification time and look unchanged. gyt avoids this
-the way git does: when it writes the index, any entry whose modification
-time is within two seconds of now is stored with time 0, which never
-matches, so the file is hashed again next time. Once the file is older, the
-next command that hashes it refreshes the entry.
+the way git does: when it reads the index, an entry whose modification time
+is at or after the index file's own is not trusted, and the file is hashed
+again. Both times come from the same filesystem clock, so this holds
+whatever its granularity. (gyt used to distrust anything younger than two
+seconds instead, which made every command in a quick sequence re-hash what
+the previous one had just written: a cherry-pick re-read a 256 MiB file
+it hadn't touched.)
 
 **Refresh.** Whenever gyt hashes a tracked file because its timestamp
 changed and finds the content unchanged (a `touch`, a copy that preserved

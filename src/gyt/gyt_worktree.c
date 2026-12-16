@@ -84,6 +84,7 @@ internal void materialize_batch(Repo *r, FileRef **files, u64 count) {
     c.files = PushArray(ba, OutFile, count);
 
     u64 jobs = 0;
+    String8 made = {0};                           /* files come sorted: their directory usually exists already */
     for (u64 i = 0; i < count; i++) {
         OutFile *o = &c.files[i];
         o->f    = files[i];
@@ -96,7 +97,7 @@ internal void materialize_batch(Repo *r, FileRef **files, u64 count) {
         o->offs[o->m.chunk_count] = at;
         if (at != o->m.size) OS_DieF("manifest of %.*s is inconsistent", Str8Expand(o->f->path));
         String8 dir = Str8PathDir(o->abs);
-        if (dir.size) OS_MkDirP(dir);
+        if (dir.size && !Str8Match(dir, made)) { OS_MkDirP(dir); made = dir; }
         o->mode = Lock_FileMode(r, o->f->path, o->f->exec);    /* lockable files are read-only unless locked here */
         o->fd = OS_FileCreate(o->tmp, o->mode);
         if (o->fd < 0) OS_DieF("cannot write %.*s", Str8Expand(o->abs));
@@ -165,6 +166,11 @@ internal void materialize_batch(Repo *r, FileRef **files, u64 count) {
             }
             if (pass == 1) o->mode = Lock_FileMode(r, o->f->path, o->f->exec);
             OS_Chmod(o->tmp, o->mode);
+            /* remove, then rename, like git: renaming over an existing file
+             * makes ext4 write the new file's data out with the next journal
+             * commit, so the index flush that follows waited for a whole
+             * 1 GiB file to reach the disk */
+            OS_FileDelete(o->abs);
             if (!OS_Rename(o->tmp, o->abs)) OS_DieF("cannot replace %.*s", Str8Expand(o->abs));
             o->f->mtime_ns = OS_StatPath(o->abs).mtime_ns;
             attrs |= is_attr;

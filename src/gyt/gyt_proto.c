@@ -438,6 +438,11 @@ typedef struct {
     b32        lz;
 } SendCtx;
 
+/* Objects are small (a chunk is ~64 KiB): a few threads keep up with
+ * the connection, and every hand-off wakes them all, so more threads only
+ * add wake-ups (24 threads: 1M context switches and twice the time of 4). */
+#define TRANSFER_THREADS_MAX 6
+
 internal void send_worker(void *p) {
     SendCtx *x = (SendCtx*)p;
     b32 sender = AtomicFetchAdd(&x->role, 1) == 0;
@@ -507,7 +512,7 @@ TransferStats Proto_SendWanted(Conn *c, Repo *r, ObjList objs, u8 *want, u64 nwa
     x.c = c; x.r = r; x.objs = objs; x.label = label; x.t0 = OS_TimeNs(); x.lz = lz;
     x.order = PushArrayNoZero(t.arena, u64, nwant + 1);
     for (u64 i = 0; i < objs.count; i++) if (want[i]) x.order[x.n++] = i;
-    u32 threads = (u32)Clamp(1, (u64)r->threads, 64);
+    u32 threads = (u32)Clamp(1, (u64)r->threads, TRANSFER_THREADS_MAX);
     x.window = (u64)threads * 8;
     x.slots = PushArray(t.arena, SendSlot, x.window);
     x.sync = OS_SyncAlloc();
@@ -702,7 +707,7 @@ TransferStats Proto_RecvStream(Conn *c, Repo *r, u64 nwant, char const *label) {
     ArenaTemp t = ScratchGet(0, 0);
     RecvCtx x = {0};
     x.c = c; x.r = r; x.nwant = nwant; x.label = label; x.t0 = OS_TimeNs();
-    u32 threads = (u32)Clamp(1, (u64)r->io_threads, 64);
+    u32 threads = (u32)Clamp(1, (u64)r->io_threads, TRANSFER_THREADS_MAX);
     x.nslots = threads * 8;
     x.slots = PushArray(t.arena, RecvSlot, x.nslots);
     x.free_q = PushArrayNoZero(t.arena, u32, x.nslots);
