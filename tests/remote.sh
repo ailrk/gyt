@@ -6,8 +6,9 @@ set -eu
 
 GYT=$(cd "$(dirname "$1")" && pwd)/$(basename "$1")
 T=$(mktemp -d "${TMPDIR:-/tmp}/gyt-remote.XXXXXX")
-DAEMON_PID=
-trap '[ -n "$DAEMON_PID" ] && kill $DAEMON_PID 2>/dev/null; rm -rf "$T"' EXIT
+TESTS=$(cd "$(dirname "$0")" && pwd)
+DAEMON_PID= HTTP_PID=
+trap '[ -n "$DAEMON_PID" ] && kill $DAEMON_PID 2>/dev/null; [ -n "$HTTP_PID" ] && kill $HTTP_PID 2>/dev/null; rm -rf "$T"' EXIT
 export GYT_CONFIG_GLOBAL=/dev/null GYT_PAGER=cat NO_COLOR=1
 export GYT_AUTHOR_NAME=T GYT_AUTHOR_EMAIL=t@x GYT_COMMITTER_NAME=T GYT_COMMITTER_EMAIL=t@x
 pass=0
@@ -113,6 +114,81 @@ gyt push -q || fail "daemon push when enabled"
 cd "$T" && ( cd ../ 2>/dev/null; true )
 gyt clone -q "gyt://127.0.0.1:$port/../etc" evil 2>/dev/null && fail "daemon path escape"
 ok "daemon transport"
+
+# --- over HTTP: gyt daemon --http, the built-in client and curl
+cd "$T"
+hport=$((20000 + ($$ + 7) % 20000))
+"$GYT" daemon --http --port=$hport --base-path="$T" --export-all --enable=receive-pack & HTTP_PID=$!
+sleep 0.5
+H="http://127.0.0.1:$hport"
+gyt ls-remote "$H/server.gyt" | grep -q "refs/heads/master" || fail "http ls-remote"
+rm -rf hc && gyt clone -q "$H/server.gyt" hc || fail "http clone"
+[ "$(cd hc && gyt rev-parse HEAD)" = "$(cd server.gyt && gyt rev-parse master)" ] || fail "http clone is complete"
+cd hc
+printf 'over http\n' > http.txt && gyt add http.txt && gyt commit -qm http
+gyt push -q origin master || fail "http push"
+[ "$(gyt rev-parse HEAD)" = "$(cd ../server.gyt && gyt rev-parse master)" ] || fail "http push arrived"
+cd "$T/bob" && gyt remote add web "$H/server.gyt" && gyt pull -q web master >/dev/null || fail "http pull"
+[ -f http.txt ] || fail "http pull brought the file"
+# a 1-byte edit to a big file sends little over HTTP too
+cd "$T/hc" && head -c 8000000 /dev/urandom > big2.bin && gyt add big2.bin && gyt commit -qm big2 && gyt push -q origin master
+printf 'X' | dd of=big2.bin bs=1 seek=4000000 conv=notrunc 2>/dev/null && gyt commit -qam edit
+before=$(du -sb ../server.gyt/objects | cut -f1)
+gyt push -q origin master
+grew=$(( $(du -sb ../server.gyt/objects | cut -f1) - before ))
+[ "$grew" -lt 300000 ] || fail "http push of a 1-byte edit grew the server by $grew bytes"
+# curl does http too
+cd "$T" && rm -rf hcurl && GYT_HTTP=curl gyt clone -q "$H/server.gyt" hcurl || fail "clone with curl"
+cd hcurl && printf 'curl\n' > curl.txt && gyt add curl.txt && gyt commit -qm curl && GYT_HTTP=curl gyt push -q origin master || fail "push with curl"
+cd "$T"
+gyt ls-remote "$H/nothere.gyt" 2>&1 | grep -q "does not appear to be a gyt repository" || fail "http: missing repository"
+kill $HTTP_PID 2>/dev/null; wait $HTTP_PID 2>/dev/null || true
+cd "$T" && rm -rf hc
+"$GYT" daemon --http --port=$((hport + 1)) --base-path="$T" --export-all & HTTP_PID=$!
+sleep 0.5
+cd hcurl && printf 'ro\n' >> curl.txt && gyt commit -qam ro
+gyt push "http://127.0.0.1:$((hport + 1))/server.gyt" master 2>&1 | grep -q "pushing is not allowed" || fail "http daemon is read-only without --enable=receive-pack"
+kill $HTTP_PID 2>/dev/null; wait $HTTP_PID 2>/dev/null || true
+HTTP_PID=
+cd "$T" && rm -rf hcurl                      # big clones: keep the temp dir small
+ok "http transport"
+
+# --- http-backend as CGI behind a web server, with HTTPS and logins
+if command -v python3 >/dev/null && command -v openssl >/dev/null && command -v curl >/dev/null; then
+    cd "$T"
+    openssl req -x509 -newkey rsa:2048 -nodes -keyout key.pem -out cert.pem -days 1 -subj /CN=localhost \
+        -addext "subjectAltName=DNS:localhost,IP:127.0.0.1" 2>/dev/null
+    gw=$((hport + 2))
+    python3 "$TESTS/http_gateway.py" $gw "$T" "$GYT" --tls cert.pem key.pem --auth alice:s3cr%t > gw.log 2>&1 & HTTP_PID=$!
+    for _ in 1 2 3 4 5 6 7 8 9 10; do grep -q ready gw.log && break; sleep 0.3; done
+    export GYT_CURL="curl --cacert $T/cert.pem"
+    S="https://localhost:$gw/server.gyt"
+    rm -rf tls && gyt clone -q "$S" tls || fail "https clone"
+    [ "$(cd tls && gyt rev-parse HEAD)" = "$(cd server.gyt && gyt rev-parse master)" ] || fail "https clone is complete"
+    cd tls && printf 'tls\n' > tls.txt && gyt add tls.txt && gyt commit -qm tls
+    if gyt push -q origin master 2>/dev/null; then fail "push without a login"; fi
+    if gyt push -q "https://alice:wrong@localhost:$gw/server.gyt" master 2>/dev/null; then fail "push with a wrong password"; fi
+    out=$(gyt push "https://alice:s3cr%25t@localhost:$gw/server.gyt" master 2>&1) || fail "https push with a login"
+    echo "$out" | grep -q "s3cr" && fail "password shown in push output"
+    [ "$(gyt rev-parse HEAD)" = "$(cd ../server.gyt && gyt rev-parse master)" ] || fail "https push arrived"
+    unset GYT_CURL
+    if gyt ls-remote "$S" 2>/dev/null; then fail "untrusted certificate accepted"; fi
+    kill $HTTP_PID 2>/dev/null; wait $HTTP_PID 2>/dev/null || true
+    # plain http to the same CGI setup: the built-in client, logins, chunked responses
+    python3 "$TESTS/http_gateway.py" $((gw + 1)) "$T" "$GYT" --auth alice:s3cr%t > gw.log 2>&1 & HTTP_PID=$!
+    for _ in 1 2 3 4 5 6 7 8 9 10; do grep -q ready gw.log && break; sleep 0.3; done
+    printf 'plain\n' >> tls.txt && gyt commit -qam plain
+    gyt push -q "http://localhost:$((gw + 1))/server.gyt" master 2>&1 | grep -q "authentication required" || fail "http: login required to push"
+    gyt push -q "http://alice:s3cr%25t@localhost:$((gw + 1))/server.gyt" master || fail "http push with a login"
+    cd "$T" && rm -rf cgi && gyt clone -q "http://localhost:$((gw + 1))/server.gyt" cgi || fail "clone through CGI"
+    [ "$(cd cgi && gyt rev-parse HEAD)" = "$(cd server.gyt && gyt rev-parse master)" ] || fail "clone through CGI is complete"
+    kill $HTTP_PID 2>/dev/null; wait $HTTP_PID 2>/dev/null || true
+    HTTP_PID=
+    rm -rf tls cgi
+    ok "http-backend (CGI), https, logins"
+else
+    printf '  skip http-backend tests (need python3, openssl and curl)\n'
+fi
 
 # --- a gc'd server still serves clones, and takes pushes
 cd "$T/server.gyt" && gyt gc -q --prune=now

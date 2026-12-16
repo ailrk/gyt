@@ -70,12 +70,36 @@ gyt init --bare /srv/game.gyt                  # on the server
 gyt clone you@server:/srv/game.gyt             # over ssh
 gyt daemon --base-path=/srv                    # or a plain TCP server
 gyt clone gyt://server/game.gyt
+gyt clone https://server/game.gyt              # or HTTP(S), see below
 ```
 
 Over ssh, the server only needs `gyt` on its PATH. A one-byte edit to a
 large file pushes one chunk. An interrupted clone keeps what it downloaded;
 run `gyt fetch` to continue. The daemon has no authentication, so pushing to
 it is off unless you pass `--enable=receive-pack`.
+
+For HTTPS, put `gyt http-backend` behind a web server as a CGI program; the
+web server does TLS and logins, and pushing needs a logged-in user. For
+nginx with fcgiwrap:
+
+```nginx
+location ~ ^/gyt(/.*/gyt/.*)$ {
+    auth_basic "gyt"; auth_basic_user_file /etc/gyt.htpasswd;   # or only for push
+    fastcgi_pass unix:/run/fcgiwrap.socket;
+    include fastcgi_params;
+    fastcgi_param SCRIPT_FILENAME /usr/bin/gyt;
+    fastcgi_param PATH_INFO $1;
+    fastcgi_param GYT_PROJECT_ROOT /srv;
+    fastcgi_param GYT_HTTP_EXPORT_ALL 1;
+    fastcgi_param REMOTE_USER $remote_user;
+    fastcgi_request_buffering off;
+}
+```
+
+`gyt clone https://server/gyt/game.gyt` then works (https goes through
+`curl`; logins come from `user:password@` in the URL or `~/.netrc`). For a
+LAN or a quick test, `gyt daemon --http --port=8080` serves plain HTTP
+without a web server.
 
 ## Speed
 
@@ -100,5 +124,5 @@ to the machine. `gyt sysinfo` shows what it detected.
 
 ## Status
 
-Usable for single users and small teams over ssh. Not yet done: http
-transport, similarity-based rename detection, rebase/stash/reflog, Windows.
+Usable for single users and small teams over ssh or HTTPS. Not yet done:
+similarity-based rename detection, rebase/stash/reflog, Windows.

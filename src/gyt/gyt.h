@@ -35,8 +35,10 @@
  *   gyt_diff      changes between file lists, text diff, binary change report
  *   gyt_status    status computation and printing
  *   gyt_proto     wire protocol: frames, what a peer needs, sending/receiving objects
+ *   gyt_http      the protocol over HTTP, client side (curl for https)
  *   gyt_remote    remotes and URLs: clone, fetch, pull, push, remote, ls-remote
- *   gyt_serve     the server side: serve (stdio, for ssh and local) and daemon (TCP)
+ *   gyt_serve     the server side: serve (stdio, for ssh and local), daemon (TCP,
+ *                 or plain HTTP with --http), http-backend (CGI)
  *   gyt_out       buffered/colored output, formatting helpers, pager
  *   gyt_merge     merge: three-way per path, line merges, conflict state
  *   commands      gyt_stage (add rm mv commit restore reset), gyt_branch
@@ -377,11 +379,18 @@ String8 *FileList_UnionPaths(Arena *arena, FileList a, FileList b, FileList c, u
 
 enum { F_MSG = 'M', F_IDS = 'I', F_BITS = 'B', F_OBJ = 'O', F_DONE = 'D', F_ERR = 'E' };
 typedef struct { u8 type; String8 payload; } Frame;
+/* how much of the incoming bytes form the stream: everything until EOF
+ * (pipes, sockets, a close-delimited HTTP body), a length, or HTTP chunks */
+typedef enum { Body_Raw, Body_Length, Body_Chunked } ConnBody;
 typedef struct {
     i32 rfd, wfd;
     u8 *rbuf; usize rpos, rlen;
     u8 *wbuf; usize wlen;
     u64 bytes_in, bytes_out;
+    ConnBody in_mode;
+    u64 in_left;           /* Length: bytes left; Chunked: bytes left in this chunk */
+    b32 in_eof, in_started;
+    b32 chunked_out;       /* writes go out as HTTP chunks (Conn_EndBody ends them) */
 } Conn;
 Conn  *Conn_Open(Arena *arena, i32 rfd, i32 wfd);
 void   Conn_Send(Conn *c, u8 type, String8 a, String8 b, String8 d);   /* payload = a ++ b ++ d */
@@ -390,6 +399,11 @@ void   Conn_SendDone(Conn *c);
 void   Conn_SendError(Conn *c, String8 msg);
 void   Conn_Flush(Conn *c);
 Frame  Conn_Recv(Arena *arena, Conn *c);        /* flushes first; dies on EOF or an 'E' frame */
+void   Conn_EndBody(Conn *c);                   /* flush, and end a chunked body */
+void   Conn_SetBody(Conn *c, ConnBody mode, u64 length);
+i32    Conn_RawByte(Conn *c);                   /* HTTP headers: -1 at EOF */
+usize  Conn_ReadSome(Conn *c, u8 *dst, usize n);   /* stream bytes, 0 at its end */
+String8 Conn_RawLine(Arena *arena, Conn *c, usize max);   /* without the CRLF; empty at EOF */
 Frame  Conn_Expect(Arena *arena, Conn *c, u8 type);
 b32    Conn_AtEOF(Conn *c);                     /* peer closed (nothing buffered either) */
 
@@ -403,6 +417,14 @@ ObjList Proto_Needed(Arena *arena, Repo *r, Hash *tips, u64 ntips, Hash *haves, 
 b32     Proto_Connected(Repo *r, Hash *tips, u64 ntips, Hash *haves, u64 nhaves);
 TransferStats Proto_SendObjects(Conn *c, Repo *r, ObjList objs, char const *progress_label);
 TransferStats Proto_RecvObjects(Conn *c, Repo *r, char const *progress_label);
+/* the same three steps one at a time, for transports without a two-way
+ * stream (HTTP: each step is its own request) */
+void          Proto_SendOffer(Conn *c, ObjList objs);                                       /* I... D */
+u8           *Proto_RecvBitmap(Arena *arena, Conn *c, u64 count, u64 *nwant);              /* B... D, a byte per object */
+TransferStats Proto_SendWanted(Conn *c, Repo *r, ObjList objs, u8 *want, u64 nwant, char const *progress_label);  /* O... D */
+u8           *Proto_RecvOfferMissing(Arena *arena, Conn *c, Repo *r, u64 *offered, u64 *nwant);  /* bits of the missing */
+void          Proto_SendBitmap(Conn *c, u8 *bits, u64 count);
+TransferStats Proto_RecvStream(Conn *c, Repo *r, u64 nwant, char const *progress_label);  /* O... D */
 
 typedef struct {
     String8 *names; Hash *ids; u64 count;   /* "refs/heads/main" etc */
@@ -412,6 +434,13 @@ typedef struct {
 String8 Proto_Advertise(Arena *arena, Repo *r);
 RefAd   Proto_ParseAdvert(Arena *arena, String8 text);
 b32     RefAd_Find(RefAd *ad, String8 name, Hash *out);
+
+/* the protocol over HTTP, client side (gyt_http.c) */
+b32           Http_IsUrl(String8 url);           /* http:// or https:// */
+String8       Url_Redact(Arena *arena, String8 url);   /* without "user:password@", for printing */
+RefAd         Http_Advert(Arena *arena, String8 url);
+TransferStats Http_Fetch(Arena *arena, Repo *r, String8 url, String8 fetch_msg, char const *progress_label);
+String8       Http_Push(Arena *arena, Repo *r, String8 url, String8 updates, ObjList objs, char const *progress_label);  /* the status lines */
 
 /* ------------------------------------------------------------------ */
 /* output (gyt_out.c) */
@@ -535,7 +564,7 @@ CmdFn Cmd_Init, Cmd_Add, Cmd_Rm, Cmd_Mv, Cmd_Commit, Cmd_Status, Cmd_Restore, Cm
       Cmd_Checkout, Cmd_Switch, Cmd_Branch, Cmd_Tag, Cmd_Log, Cmd_Show, Cmd_Diff, Cmd_Merge,
       Cmd_Config, Cmd_RevParse, Cmd_CatFile, Cmd_LsFiles, Cmd_LsTree, Cmd_HashObject,
       Cmd_CheckIgnore, Cmd_CheckAttr,
-      Cmd_Clone, Cmd_Fetch, Cmd_Pull, Cmd_Push, Cmd_Remote, Cmd_LsRemote, Cmd_Serve, Cmd_Daemon,
+      Cmd_Clone, Cmd_Fetch, Cmd_Pull, Cmd_Push, Cmd_Remote, Cmd_LsRemote, Cmd_Serve, Cmd_Daemon, Cmd_HttpBackend,
       Cmd_Stats, Cmd_Chunk, Cmd_Sysinfo, Cmd_Gc;
 
 #endif /* GYT_H */

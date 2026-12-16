@@ -9,6 +9,8 @@
  *                                     GYT_SSH overrides the ssh command,
  *                                     GYT_REMOTE_GYT the remote gyt binary)
  *   gyt://host[:port]/path            a `gyt daemon`
+ *   http[s]://[user:pw@]host/path     `gyt http-backend` behind a web server,
+ *                                     or `gyt daemon --http` (gyt_http.c)
  *
  * Config, like git's:
  *   [remote "origin"]  url = ...   fetch = +refs/heads/<b>:refs/remotes/origin/<b> (as a glob)
@@ -17,11 +19,12 @@
 
 #define DAEMON_PORT 9419
 
-typedef enum { Url_Local, Url_Ssh, Url_Daemon } UrlKind;
+typedef enum { Url_Local, Url_Ssh, Url_Daemon, Url_Http } UrlKind;
 typedef struct { UrlKind kind; String8 host; u16 port; String8 path; } Url;
 
 internal Url url_parse(Arena *arena, String8 s) {
     Url u = {0};
+    if (Http_IsUrl(s)) { u.kind = Url_Http; u.path = s; return u; }
     if (Str8HasPrefix(s, Str8Lit("gyt://")) || Str8HasPrefix(s, Str8Lit("ssh://"))) {
         u.kind = s.str[0] == 'g' ? Url_Daemon : Url_Ssh;
         String8 rest = Str8Skip(s, 6);
@@ -62,11 +65,17 @@ internal String8 sh_quote(Arena *arena, String8 s) {
     return Str8ListJoin(arena, &l, Str8Lit(""));
 }
 
-typedef struct { Conn *c; i64 pid; RefAd ad; String8 url; } Link;
+/* http links have no connection: each step is its own request */
+typedef struct { Conn *c; i64 pid; RefAd ad; String8 url; b32 http; } Link;
 
 internal Link link_open(Arena *arena, String8 url_text) {
     Link l = {0};
     l.url = url_text;
+    if (Http_IsUrl(url_text)) {
+        l.http = b_true;
+        l.ad = Http_Advert(arena, url_text);
+        return l;
+    }
     Url u = url_parse(arena, url_text);
     if (u.kind == Url_Daemon) {
         i32 fd = OS_TcpConnect(u.host, u.port);
@@ -101,6 +110,7 @@ internal Link link_open(Arena *arena, String8 url_text) {
 }
 
 internal void link_close(Link *l) {
+    if (l->http) return;
     ArenaTemp t = ScratchGet(0, 0);
     Conn_SendMsg(l->c, Str8Lit("bye"));
     Conn_Flush(l->c);
@@ -196,8 +206,11 @@ internal Link do_fetch(Arena *arena, Repo *r, RemoteSpec rs, b32 keep_open, b32 
         Str8ListPush(arena, &msg, Str8Lit("fetch\n"));
         for (u64 i = 0; i < nw; i++) Str8ListPushF(arena, &msg, "want %.*s\n", Str8Expand(HashToHex(arena, wants[i])));
         for (u64 i = 0; i < haves.count; i++) Str8ListPushF(arena, &msg, "have %.*s\n", Str8Expand(HashToHex(arena, haves.v[i])));
-        Conn_SendMsg(l.c, Str8ListJoin(arena, &msg, Str8Lit("")));
-        Proto_RecvObjects(l.c, r, progress ? "Receiving objects" : 0);
+        if (l.http) Http_Fetch(arena, r, l.url, Str8ListJoin(arena, &msg, Str8Lit("")), progress ? "Receiving objects" : 0);
+        else {
+            Conn_SendMsg(l.c, Str8ListJoin(arena, &msg, Str8Lit("")));
+            Proto_RecvObjects(l.c, r, progress ? "Receiving objects" : 0);
+        }
         if (!Proto_Connected(r, wants, nw, haves.v, haves.count)) OS_Die(Str8Lit("remote did not send all necessary objects"));
     }
     b32 printed = b_false;
@@ -208,7 +221,7 @@ internal Link do_fetch(Arena *arena, Repo *r, RemoteSpec rs, b32 keep_open, b32 
         if (had && HashMatch(old, l.ad.ids[i])) continue;
         Repo_WriteRef(r, local[i], l.ad.ids[i]);
         if (quiet) continue;
-        if (!printed) { OS_EPrintF("From %.*s\n", Str8Expand(rs.url)); printed = b_true; }
+        if (!printed) { OS_EPrintF("From %.*s\n", Str8Expand(Url_Redact(arena, rs.url))); printed = b_true; }
         String8 short_from = Str8HasPrefix(l.ad.names[i], Str8Lit("refs/heads/")) ? Str8Skip(l.ad.names[i], 11) : Str8Skip(l.ad.names[i], 10);
         String8 short_to = Str8HasPrefix(local[i], Str8Lit("refs/remotes/")) ? Str8Skip(local[i], 13) : Str8Skip(local[i], 10);
         b32 tag = Str8HasPrefix(local[i], Str8Lit("refs/tags/"));
@@ -366,7 +379,7 @@ i32 Cmd_Pull(Arena *arena, String8 *args, u32 count) {
     u32 nm = 0;
     if (ff_only) margs[nm++] = Str8Lit("--ff-only");
     margs[nm++] = Str8Lit("-m");
-    margs[nm++] = Str8F(arena, "Merge branch '%.*s' of %.*s", Str8Expand(branch), Str8Expand(rs.url));
+    margs[nm++] = Str8F(arena, "Merge branch '%.*s' of %.*s", Str8Expand(branch), Str8Expand(Url_Redact(arena, rs.url)));
     margs[nm++] = target;
     return Cmd_Merge(arena, margs, nm);
 }
@@ -486,17 +499,23 @@ i32 Cmd_Push(Arena *arena, String8 *args, u32 count) {
                           Str8Expand(HashToHex(arena, p->neu)), Str8Expand(p->dst), (force || p->force) ? " force" : "");
             if (!HashIsZero(p->neu)) tips[ntips++] = p->neu;
         }
-        Conn_SendMsg(l.c, Str8ListJoin(arena, &msg, Str8Lit("")));
         ObjList objs = Proto_Needed(arena, r, tips, ntips, l.ad.ids, l.ad.count);
-        Proto_SendObjects(l.c, r, objs, quiet ? 0 : "Writing objects");
-        Frame f = Conn_Expect(arena, l.c, F_MSG);
-        for (String8 rest = f.payload; rest.size;) Str8ListPush(arena, &remote_status, Str8Eat(&rest, '\n'));
+        String8 status;
+        if (l.http) {
+            String8 updates = Str8Skip(Str8ListJoin(arena, &msg, Str8Lit("")), 5);    /* without "push\n" */
+            status = Http_Push(arena, r, l.url, updates, objs, quiet ? 0 : "Writing objects");
+        } else {
+            Conn_SendMsg(l.c, Str8ListJoin(arena, &msg, Str8Lit("")));
+            Proto_SendObjects(l.c, r, objs, quiet ? 0 : "Writing objects");
+            status = Conn_Expect(arena, l.c, F_MSG).payload;
+        }
+        for (String8 rest = status; rest.size;) Str8ListPush(arena, &remote_status, Str8Eat(&rest, '\n'));
     }
     link_close(&l);
 
     /* report like git */
     b32 failed = b_false, nonff = b_false;
-    if (!quiet) OS_EPrintF("To %.*s\n", Str8Expand(rs.url));
+    if (!quiet) OS_EPrintF("To %.*s\n", Str8Expand(Url_Redact(arena, rs.url)));
     for (u32 i = 0; i < nr; i++) {
         PushRef *p = &refs[i];
         String8 from = p->src.size ? short_ref(full_ref(arena, p->src)) : Str8Lit("");
@@ -534,7 +553,7 @@ i32 Cmd_Push(Arena *arena, String8 *args, u32 count) {
         }
     }
     if (failed) {
-        OS_ErrorF("failed to push some refs to '%.*s'", Str8Expand(rs.url));
+        OS_ErrorF("failed to push some refs to '%.*s'", Str8Expand(Url_Redact(arena, rs.url)));
         if (nonff) OS_EPrintF("hint: Updates were rejected because the remote contains work that you do not\n"
                               "hint: have locally. Integrate the remote changes (e.g.\n"
                               "hint: 'gyt pull ...') before pushing again.\n");

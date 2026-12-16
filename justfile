@@ -24,6 +24,7 @@ srcs   := "src/base/base_arena.c \
            src/gyt/gyt_merge.c \
            src/gyt/gyt_inspect.c \
            src/gyt/gyt_proto.c \
+           src/gyt/gyt_http.c \
            src/gyt/gyt_remote.c \
            src/gyt/gyt_serve.c \
            src/main.c"

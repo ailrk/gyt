@@ -628,10 +628,12 @@ One protocol runs over any byte stream:
 | `/path`, `./path`, `file:///path` | runs `gyt serve <path>` as a child process |
 | `user@host:path`, `ssh://host/path` | runs `ssh host 'gyt serve <path>'` |
 | `gyt://host[:9419]/path` | connects to `gyt daemon` over TCP |
+| `http[s]://[user:pw@]host/path` | requests to `gyt http-backend` (7.7) |
 
 Using the system's ssh, like git does, means gyt has no crypto or
 authentication code of its own. `GYT_SSH` replaces the ssh command, and
-`GYT_REMOTE_GYT` the gyt binary on the server.
+`GYT_REMOTE_GYT` the gyt binary on the server. HTTPS follows the same idea:
+curl and the web server do TLS and logins.
 
 ### 7.2 Frames
 
@@ -724,7 +726,48 @@ Like `git daemon` it has no authentication, so it is careful:
   `--export-all` is given;
 - pushing is disabled unless `--enable=receive-pack` is given.
 
-For anything exposed to a network you don't control, use ssh.
+For anything exposed to a network you don't control, use ssh or HTTPS.
+
+### 7.7 HTTP
+
+HTTP has no two-way stream, so each step of a transfer is one request,
+with protocol frames as the bodies (`application/x-gyt`):
+
+| request | body | response |
+|---|---|---|
+| `GET <url>/gyt/refs` | | the ref advertisement |
+| `POST <url>/gyt/fetch-offer` | wants, haves | candidate ids |
+| `POST <url>/gyt/fetch` | wants, haves, bitmap | those objects |
+| `POST <url>/gyt/push-check` | candidate ids | bitmap of the missing |
+| `POST <url>/gyt/push` | ref updates, objects | per-ref status |
+
+So the transfer is the same three steps as on a stream (7.3), and only
+missing chunks travel. The server keeps no state between requests: for
+`fetch` it recomputes the candidate list from the wants and haves, which
+gives the same list as for `fetch-offer`, and it never sends an object
+those wants don't reach. Protocol errors are `E` frames in a 200 response,
+as on the other transports; HTTP status codes are for routing (404),
+methods (405) and permissions (401, 403).
+
+**Server.** `gyt http-backend` is a CGI program, like `git http-backend`:
+the web server does TLS and authentication, `GYT_PROJECT_ROOT` +
+`PATH_INFO` name the repository, which needs `gyt-daemon-export-ok`
+unless `GYT_HTTP_EXPORT_ALL` is set. Pushing needs an authenticated user
+(`REMOTE_USER`), unless the repository sets `http.receivepack` (true or
+false). With `--stdio` it reads one raw HTTP request on stdin instead,
+which is what `gyt daemon --http` runs for each connection (plain HTTP,
+default port 8080, push off unless `--enable=receive-pack`).
+
+**Client.** `http://` uses a small built-in HTTP/1.1 client: request
+bodies are sent chunked as they are produced, responses can be chunked,
+sized or closed-delimited, and `user:password@` in the URL becomes Basic
+auth (percent-escapes decoded). `https://` runs `curl`, which brings TLS,
+proxies and `~/.netrc`; `GYT_HTTP=curl` uses it for http too and
+`GYT_CURL` replaces the command (`curl --cacert ca.pem`). Credentials are
+removed from every URL gyt prints.
+
+Over HTTP a clone runs as fast as over the `gyt://` daemon (200 MB in
+0.3 s on the same machine, both ways).
 
 ---
 
@@ -808,6 +851,7 @@ types; it is the place to start reading. The modules, lowest first:
 | `gyt_diff` | changes between file lists, text diff, binary report |
 | `gyt_status` | status computation and output |
 | `gyt_proto` | the wire protocol |
+| `gyt_http` | the protocol over HTTP, client side (the server is in `gyt_serve`) |
 | `gyt_out` | buffered colored output, formatting, pager |
 | `gyt_merge` | merge: three-way per path, line merges, conflict state, abort/continue |
 | `gyt_stage`, `gyt_branch`, `gyt_inspect`, `gyt_remote`, `gyt_serve`, `gyt_extras` | the commands |
@@ -891,8 +935,8 @@ comparison.
 
 What is missing, roughly in order:
 
-1. **http(s) transport**, and parallel object receive (clone runs at about
-   500 MB/s on one core today).
+1. **Parallel object receive** (clone runs at about 500-700 MB/s on one
+   core today).
 2. **Rename detection** by similarity, for diff and merge (renames are
    found only when the content is identical).
 3. **Compression** and a delta layer (store XOR deltas against a base), for data that

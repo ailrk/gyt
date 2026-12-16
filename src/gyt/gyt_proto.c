@@ -1,5 +1,7 @@
 #include "gyt.h"
 
+#include <stdio.h>   /* snprintf */
+
 #define PACK_ROLL MB(128)   /* receiving: seal the pack after this many bytes */
 
 /*
@@ -37,20 +39,36 @@ Conn *Conn_Open(Arena *arena, i32 rfd, i32 wfd) {
     return c;
 }
 
+/* writes go through conn_write: raw, or as HTTP chunks */
+internal void conn_write(Conn *c, String8 s) {
+    if (!s.size) return;
+    if (c->chunked_out) {
+        char head[24];
+        int n = snprintf(head, sizeof(head), "%llx\r\n", (unsigned long long)s.size);
+        if (!OS_WriteFull(c->wfd, Str8((u8*)head, (usize)n)) || !OS_WriteFull(c->wfd, s) || !OS_WriteFull(c->wfd, Str8Lit("\r\n"))) {
+            OS_Die(Str8Lit("the remote end hung up unexpectedly"));
+        }
+    } else if (!OS_WriteFull(c->wfd, s)) {
+        OS_Die(Str8Lit("the remote end hung up unexpectedly"));
+    }
+    c->bytes_out += s.size;
+}
+
 void Conn_Flush(Conn *c) {
-    if (c->wlen && !OS_WriteFull(c->wfd, Str8(c->wbuf, c->wlen))) OS_Die(Str8Lit("the remote end hung up unexpectedly"));
-    c->bytes_out += c->wlen;
+    conn_write(c, Str8(c->wbuf, c->wlen));
     c->wlen = 0;
+}
+
+void Conn_EndBody(Conn *c) {
+    Conn_Flush(c);
+    if (c->chunked_out && !OS_WriteFull(c->wfd, Str8Lit("0\r\n\r\n"))) OS_Die(Str8Lit("the remote end hung up unexpectedly"));
+    c->chunked_out = b_false;
 }
 
 internal void conn_put(Conn *c, String8 s) {
     if (c->wlen + s.size > CONN_BUF) {
         Conn_Flush(c);
-        if (s.size > CONN_BUF / 2) {          /* big payloads skip the buffer */
-            if (!OS_WriteFull(c->wfd, s)) OS_Die(Str8Lit("the remote end hung up unexpectedly"));
-            c->bytes_out += s.size;
-            return;
-        }
+        if (s.size > CONN_BUF / 2) { conn_write(c, s); return; }   /* big payloads skip the buffer */
     }
     MemCopy(c->wbuf + c->wlen, s.str, s.size);
     c->wlen += s.size;
@@ -74,28 +92,105 @@ void Conn_SendError(Conn *c, String8 msg) {
     Conn_Flush(c);
 }
 
+/* reading: rbuf holds raw bytes from the fd; the body mode decides how many
+ * of them belong to the stream (all until EOF, a length, or HTTP chunks) */
+internal b32 raw_fill(Conn *c) {
+    isize got = OS_ReadSome(c->rfd, c->rbuf, CONN_BUF);
+    if (got <= 0) return b_false;
+    c->rpos = 0; c->rlen = (usize)got;
+    c->bytes_in += (u64)got;
+    return b_true;
+}
+
+i32 Conn_RawByte(Conn *c) {
+    if (c->rpos == c->rlen && !raw_fill(c)) return -1;
+    return c->rbuf[c->rpos++];
+}
+
+String8 Conn_RawLine(Arena *arena, Conn *c, usize max) {
+    u8 *buf = (u8*)ArenaPushAligned(arena, max + 1, 1);
+    usize n = 0;
+    for (;;) {
+        i32 ch = Conn_RawByte(c);
+        if (ch < 0) { if (!n) return Str8(0, 0); break; }
+        if (ch == '\n') break;
+        if (n < max) buf[n++] = (u8)ch;
+    }
+    if (n && buf[n - 1] == '\r') n--;
+    buf[n] = 0;
+    return Str8(buf, n);
+}
+
+void Conn_SetBody(Conn *c, ConnBody mode, u64 length) {
+    c->in_mode = mode; c->in_left = length; c->in_eof = mode == Body_Length && length == 0; c->in_started = b_false;
+}
+
+/* bytes of the stream available in rbuf right now (reading more if needed);
+ * 0 at its end */
+internal usize body_avail(Conn *c) {
+    if (c->in_eof) return 0;
+    if (c->in_mode == Body_Chunked && c->in_left == 0) {
+        ArenaTemp t = ScratchGet(0, 0);
+        if (c->in_started) Conn_RawLine(t.arena, c, 16);          /* the CRLF after the last chunk's data */
+        c->in_started = b_true;
+        String8 line = Conn_RawLine(t.arena, c, 256);
+        u64 size = 0;
+        b32 any = b_false;
+        for (usize i = 0; i < line.size; i++) {
+            u8 ch = line.str[i];
+            i32 d = ch >= '0' && ch <= '9' ? ch - '0' : ch >= 'a' && ch <= 'f' ? ch - 'a' + 10 : ch >= 'A' && ch <= 'F' ? ch - 'A' + 10 : -1;
+            if (d < 0) break;
+            size = size * 16 + (u64)d;
+            any = b_true;
+        }
+        if (!any) OS_Die(Str8Lit("protocol error: bad HTTP chunk"));
+        if (!size) {
+            while (Conn_RawLine(t.arena, c, 1024).size) {}          /* trailers, up to the empty line */
+            c->in_eof = b_true;
+        }
+        c->in_left = size;
+        ScratchRelease(t);
+        if (c->in_eof) return 0;
+    }
+    if (c->rpos == c->rlen && !raw_fill(c)) {
+        c->in_eof = b_true;
+        if (c->in_mode != Body_Raw) OS_Die(Str8Lit("the remote end hung up unexpectedly"));
+        return 0;
+    }
+    usize av = c->rlen - c->rpos;
+    if (c->in_mode != Body_Raw) av = (usize)Min((u64)av, c->in_left);
+    return av;
+}
+
+internal void body_consume(Conn *c, usize n) {
+    c->rpos += n;
+    if (c->in_mode == Body_Raw) return;
+    c->in_left -= n;
+    if (c->in_mode == Body_Length && !c->in_left) c->in_eof = b_true;
+}
+
 internal void conn_read(Conn *c, u8 *dst, usize n) {
     while (n) {
-        if (c->rpos == c->rlen) {
-            isize got = OS_ReadSome(c->rfd, c->rbuf, CONN_BUF);
-            if (got <= 0) OS_Die(Str8Lit("the remote end hung up unexpectedly"));
-            c->rpos = 0; c->rlen = (usize)got;
-            c->bytes_in += (u64)got;
-        }
-        usize take = Min(n, c->rlen - c->rpos);
+        usize av = body_avail(c);
+        if (!av) OS_Die(Str8Lit("the remote end hung up unexpectedly"));
+        usize take = Min(n, av);
         MemCopy(dst, c->rbuf + c->rpos, take);
-        c->rpos += take; dst += take; n -= take;
+        body_consume(c, take);
+        dst += take; n -= take;
     }
+}
+
+usize Conn_ReadSome(Conn *c, u8 *dst, usize n) {
+    usize av = body_avail(c);
+    usize take = Min(n, av);
+    MemCopy(dst, c->rbuf + c->rpos, take);
+    body_consume(c, take);
+    return take;
 }
 
 b32 Conn_AtEOF(Conn *c) {
     Conn_Flush(c);
-    if (c->rpos < c->rlen) return b_false;
-    isize got = OS_ReadSome(c->rfd, c->rbuf, CONN_BUF);
-    if (got <= 0) return b_true;
-    c->rpos = 0; c->rlen = (usize)got;
-    c->bytes_in += (u64)got;
-    return b_false;
+    return body_avail(c) == 0;
 }
 
 Frame Conn_Recv(Arena *arena, Conn *c) {
@@ -268,10 +363,9 @@ internal void progress(char const *what, u64 done, u64 total, u64 bytes, u64 t0,
     ScratchRelease(t);
 }
 
-TransferStats Proto_SendObjects(Conn *c, Repo *r, ObjList objs, char const *label) {
-    TransferStats st = {0};
+/* sender: the ids of every candidate object */
+void Proto_SendOffer(Conn *c, ObjList objs) {
     ArenaTemp t = ScratchGet(0, 0);
-    /* offer */
     for (u64 i = 0; i < objs.count; i += IDS_PER_FRAME) {
         u64 n = Min((u64)IDS_PER_FRAME, objs.count - i);
         u8 *buf = (u8*)ArenaPush(t.arena, n * 32);
@@ -279,20 +373,33 @@ TransferStats Proto_SendObjects(Conn *c, Repo *r, ObjList objs, char const *labe
         Conn_Send(c, F_IDS, Str8(buf, n * 32), Str8(0, 0), Str8(0, 0));
     }
     Conn_SendDone(c);
-    /* which ones are wanted */
-    u8 *want = PushArray(t.arena, u8, objs.count + 1);
+    ScratchRelease(t);
+}
+
+/* sender: which of `count` offered objects the receiver wants, one byte each */
+u8 *Proto_RecvBitmap(Arena *arena, Conn *c, u64 count, u64 *nwant_out) {
+    u8 *want = PushArray(arena, u8, count + 1);
     u64 got = 0, nwant = 0;
     for (;;) {
+        ArenaTemp t = ScratchGet(&arena, 1);
         Frame f = Conn_Recv(t.arena, c);
-        if (f.type == F_DONE) break;
+        if (f.type == F_DONE) { ScratchRelease(t); break; }
         if (f.type != F_BITS) OS_Die(Str8Lit("protocol error: expected a bitmap"));
-        for (u64 k = 0; k < f.payload.size * 8 && got < objs.count; k++, got++) {
+        for (u64 k = 0; k < f.payload.size * 8 && got < count; k++, got++) {
             want[got] = (f.payload.str[k / 8] >> (k % 8)) & 1;
             nwant += want[got];
         }
+        ScratchRelease(t);
     }
-    if (got != objs.count) OS_Die(Str8Lit("protocol error: short bitmap"));
-    /* send */
+    if (got != count) OS_Die(Str8Lit("protocol error: short bitmap"));
+    *nwant_out = nwant;
+    return want;
+}
+
+/* sender: the wanted objects, in offer order (chunks first, commits last) */
+TransferStats Proto_SendWanted(Conn *c, Repo *r, ObjList objs, u8 *want, u64 nwant, char const *label) {
+    TransferStats st = {0};
+    ArenaTemp t = ScratchGet(0, 0);
     u64 t0 = OS_TimeNs();
     for (u64 i = 0; i < objs.count; i++) {
         if (!want[i]) continue;
@@ -305,7 +412,7 @@ TransferStats Proto_SendObjects(Conn *c, Repo *r, ObjList objs, char const *labe
         Conn_Send(c, F_OBJ, Str8(hdr, 33), payload, Str8(0, 0));
         st.objects++; st.bytes += payload.size;
         ArenaTempEnd(o);
-        if ((st.objects & 255) == 0) progress(label, st.objects, nwant, st.bytes, t0, b_false);
+        if ((st.objects & 255) == 0 && label) progress(label, st.objects, nwant, st.bytes, t0, b_false);
     }
     Conn_SendDone(c);
     Conn_Flush(c);
@@ -314,24 +421,32 @@ TransferStats Proto_SendObjects(Conn *c, Repo *r, ObjList objs, char const *labe
     return st;
 }
 
-TransferStats Proto_RecvObjects(Conn *c, Repo *r, char const *label) {
-    TransferStats st = {0};
+TransferStats Proto_SendObjects(Conn *c, Repo *r, ObjList objs, char const *label) {
     ArenaTemp t = ScratchGet(0, 0);
-    /* answer the offer with what we lack. The whole offer is read before
-     * anything is sent back: the sender writes all ids before it reads, so
-     * answering early could fill both pipes and deadlock on huge repos. */
-    u64 cap = 1 << 16, nwant = 0;
-    u8 *bits = PushArray(r->arena, u8, cap / 8);                 /* outlives the per-frame scratch */
-    u64 offered = 0;
+    Proto_SendOffer(c, objs);
+    u64 nwant = 0;
+    u8 *want = Proto_RecvBitmap(t.arena, c, objs.count, &nwant);
+    TransferStats st = Proto_SendWanted(c, r, objs, want, nwant, label);
+    ScratchRelease(t);
+    return st;
+}
+
+/* receiver: read the whole offer and answer which ids are missing here, as
+ * a bitmap. The whole offer is read before anything is sent back: the
+ * sender writes all ids before it reads, so answering early could fill both
+ * pipes and deadlock on huge repositories. */
+u8 *Proto_RecvOfferMissing(Arena *arena, Conn *c, Repo *r, u64 *offered_out, u64 *nwant_out) {
+    u64 cap = 1 << 16, nwant = 0, offered = 0;
+    u8 *bits = PushArray(arena, u8, cap / 8);
     for (;;) {
-        ArenaTemp f_t = ArenaTempBegin(t.arena);
+        ArenaTemp t = ScratchGet(&arena, 1);
         Frame f = Conn_Recv(t.arena, c);
-        if (f.type == F_DONE) { ArenaTempEnd(f_t); break; }
+        if (f.type == F_DONE) { ScratchRelease(t); break; }
         if (f.type != F_IDS || f.payload.size % 32) OS_Die(Str8Lit("protocol error: expected object ids"));
         u64 n = f.payload.size / 32;
         if (offered + n > cap) {
             u64 ncap = Max(cap * 2, offered + n);
-            u8 *nb = PushArray(r->arena, u8, ncap / 8 + 1);
+            u8 *nb = PushArray(arena, u8, ncap / 8 + 1);
             MemCopy(nb, bits, cap / 8);
             bits = nb; cap = ncap;
         }
@@ -340,17 +455,28 @@ TransferStats Proto_RecvObjects(Conn *c, Repo *r, char const *label) {
             MemCopy(h.b, f.payload.str + k * 32, 32);
             if (!Store_Exists(r, h)) { bits[offered / 8] |= (u8)(1u << (offered % 8)); nwant++; }
         }
-        ArenaTempEnd(f_t);
+        ScratchRelease(t);
     }
-    for (u64 i = 0; i < offered; i += IDS_PER_FRAME) {
-        u64 n = Min((u64)IDS_PER_FRAME, offered - i);              /* i is a multiple of 8 */
+    *offered_out = offered;
+    *nwant_out = nwant;
+    return bits;
+}
+
+void Proto_SendBitmap(Conn *c, u8 *bits, u64 count) {
+    for (u64 i = 0; i < count; i += IDS_PER_FRAME) {
+        u64 n = Min((u64)IDS_PER_FRAME, count - i);              /* i is a multiple of 8 */
         Conn_Send(c, F_BITS, Str8(bits + i / 8, (n + 7) / 8), Str8(0, 0), Str8(0, 0));
     }
     Conn_SendDone(c);
     Conn_Flush(c);
-    /* receive, verifying every id. A big transfer goes into packs, sealed
-     * every PACK_ROLL bytes so an interrupted one keeps most of its work
-     * (only what's sealed survives; fetch picks up the rest). */
+}
+
+/* receiver: objects until 'D', each verified by hash. A big transfer goes
+ * into packs, sealed every PACK_ROLL bytes so an interrupted one keeps most
+ * of its work (only what's sealed survives; fetch picks up the rest). */
+TransferStats Proto_RecvStream(Conn *c, Repo *r, u64 nwant, char const *label) {
+    TransferStats st = {0};
+    ArenaTemp t = ScratchGet(0, 0);
     u64 t0 = OS_TimeNs();
     b32 packing = Pack_Wanted(r, nwant) && Pack_Begin(r);
     u64 since_seal = 0;
@@ -375,6 +501,16 @@ TransferStats Proto_RecvObjects(Conn *c, Repo *r, char const *label) {
     }
     if (packing) Pack_End(r);
     if (label && nwant) progress(label, st.objects, nwant, st.bytes, t0, b_true);
+    ScratchRelease(t);
+    return st;
+}
+
+TransferStats Proto_RecvObjects(Conn *c, Repo *r, char const *label) {
+    ArenaTemp t = ScratchGet(0, 0);
+    u64 offered = 0, nwant = 0;
+    u8 *bits = Proto_RecvOfferMissing(t.arena, c, r, &offered, &nwant);
+    Proto_SendBitmap(c, bits, offered);
+    TransferStats st = Proto_RecvStream(c, r, nwant, label);
     ScratchRelease(t);
     return st;
 }

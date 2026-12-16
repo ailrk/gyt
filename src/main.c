@@ -38,6 +38,7 @@ global CmdEntry const g_cmds[] = {
     { "remote",       Cmd_Remote,      "collaborate",                       "Manage set of tracked repositories", 0 },
     { "ls-remote",    Cmd_LsRemote,    "collaborate",                       "List references in a remote repository", "" },
     { "serve",        Cmd_Serve,       "collaborate",                       "Serve a repository on stdin/stdout (for ssh)", 0 },
+    { "http-backend", Cmd_HttpBackend, "collaborate",                       "Serve repositories over HTTP (CGI, or raw HTTP with --stdio)", 0 },
     { "daemon",       Cmd_Daemon,      "collaborate",                       "A really simple server for gyt repositories", 0 },
     { "config",       Cmd_Config,      "low-level commands",                "Get and set repository or global options", "" },
     { "rev-parse",    Cmd_RevParse,    "low-level commands",                "Pick out and massage parameters", 0 },
@@ -67,7 +68,7 @@ internal void usage(void) {
     }
     OS_Print(Str8Lit("\nEnvironment: GYT_AUTHOR_NAME/EMAIL/DATE, GYT_COMMITTER_*, GYT_EDITOR, GYT_PAGER,\n"
                      "GYT_CONFIG_GLOBAL, GYT_THREADS, GYT_IO_THREADS, GYT_SHA, GYT_CDC_SIMD, GYT_CHUNKER,\n"
-                     "GYT_PACK\n"));
+                     "GYT_PACK, GYT_HTTP, GYT_CURL\n"));
 }
 
 internal CmdEntry const *find_cmd(String8 name) {
