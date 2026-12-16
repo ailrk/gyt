@@ -1,0 +1,786 @@
+# gyt design
+
+This document explains how gyt works and why it is built the way it is. It
+follows the data: how files are stored, how the working tree is tracked,
+how changes are shown, how repositories talk to each other, and how the
+code is organized.
+
+Contents
+
+1. [Goals](#1-goals)
+2. [The big picture](#2-the-big-picture)
+3. [Storing data](#3-storing-data)
+4. [The working tree](#4-the-working-tree)
+5. [Diff](#5-diff)
+6. [Merge](#6-merge)
+7. [Remotes](#7-remotes)
+8. [Performance and hardware](#8-performance-and-hardware)
+9. [Code structure](#9-code-structure)
+10. [Testing](#10-testing)
+11. [Limits and next steps](#11-limits-and-next-steps)
+
+---
+
+## 1. Goals
+
+gyt is version control for repositories dominated by large binary files:
+game assets, textures, 3D scenes, video, datasets, model weights.
+
+**What it must do**
+
+- **Store changes, not copies.** Editing a few bytes of a large file should
+  cost roughly the size of the edit, not the size of the file.
+- **Transfer changes, not copies.** Push and pull should send only what the
+  other side lacks.
+- **Feel like git.** People already know git. Same commands, same options,
+  same messages, same model of commits, branches and the index.
+- **Be fast on big data.** Use all cores and the CPU's hash instructions;
+  never read a file that hasn't changed.
+- **Last.** Plain C11, no third-party libraries, all platform code in one
+  place, so the program can be built and ported for a long time.
+
+**What it is not**
+
+- Not a git storage backend. Object ids are gyt's own (SHA-256 over gyt's
+  object format). gyt cannot read or write git repositories.
+- Not a large-file proxy like git-lfs. There is no pointer file and no
+  separate server: big files are first-class objects in history.
+
+---
+
+## 2. The big picture
+
+gyt keeps git's data model and adds one level below files: chunks.
+
+```
+ ref ──> commit ──> tree ──> tree ...
+                     │
+                     └──> manifest ──> [chunk-tree nodes] ──> chunks
+```
+
+- A **commit** points to a **tree** and to its parent commits.
+- A **tree** is a directory listing. Each entry points to another tree or to
+  a file's **manifest**.
+- A **manifest** describes one version of one file: its size, a hash of its
+  whole content, and the ordered list of **chunks** that make it up. For
+  big files, that list is stored as a small tree of **nodes**.
+- A **chunk** is a piece of a file, typically 16-256 KiB, cut at
+  content-defined boundaries.
+
+Every one of these is an **object**, stored once under the SHA-256 of its
+contents. Two files that share bytes share chunks. Two versions of a file
+share every chunk that the edit did not touch. Two commits that share a
+directory share its tree object.
+
+On top of that sit the familiar pieces:
+
+```
+working tree  <──>  index (staging area)  <──>  HEAD commit  <──>  refs
+                                                     │
+                                          other repositories (fetch/push)
+```
+
+---
+
+## 3. Storing data
+
+### 3.1 Objects and the store
+
+Objects live in `.gyt/objects/ab/cdef...`, one file each, named by their id.
+
+```
+file contents:  "gy1" | kind | payload
+id:             SHA-256(kind || payload)
+```
+
+There are five kinds:
+
+| kind | byte | payload |
+|---|---|---|
+| chunk | `C` | raw file bytes |
+| node | `N` | part of a manifest's chunk list (binary) |
+| manifest | `M` | one file version (text) |
+| tree | `T` | a directory listing (text) |
+| commit | `K` | git-style commit (text) |
+
+Manifests, trees and commits are text so they can be inspected with
+`gyt cat-file -p`. Chunks are raw. Nodes are binary because they hold
+long lists of ids and are read only by gyt.
+
+Rules the store follows:
+
+- **Write once.** If an object file exists, writing it again is a no-op.
+- **Atomic writes.** An object is written to a temporary file and renamed
+  into place. A crash never leaves a half-written object under a real id.
+  Several threads (or processes) may write the same object at the same time;
+  they all produce identical bytes and the last rename wins harmlessly.
+- **Verified reads.** Every read recomputes the hash and compares it with the
+  id. Corruption is detected the moment the object is used.
+- **Fan-out directories.** The 256 directories `00`..`ff` are created at
+  `init`, so storing an object never needs a `mkdir`.
+
+### 3.2 Chunking
+
+**Why chunks.** If files were stored whole, any edit would store a new copy.
+Cutting a file into fixed-size blocks helps with in-place edits but fails on
+insertions: inserting one byte shifts every later block, and none of them
+match the old ones anymore.
+
+**Content-defined chunking (CDC)** fixes that. Instead of cutting every N
+bytes, it cuts where the content says so. A rolling hash slides over the
+bytes; wherever the hash matches a pattern, a chunk ends. An insertion only
+changes the chunks around it, because the cut points further along depend
+only on the bytes near them, and those bytes didn't change.
+
+**FastCDC** is the classic fast CDC. It uses a "gear" hash, which is very
+cheap per byte:
+
+```
+hash = (hash << 1) + gear[byte]
+```
+
+and cuts when the top bits of the hash are zero. Two masks are used: a
+stricter one before the average size and a looser one after, which keeps
+chunk sizes close to the average ("normalized chunking"). No cut happens
+before the minimum size; one is forced at the maximum.
+
+**Two-phase FastCDC (gyt's default, `fastcdc-2p`).** Normal FastCDC is
+sequential: where a chunk ends decides where the next one starts. gyt
+removes that dependency with one observation. Because the hash shifts left
+by one bit per byte, after 64 bytes all older bytes have shifted out. So
+the hash at any position depends only on the 64 bytes before it. And since
+no cut is tested within the minimum size (16 KiB) of a chunk's start, the
+hash at a tested position never reaches back past the chunk's start.
+
+That splits chunking into two phases:
+
+1. **Find candidates, in parallel.** Split the file into 4 MiB segments.
+   Each thread scans its segment (with 63 bytes of warm-up) and records
+   every position where the hash passes the loose mask, and whether it also
+   passes the strict one.
+2. **Pick cuts, serially.** Walk the sorted candidate list and apply
+   FastCDC's rules (minimum, strict before average, loose after, forced
+   maximum). This touches only the candidates, about one per 16 KiB, so it
+   is nearly free.
+
+The result is byte-for-byte identical to chunking the same file
+sequentially; a property test checks this on random data and random
+segmentations. On 24 threads it chunks at 20-35 GB/s, against 4-5 GB/s for
+one thread.
+
+**Small files** (64 KiB or less) are stored as a single chunk: chunking them
+would only add overhead.
+
+**Other chunkers** are available behind the same interface and can be
+chosen per path: plain `fastcdc`, `ultracdc`, `ram` (the algorithm
+VectorCDC accelerates with SIMD), and `ae`.
+[cdc-benchmark.md](cdc-benchmark.md) compares them; in short, `fastcdc-2p`
+is the only one that never loses all deduplication after a shift.
+
+**Chunk boundaries are part of the format.** Changing the gear table or the
+masks would change every chunk, and new versions would stop deduplicating
+against old ones. Golden-value tests pin the boundaries of every chunker.
+Each manifest records which chunker cut it (for example
+`fastcdc-2p:16384/65536/262144`), so mixing chunkers in one repository is
+always safe.
+
+### 3.3 Manifests and the chunk tree
+
+A manifest is text:
+
+```
+chunker fastcdc-2p:16384/65536/262144
+size 1073741824
+content 9f86d0...
+chunks 14224
+depth 2
+<node-id> <bytes> <chunks>
+<node-id> <bytes> <chunks>
+...
+```
+
+For a small file (64 chunks or fewer), `depth` is 0 and the lines are the
+chunks themselves (`<chunk-id> <length>`).
+
+**Why a tree.** A 1 GB file has about 15,000 chunks. If the manifest listed
+them all, every one-byte edit would store a new 1 MB manifest, which
+dwarfs the 64 KB chunk that actually changed. So the list is stored as a
+tree of nodes:
+
+- Chunk entries are grouped into level-1 nodes. A node ends after any entry
+  whose id is 0 modulo 64, or at 256 entries. The grouping is decided by the
+  content (the ids), not by position, so an insertion only changes the node
+  it lands in. This is the same trick CDC uses on bytes, applied to the
+  chunk list ("prolly tree").
+- Nodes are grouped the same way into level-2 nodes, and so on, until at
+  most 64 entries remain. Those go into the manifest.
+
+An edit now rewrites one node per level plus the manifest: a few KB for a
+1 GB file. A property test checks that changing, inserting or deleting one
+chunk in a long list writes at most two nodes per level.
+
+Node format (binary, little endian): one byte for the level, then entries.
+Level-1 entries are a 32-byte chunk id and a 4-byte length; higher levels
+are a 32-byte node id, an 8-byte byte count and an 8-byte chunk count.
+
+### 3.4 The content hash
+
+Each manifest also records a hash of the file's whole content. It doesn't
+depend on how the file was chunked, so status can compare files across
+chunkers, and checkout can verify what it wrote.
+
+To compute it in parallel, it is defined over 1 MiB blocks:
+
+```
+content = SHA-256("gyt-content-1" || size as u64 || SHA-256(block 0) || SHA-256(block 1) || ...)
+```
+
+Each block hash is an independent job, so a single huge file hashes on all
+cores.
+
+### 3.5 Trees and commits
+
+A tree has one line per entry, with the name last so it can contain spaces:
+
+```
+<kind> <id> <content-hash> <size> <name>
+```
+
+`kind` is `f` (file), `x` (executable) or `d` (directory). Storing the
+content hash and size in the tree lets status and diff compare files without
+opening their manifests.
+
+Entries are written in the order their full paths sort, with a directory
+sorting as `name/`. That makes "flatten a tree into a path list" produce a
+sorted list for free.
+
+Commits use git's format, with SHA-256 ids:
+
+```
+tree <id>
+parent <id>
+author Ada <ada@example.com> 1797368555 +0100
+committer Ada <ada@example.com> 1797368555 +0100
+
+message
+```
+
+### 3.6 Refs, HEAD and revisions
+
+Refs are files holding an id, like git's loose refs: `refs/heads/<branch>`,
+`refs/tags/<tag>`, `refs/remotes/<remote>/<branch>`. `HEAD` holds either
+`ref: refs/heads/<branch>` or a commit id (detached). A ref may itself hold
+`ref: <other>`; `refs/remotes/origin/HEAD` uses this.
+
+Revision syntax follows git: `HEAD`, `@`, branch, tag, remote branch, a
+unique hex prefix of at least four digits, then any chain of `~N`, `^`, and
+`^N`. Names are looked up in git's order (`refs/<name>`, then tags, heads,
+remotes). Ranges `A..B`, `A...B` and `^A` are supported where git supports
+them (log, diff).
+
+---
+
+## 4. The working tree
+
+### 4.1 The index
+
+The index (`.gyt/index`) is the staging area: the list of files the next
+commit will contain, sorted by path. For each file it records the manifest,
+the content hash, the size, the executable bit, and the file's modification
+time.
+
+The size and modification time make it a **stat cache** too: if a file on
+disk has the same size and modification time as its index entry, gyt
+assumes it is unchanged and doesn't read it. That is why `status` on 10,000
+unchanged files takes 32 ms.
+
+**Racy timestamps.** A file modified twice within the clock's granularity
+could keep the same modification time and look unchanged. gyt avoids this
+the way git does: when it writes the index, any entry whose modification
+time is within two seconds of now is stored with time 0, which never
+matches, so the file is hashed again next time. Once the file is older, the
+next command that hashes it refreshes the entry.
+
+**Refresh.** Whenever gyt hashes a tracked file because its timestamp
+changed and finds the content unchanged (a `touch`, a copy that preserved
+bytes), it writes the new timestamp into the index. Git does the same.
+
+### 4.2 Scanning and ignore rules
+
+A scan walks the working tree and lists every file that is tracked, or
+untracked and not ignored. It never reads file contents; it uses `lstat`
+and the index. Entries in each directory are visited in the order their
+full paths sort (directories as `name/`), so the result is sorted without
+a global sort.
+
+Ignore rules follow git exactly:
+
+- Sources, from lowest to highest priority: the global excludes file
+  (`core.excludesFile`), `.gyt/info/exclude`, then `.gitignore` and
+  `.gytignore` in each directory from the root down to the file's
+  directory. Deeper files win; within a directory `.gytignore` comes last.
+  The last matching pattern decides.
+- Patterns use git's wildmatch: `*` and `?` don't cross `/`, `**` between
+  slashes matches any number of directories, `[...]` classes, `\` escapes.
+  A pattern without a slash matches the name at any depth; a leading or
+  inner slash anchors it to its file's directory; a trailing slash matches
+  directories only; `!` re-includes.
+- A file inside an excluded directory can't be re-included. The scan doesn't
+  even enter excluded directories unless something inside is tracked,
+  which keeps scans fast in repositories with large ignored build folders.
+- Tracked files are never ignored.
+
+Rule files are parsed once per directory and cached for the command.
+
+### 4.3 Attributes
+
+`.gitattributes` and `.gytattributes` use the same matching and precedence
+(plus `.gyt/info/attributes`, which wins over everything, and
+`core.attributesFile`). gyt understands:
+
+- `diff`, `-diff`, `binary` (= `-diff -merge -text`), `text`, `-text`:
+  whether `diff` shows lines or the binary report.
+- `gyt-chunker=<name>` and `gyt-chunk-size=<avg>`: how a file is chunked.
+  The minimum becomes avg/4 and the maximum avg*4.
+
+So chunking can be tuned per path, for example smaller chunks for database
+files that are edited in many small places.
+
+### 4.4 Committing: the hashing pipeline
+
+`add` and `commit -a` must chunk, hash and store every changed file. This is
+the hot path for big repositories, so it runs as a pipeline over batches of
+files (at most 2048 files, and at most a quarter of RAM in total):
+
+```
+A  in parallel, per file:   mmap the file, cut chunk boundaries
+A' in parallel, per piece:  big files with fastcdc-2p: two-phase chunking on all threads
+B  in parallel, per piece:  hash 1 MiB content blocks; hash and store each chunk
+C  serially:                combine the content hash, build and store the manifest
+```
+
+Phase B is where the work is, and its jobs are pieces of at most 1 MiB, so
+the load spreads evenly no matter how file sizes are distributed: one 10 GB
+file and ten thousand 1 MB files run equally well.
+
+Files are memory-mapped, never copied into memory. Batches are bounded so
+that the data mapped in phase A is still in the page cache in phase B.
+
+`commit` itself is cheap: it builds tree objects from the index (which
+already has every manifest), compares the root with the parent's, and
+writes the commit.
+
+### 4.5 Checkout: moving the working tree
+
+`checkout`, `switch`, `reset --hard` and `merge` all move the working tree
+and index from the current commit (HEAD) to another tree. One engine,
+`Worktree_MoveTo`, does it, following git's **two-way merge rule**. For each
+path, compare HEAD (H), the target (T), the index (I) and the working tree
+(W):
+
+- If H and T agree, the path is left alone. Local changes are carried over.
+- If they differ:
+  - If I differs from H (a staged change), refuse unless I already equals T.
+  - Else if the file exists in W and differs from I (an unstaged change),
+    refuse.
+  - Else update the path to T (write it, or delete it).
+- An untracked, non-ignored file where the target needs to write or delete
+  a file also refuses ("would be overwritten" or "would be removed"). Ignored
+  files are overwritten, as in git.
+
+Nothing is touched unless every path passes. `--force` skips the checks and
+resets every tracked path to the target.
+
+Writing files is parallel too (`Worktree_Write`):
+
+1. For each file in a batch: read the manifest, create a temporary file
+   next to the target, and set its final size.
+2. In parallel: jobs of about 4 MiB of chunks read each chunk (hash-checked)
+   and `pwrite` it at its offset. One huge file uses all threads.
+3. In parallel: hash what landed on disk in 1 MiB blocks and compare with
+   the manifest's content hash.
+4. Rename each temporary file into place.
+
+A file is therefore either the old version or the complete, verified new
+version, never something in between.
+
+**Restoring paths** (`restore`, `checkout -- <paths>`, `reset <paths>`) is a
+second, simpler engine: copy selected paths from the index or a commit into
+the index, the working tree, or both.
+
+### 4.6 Status
+
+Status is three comparisons:
+
+- **staged:** HEAD tree against the index, with exact-rename detection;
+- **unstaged:** the index against the working tree (tracked files only);
+- **untracked:** working-tree files not in the index, collapsed to the
+  topmost directory that contains nothing tracked (`dir/`), as git does.
+
+Tracked files whose timestamps changed are hashed (in parallel) before
+comparing. Output follows git's long, short (`-s`) and porcelain formats
+exactly, including the hints, path quoting (non-ASCII bytes as octal
+escapes, spaces quoted in short formats), and the "ahead/behind" line when
+the branch has an upstream.
+
+---
+
+## 5. Diff
+
+### 5.1 One diff algorithm
+
+All diffs use Myers' O(ND) algorithm over abstract sequences, compared
+through a callback. The same code diffs lines of text, chunk ids, and small
+pieces of bytes. It strips the common prefix and suffix first, and if the
+edit distance passes a limit it stops and reports the middle as one change
+(still correct, just not minimal). Property tests check that the edit
+script is valid and minimal against a brute-force LCS.
+
+### 5.2 Text files
+
+A file is text if attributes say so, or if neither side has a NUL byte in
+its first 8 KB and both are at most 8 MB. Text files get a standard unified
+diff with git's headers (`diff --git`, `index`, mode lines), so tools that
+parse git diffs keep working.
+
+### 5.3 Binary files
+
+Lines mean nothing in a binary file, so gyt describes the change instead:
+
+```
+binary: 19.1 MiB -> 19.1 MiB (+5 B)
+  pattern:  insertion
+  changed:  +5 B added, -0 B removed in 1 region
+  shared:   100.00% of the new file is unchanged
+  storage:  73.8 KiB in 1 new chunk
+  entropy:  1.92 bits/byte in added bytes
+  old    ································▁·······························
+  new    ································▁·······························
+  shift  ································>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>  +5 B at end
+  @ 0x989680  insert    +5 B
+```
+
+Finding exact changes in a 1 GB file quickly takes two levels:
+
+1. **Coarse:** diff the two chunk-id lists (about 15,000 ids for 1 GB). This
+   finds the changed regions in milliseconds. If the sides were cut by
+   different chunkers, they are re-cut with the same one first.
+2. **Fine:** for each changed region (up to 32 MB), cut both sides into
+   ~128-byte pieces with a tiny CDC, diff those, and trim every resulting
+   hunk to the exact differing bytes.
+
+The report then says:
+
+- **pattern:** append, truncate, prepend, insertion, deletion, in-place
+  overwrite, scattered edits, mixed edits, or rewritten;
+- **changed / shared / storage:** bytes added and removed, how much of the
+  file is untouched, and how many bytes of new chunks a commit stores;
+- **entropy** of the added bytes, which hints at what they are (close to 8
+  bits/byte means compressed or encrypted; close to 0 means zeros or
+  padding);
+- **a graph:** 64 cells across the file. Bar height is the logarithm of the
+  bytes changed in each cell, so a 5-byte edit in a 1 GB file is still
+  visible and a rewritten region is solid. The shift row shows where bytes
+  moved: `>` later (something was inserted before them), `<` earlier;
+- the list of regions, with `--hex` showing their first bytes.
+
+---
+
+## 6. Merge
+
+`merge` handles two cases.
+
+- **Fast-forward:** if HEAD is an ancestor of the other commit, the branch
+  just moves forward (using the checkout engine).
+- **Three-way at file level:** find the merge base, then for each path pick
+  the side that changed it. If both sides changed a file differently, the
+  merge stops without touching anything and lists the conflicts.
+
+There is no line-level merge with conflict markers yet. For binary files
+that is the right behaviour anyway (one side has to win); for text it is a
+known gap.
+
+---
+
+## 7. Remotes
+
+### 7.1 Transports
+
+One protocol runs over any byte stream:
+
+| URL | how |
+|---|---|
+| `/path`, `./path`, `file:///path` | runs `gyt serve <path>` as a child process |
+| `user@host:path`, `ssh://host/path` | runs `ssh host 'gyt serve <path>'` |
+| `gyt://host[:9419]/path` | connects to `gyt daemon` over TCP |
+
+Using the system's ssh, like git does, means gyt has no crypto or
+authentication code of its own. `GYT_SSH` replaces the ssh command, and
+`GYT_REMOTE_GYT` the gyt binary on the server.
+
+### 7.2 Frames
+
+Messages are frames:
+
+```
+u8 type | u32 length (little endian) | payload
+```
+
+| type | meaning |
+|---|---|
+| `M` | text message |
+| `I` | object ids (32 bytes each) |
+| `B` | bitmap |
+| `O` | object: kind byte, 32-byte id, payload |
+| `D` | end of a sequence |
+| `E` | fatal error; the peer prints `remote: ...` and stops |
+
+The server first sends its refs (and where HEAD points). The client then
+sends `fetch` or `push`.
+
+### 7.3 Transfer: only missing objects
+
+Both fetch and push use the same three steps. Call the side with the
+objects the sender:
+
+```
+sender:    ids of every object the receiver might lack     I ... D
+receiver:  which of those it actually lacks                B ... D
+sender:    exactly those objects                           O ... D
+```
+
+The sender builds the candidate list by walking the commits being sent:
+
+- commits reachable from what the receiver has are skipped;
+- trees and manifests that appear in the receiver's tips are skipped;
+- for everything else, every tree, manifest, node and chunk id is listed.
+
+The receiver answers by checking its own store. This step is what makes
+transfers chunk-level: a chunk the receiver already has, from any branch,
+any file, or an earlier interrupted transfer, is never sent. A one-byte edit
+to a 50 MB file sends one chunk and a few KB of metadata.
+
+The receiver reads the whole offer before it answers. Both sides write
+large amounts here, and answering early could fill both pipes and deadlock
+on very large repositories.
+
+### 7.4 Ordering and resuming
+
+Objects are sent bottom-up: chunks, then nodes, manifests, trees, and
+commits last (oldest first). If a transfer is cut off, the receiver keeps
+what arrived, and nothing it has points at something it doesn't have. A
+later `fetch` asks again, the bitmap step skips everything already stored,
+and the transfer continues where it stopped.
+
+`clone` builds on this. If it fails, it keeps the directory and says how to
+resume (git deletes the directory, which is painful for a 20 GB
+repository).
+
+### 7.5 Safety
+
+- **Every received object is hash-checked** before it is stored. A corrupt
+  or forged object stops the transfer.
+- **Connectivity check.** Refs move only after gyt verifies that everything
+  reachable from the new commits is present. The walk stops at commits that
+  existing refs already point to, so it only checks what is new.
+- **Atomic ref updates on the server.** Each push updates refs with a lock
+  file and compare-and-swap: the update succeeds only if the ref still has
+  the value the client saw. Two people pushing at once can't overwrite each
+  other; the second gets a rejection and pulls.
+- **Fast-forward only, unless forced**, like git. Tags can't be moved
+  without force.
+- **No pushing to a checked-out branch** of a repository with a working
+  tree (git's `receive.denyCurrentBranch`). Servers normally use bare
+  repositories (`gyt init --bare`).
+
+### 7.6 The daemon
+
+`gyt daemon` listens on TCP and, for each connection, starts a separate
+`gyt serve` process with the socket as its stdin and stdout. A crash or
+error in one session can't affect others, and the design maps directly to
+Windows, where the same thing can be done with `CreateProcess`.
+
+Like `git daemon` it has no authentication, so it is careful:
+
+- requested paths are resolved inside `--base-path` and may not contain
+  `..`;
+- a repository must contain a `gyt-daemon-export-ok` file unless
+  `--export-all` is given;
+- pushing is disabled unless `--enable=receive-pack` is given.
+
+For anything exposed to a network you don't control, use ssh.
+
+---
+
+## 8. Performance and hardware
+
+### 8.1 Hardware backends
+
+Hardware-specific code sits behind small tables, chosen once at startup:
+
+- **SHA-256:** x86 SHA extensions (`sha-ni`), ARMv8 SHA2 (`armv8`),
+  portable C. The hardware versions are about 5-6x faster than the portable
+  one.
+- **SIMD for hashless chunkers:** AVX2, SSE2, NEON, scalar.
+
+A backend is used only if the CPU reports the feature **and** it agrees with
+the portable code on a self-test over lengths around block and padding
+boundaries. A broken fast path falls back silently instead of writing wrong
+hashes into a repository. `just test-arm` cross-compiles and runs the
+property tests on aarch64 under qemu.
+
+### 8.2 Machine profile
+
+At startup gyt looks at the machine:
+
+- **usable cores** (the affinity mask, so `taskset` and container limits are
+  respected): CPU work uses all of them;
+- **the disk** under the repository: on a spinning disk, writing uses two
+  threads, because more just makes the head seek;
+- **RAM:** batches stay within a quarter of it.
+
+`gyt sysinfo` prints what it found and how fast each backend runs.
+Environment variables override everything (`GYT_THREADS`,
+`GYT_IO_THREADS`, `GYT_SHA`, `GYT_CDC_SIMD`, `GYT_CHUNKER`).
+
+### 8.3 Where the time goes
+
+Numbers from `just bench` on a 12-core Ryzen 5900X, data in memory (tmpfs):
+
+| task | time |
+|---|---|
+| commit a 1 GB file, 1 / 24 threads | 1.71 s / 0.19 s |
+| hash only, portable / SHA-NI / SHA-NI on 24 threads | 350 MB/s / 1.9 GB/s / 16 GB/s |
+| chunk only, `fastcdc-2p`, 1 / 24 threads | 4.8 / 35 GB/s |
+| status, 10,000 files, unchanged / without the stat cache | 32 ms / 107 ms |
+| commit after a 5-byte edit in a 1 GB file | 116 ms, stores 90 KB |
+| diff two versions of a 1 GB file | 56 ms |
+| checkout: restore a 1 GB file | 0.46 s |
+| push / clone, same machine | about 500 MB/s |
+
+On a real disk, the first commit and clone are limited by writing one file
+per chunk; packfiles will address that.
+
+---
+
+## 9. Code structure
+
+### 9.1 Layers
+
+```
+src/base/   types, arenas, strings, SHA-256 backends, chunkers, Myers diff
+src/os/     everything that touches the operating system
+src/gyt/    the version control system
+src/main.c  global options, option bundling, dispatch
+```
+
+`src/gyt/gyt.h` starts with a map of the modules and holds all shared
+types; it is the place to start reading. The modules, lowest first:
+
+| module | role |
+|---|---|
+| `gyt_store` | objects on disk, formats, chunk-tree manifests |
+| `gyt_chunk` | chunking a buffer (two-phase on all threads when possible) |
+| `gyt_repo` | init and open, refs, revisions, ancestry, the hashing pipeline, trees |
+| `gyt_config` | git-style config files, identities |
+| `gyt_index` | paths, pathspecs, ignore and attribute rules, the index, scanning |
+| `gyt_worktree` | writing files, moving to another tree, restoring paths |
+| `gyt_diff` | changes between file lists, text diff, binary report |
+| `gyt_status` | status computation and output |
+| `gyt_proto` | the wire protocol |
+| `gyt_out` | buffered colored output, formatting, pager |
+| `gyt_stage`, `gyt_branch`, `gyt_inspect`, `gyt_remote`, `gyt_serve`, `gyt_extras` | the commands |
+
+### 9.2 Memory
+
+There is no `malloc` and no `free`. Memory comes from arenas: large virtual
+reservations that the OS backs only as they are touched, used like a stack.
+
+- Each command runs on one arena. Data that lives as long as the command
+  goes there.
+- Short-lived work (one file, one chunk, one batch) uses a per-thread
+  **scratch arena** inside a temporary scope, and is released when the
+  scope ends:
+
+  ```c
+  ArenaTemp t = ScratchGet(&out_arena, 1);   // a scratch arena that isn't out_arena
+  ... allocate freely on t.arena ...
+  ScratchRelease(t);                        // all of it is gone
+  ```
+
+- Worker threads only write into arrays the main thread sized beforehand.
+- When the process exits, everything goes at once.
+
+One rule matters: **never open a temporary scope on the command's own
+arena.** Lazily built caches (parsed ignore and attribute files, a growing
+index) live there and must survive. An early version broke this rule and
+freed the rule cache in the middle of a commit; batch-scoped work now always
+uses scratch.
+
+### 9.3 Errors
+
+Like git, gyt stops at the first fatal error: `OS_Die` prints
+`fatal: <message>` and exits with code 128. There is no error propagation
+through return values. Because objects and refs are always written to a
+temporary file and renamed, stopping at any point leaves the repository
+consistent.
+
+### 9.4 Portability
+
+All operating-system calls live in `src/os/`: files, memory mapping,
+threads, child processes, the pager, sockets, CPU feature detection,
+machine information. The rest of the code uses only that interface and the
+C standard library. Porting to Windows means writing `os_win32.c`; the
+daemon's process-per-connection model and the pager were designed with that
+in mind.
+
+---
+
+## 10. Testing
+
+| suite | what it checks |
+|---|---|
+| `tests/prop_test.c` | 30 properties over random inputs, with a small home-grown framework: each property runs many cases with a growing size; failures shrink to the smallest failing size and print a replay command |
+| `tests/run.sh` | the real binary through the whole git workflow |
+| `tests/remote.sh` | push, clone, fetch, pull over a local path, a fake ssh, and the daemon; rejections; a 1-byte edit to a 50 MB file; an interrupted clone that resumes |
+| `tests/git_compat.sh` | **differential test against real git**: the same random edits and commands applied to a git repository and a gyt repository, comparing status, file lists, branches, commit counts and the working tree after every step |
+| `just test-arm` | the property tests on aarch64 under qemu |
+| `just bench`, `just cdc-bench` | performance, and the chunker comparison |
+
+Properties cover, among others: SHA-256 against known vectors and across
+backends; the content hash in any split; every chunker's bounds, locality
+and golden boundaries; two-phase chunking equal to serial chunking; codec
+round-trips; the chunk tree's locality; Myers' validity and minimality;
+binary diff reconstructing the new file exactly; and a model-based test that
+makes random edits and commits, then checks out every commit in random order
+and compares the files byte for byte.
+
+The test suites were themselves tested by deliberately breaking the code
+(mutation testing) and checking that each break is caught. The differential
+test against git found about ten behaviour differences while the git
+interface was built; all are fixed.
+
+`just test` runs the property tests, the CLI and remote tests on both the
+optimized build and a build with AddressSanitizer and UBSan, and the git
+comparison.
+
+---
+
+## 11. Limits and next steps
+
+What is missing, roughly in order:
+
+1. **Packfiles.** Each chunk is one file today. A 20 GB repository at 64 KiB
+   chunks is about 330,000 files, which some filesystems handle poorly.
+2. **http(s) transport**, and parallel object receive (clone runs at about
+   500 MB/s on one core today).
+3. **Content merges** with conflict markers for text, and similarity-based
+   rename detection.
+4. **Compression** and the delta layer from `NOTE.md`, for data that
+   deduplicates poorly.
+5. **Chunking:** a rule for long zero runs (FastCDC's weak spot, see the
+   benchmark), and format-aware chunkers as plugins (tensor boundaries in
+   model files, entries in archives).
+6. **Reflog, stash, rebase, annotated tags.**
+7. **Windows** (`os_win32.c`), garbage collection and `fsck`, and the CRDT
+   mode described in `NOTE.md`.
