@@ -125,18 +125,21 @@ Rules the store follows:
   which an `add` may write by the hundred, are not flushed one by one but
   remembered and flushed together (with their fan-out directories) right
   before a ref or the index is written, the moment something starts
-  pointing at them; past 16 of them the whole filesystem is flushed in
-  one call (`syncfs`), which is cheaper than flushing them one by one
-  (a fetch of 50 commits used to spend seconds there). On an NVMe disk
-  that costs about 1 ms per command.
+  pointing at them. Many of them are flushed from several threads at
+  once, which the filesystem's journal turns into a few disk flushes.
+  (`syncfs`, one call for the whole filesystem, looks cheaper but waits
+  for every dirty page on it, whoever wrote it: a commit right after
+  copying 80 MB of files took 8 s on a slow disk.) On an NVMe disk this
+  costs about 1 ms per command.
 - **One flush per multi-step command.** `rebase`, `cherry-pick` and
   `revert` write a commit, the index, a ref and the todo file for every
   step: 8-10 flushes each, which made a 100-commit rebase take 4-16 s on
   a disk instead of 1 s. They run as a *sync batch*: nothing is flushed
-  per step, and one `syncfs` at the end (also when the command stops on a
-  conflict or dies) makes it all durable. A crash in the middle can lose
-  the steps since the start, which `--continue`/`--abort` then see as not
-  done; it can't lose anything from before the command.
+  per step; the files written are remembered (each once) and flushed
+  together at the end, objects first, also when the command stops on a
+  conflict or dies. A crash in the middle can lose the steps since the
+  start, which `--continue`/`--abort` then see as not done; it can't lose
+  anything from before the command.
   Reflog appends and working-tree files are not flushed, as in git.
 - **Verified reads.** Every read recomputes the hash and compares it with the
   id. Corruption is detected the moment the object is used, and
@@ -204,8 +207,7 @@ objects/pack/pack-<hex>.idx    "gyidx1\n\0", u64 count, u32 fanout[256],
 pipeline (`add`, `commit -a`) when its estimate of new objects is over the
 threshold, and receiving objects (`clone`, `fetch`, `push` to a server),
 from 16 objects on: a pack is two files to flush, where loose objects need
-a flush each or a `syncfs` whose cost depends on whatever else the machine
-is writing.
+a flush each.
 Small operations keep writing loose objects, so a pack is never a handful
 of objects. `GYT_PACK=always` / `never` overrides the choice.
 
