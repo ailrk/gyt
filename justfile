@@ -98,6 +98,16 @@ test-arm:
 bench: build
     sh tests/bench.sh dist/gyt
 
+# per-command benchmark next to git, stateless (env PERF_*: see tests/perf.sh)
+perf: build
+    {{cc}} -O2 -Wall -Wextra -std=c11 tests/perf_run.c -o dist/perf_run
+    sh tests/perf.sh dist/gyt dist/perf_run
+
+# regenerate docs/perf-results.md (the analysis is docs/performance.md)
+perf-report: build
+    {{cc}} -O2 -Wall -Wextra -std=c11 tests/perf_run.c -o dist/perf_run
+    PERF_MD=docs/perf-results.md sh tests/perf.sh dist/gyt dist/perf_run
+
 # chunker comparison on generated data (CDC_MB=64, CDC_THREADS=N); nothing on disk
 cdc-bench:
     mkdir -p dist
