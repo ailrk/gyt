@@ -597,6 +597,163 @@ PROP(diff_is_minimal) {
 }
 
 /* ------------------------------------------------------------------ */
+/* three-way text merge */
+
+/* lines from a small vocabulary (so sides collide), sometimes no final newline */
+internal String8 rand_text(Rng *rng, Arena *a, u64 lines, u32 vocab) {
+    String8List l = {0};
+    for (u64 i = 0; i < lines; i++) Str8ListPushF(a, &l, "%c\n", (char)('a' + RngRange(rng, 0, vocab - 1)));
+    String8 s = Str8ListJoin(a, &l, Str8Lit(""));
+    if (s.size && RngChance(rng, 20)) s = Str8Chop(s, 1);
+    return s;
+}
+
+/* a few random line edits (delete, insert, replace) of s */
+internal String8 rand_edit(Rng *rng, Arena *a, String8 s, u32 vocab) {
+    String8List in = {0}, out = {0};
+    for (String8 rest = s; rest.size;) {
+        usize nl = Str8FindByte(rest, '\n');
+        String8 line = nl == STR8_NOT_FOUND ? rest : Str8Prefix(rest, nl + 1);
+        Str8ListPush(a, &in, line);
+        rest = Str8Skip(rest, line.size);
+    }
+    for (String8Node *n = in.first; n; n = n->next) {
+        u64 op = RngRange(rng, 0, 9);
+        if (op == 0) continue;                                                 /* delete */
+        if (op == 1) Str8ListPushF(a, &out, "%c\n", (char)('a' + RngRange(rng, 0, vocab - 1)));   /* insert before */
+        if (op == 2) { Str8ListPushF(a, &out, "%c\n", (char)('a' + RngRange(rng, 0, vocab - 1))); continue; }  /* replace */
+        Str8ListPush(a, &out, n->string);
+    }
+    if (RngChance(rng, 20)) Str8ListPushF(a, &out, "%c\n", (char)('a' + RngRange(rng, 0, vocab - 1)));
+    return Str8ListJoin(a, &out, Str8Lit(""));
+}
+
+PROP(merge3_one_side_changed_takes_it) {
+    String8 b = rand_text(ctx->rng, ctx->arena, RngRange(ctx->rng, 0, ctx->size), 4);
+    String8 x = rand_edit(ctx->rng, ctx->arena, b, 4);
+    Merge3Result r1 = Merge3(ctx->arena, b, x, b, 0), r2 = Merge3(ctx->arena, b, b, x, 0);
+    Check(r1.conflicts == 0 && Str8Match(r1.text, x));
+    Check(r2.conflicts == 0 && Str8Match(r2.text, x));
+}
+
+PROP(merge3_same_change_on_both_sides) {
+    String8 b = rand_text(ctx->rng, ctx->arena, RngRange(ctx->rng, 0, ctx->size), 4);
+    String8 x = rand_edit(ctx->rng, ctx->arena, b, 4);
+    Merge3Result r = Merge3(ctx->arena, b, x, x, 0);
+    Check(r.conflicts == 0 && Str8Match(r.text, x));
+}
+
+/* edits to separate parts of a file (one untouched line between) merge
+ * cleanly into both edits */
+PROP(merge3_disjoint_edits_merge_cleanly) {
+    Arena *a = ctx->arena;
+    u64 n1 = RngRange(ctx->rng, 0, ctx->size), n2 = RngRange(ctx->rng, 0, ctx->size);
+    String8List base = {0}, ours = {0}, theirs = {0}, want = {0};
+    String8List r1 = {0}, r2 = {0};
+    for (u64 i = 0; i < n1; i++) Str8ListPushF(a, &r1, "base-1-%llu\n", (unsigned long long)i);
+    for (u64 i = 0; i < n2; i++) Str8ListPushF(a, &r2, "base-2-%llu\n", (unsigned long long)i);
+    /* each side rewrites its own region: keep, drop or replace each line, maybe add some */
+    u64 fresh = 0;
+    for (String8Node *nd = r1.first; nd; nd = nd->next) {
+        Str8ListPush(a, &base, nd->string);
+        u64 op = RngRange(ctx->rng, 0, 3);
+        if (op == 0) continue;
+        if (op == 1) Str8ListPushF(a, &ours, "ours-%llu\n", (unsigned long long)fresh++);
+        else Str8ListPush(a, &ours, nd->string);
+    }
+    if (RngChance(ctx->rng, 50)) Str8ListPushF(a, &ours, "ours-%llu\n", (unsigned long long)fresh++);
+    Str8ListPush(a, &base, Str8Lit("anchor\n"));
+    String8 ours_part = Str8ListJoin(a, &ours, Str8Lit(""));
+    for (String8Node *nd = r2.first; nd; nd = nd->next) {
+        Str8ListPush(a, &base, nd->string);
+        u64 op = RngRange(ctx->rng, 0, 3);
+        if (op == 0) continue;
+        if (op == 1) Str8ListPushF(a, &theirs, "theirs-%llu\n", (unsigned long long)fresh++);
+        else Str8ListPush(a, &theirs, nd->string);
+    }
+    if (RngChance(ctx->rng, 50)) Str8ListPushF(a, &theirs, "theirs-%llu\n", (unsigned long long)fresh++);
+    String8 theirs_part = Str8ListJoin(a, &theirs, Str8Lit(""));
+    String8 b  = Str8ListJoin(a, &base, Str8Lit(""));
+    String8 r1s = Str8ListJoin(a, &r1, Str8Lit("")), r2s = Str8ListJoin(a, &r2, Str8Lit(""));
+    String8 o  = Str8F(a, "%.*sanchor\n%.*s", Str8Expand(ours_part), Str8Expand(r2s));
+    String8 t  = Str8F(a, "%.*sanchor\n%.*s", Str8Expand(r1s), Str8Expand(theirs_part));
+    Str8ListPush(a, &want, ours_part); Str8ListPush(a, &want, Str8Lit("anchor\n")); Str8ListPush(a, &want, theirs_part);
+    Merge3Result r = Merge3(a, b, o, t, 0);
+    CheckF(r.conflicts == 0, "%llu conflicts", (unsigned long long)r.conflicts);
+    Check(Str8Match(r.text, Str8ListJoin(a, &want, Str8Lit(""))));
+}
+
+/* a clean merge doesn't depend on which side is "ours" */
+PROP(merge3_clean_merge_is_symmetric) {
+    String8 b = rand_text(ctx->rng, ctx->arena, RngRange(ctx->rng, 0, ctx->size), 5);
+    String8 x = rand_edit(ctx->rng, ctx->arena, b, 5), y = rand_edit(ctx->rng, ctx->arena, b, 5);
+    Merge3Result xy = Merge3(ctx->arena, b, x, y, 0), yx = Merge3(ctx->arena, b, y, x, 0);
+    Check(xy.conflicts == yx.conflicts);
+    if (!xy.conflicts) Check(Str8Match(xy.text, yx.text));
+}
+
+/* every conflict has an opening and a closing marker, and equal sides never conflict */
+PROP(merge3_markers_balanced) {
+    Arena *a = ctx->arena;
+    String8 b = rand_text(ctx->rng, a, RngRange(ctx->rng, 1, ctx->size), 3);
+    String8 x = rand_edit(ctx->rng, a, b, 3), y = rand_edit(ctx->rng, a, b, 3);
+    Merge3Opts opts = { Str8Lit("O"), Str8Lit("B"), Str8Lit("T"), RngChance(ctx->rng, 50) };
+    Merge3Result r = Merge3(a, b, x, y, &opts);
+    /* markers are balanced and counted */
+    u64 open = 0, mid = 0, close = 0;
+    for (String8 rest = r.text; rest.size;) {
+        String8 line = Str8Eat(&rest, '\n');
+        open  += Str8Match(line, Str8Lit("<<<<<<< O"));
+        mid   += Str8Match(line, Str8Lit("======="));
+        close += Str8Match(line, Str8Lit(">>>>>>> T"));
+    }
+    Check(open == r.conflicts && close == r.conflicts && mid >= r.conflicts);
+    if (Str8Match(x, y)) Check(r.conflicts == 0);
+}
+
+PROP(merge3_examples) {
+    Arena *a = ctx->arena;
+    Merge3Opts o = { Str8Lit("HEAD"), Str8Lit("base"), Str8Lit("other"), b_false };
+    /* adjacent changes conflict, like git */
+    Merge3Result r = Merge3(a, Str8Lit("1\n2\n3\n4\n"), Str8Lit("1\nX\n3\n4\n"), Str8Lit("1\n2\nY\n4\n"), &o);
+    Check(r.conflicts == 1);
+    Check(Str8Match(r.text, Str8Lit("1\n<<<<<<< HEAD\nX\n3\n=======\n2\nY\n>>>>>>> other\n4\n")));
+    /* separated changes merge */
+    r = Merge3(a, Str8Lit("1\n2\n3\n4\n5\n"), Str8Lit("1\nX\n3\n4\n5\n"), Str8Lit("1\n2\n3\nY\n5\n"), &o);
+    Check(r.conflicts == 0 && Str8Match(r.text, Str8Lit("1\nX\n3\nY\n5\n")));
+    /* common lines are moved out of the conflict */
+    r = Merge3(a, Str8Lit("a\n"), Str8Lit("same\nours\nend\n"), Str8Lit("same\ntheirs\nend\n"), &o);
+    Check(Str8Match(r.text, Str8Lit("same\n<<<<<<< HEAD\nours\n=======\ntheirs\n>>>>>>> other\nend\n")));
+    /* diff3 style shows the base, untrimmed */
+    o.diff3 = b_true;
+    r = Merge3(a, Str8Lit("a\n"), Str8Lit("b\n"), Str8Lit("c\n"), &o);
+    Check(Str8Match(r.text, Str8Lit("<<<<<<< HEAD\nb\n||||||| base\na\n=======\nc\n>>>>>>> other\n")));
+    o.diff3 = b_false;
+    /* a side without a final newline gets one before the marker */
+    r = Merge3(a, Str8Lit("a"), Str8Lit("b"), Str8Lit("c"), &o);
+    Check(Str8Match(r.text, Str8Lit("<<<<<<< HEAD\nb\n=======\nc\n>>>>>>> other\n")));
+    /* refine: lines both sides share inside a conflict move out, splitting it */
+    r = Merge3(a, Str8Lit("b\n"), Str8Lit("x1\nk1\nk2\nk3\nk4\nx2\n"), Str8Lit("y1\nk1\nk2\nk3\nk4\ny2\n"), &o);
+    Check(r.conflicts == 2);
+    Check(Str8Match(r.text, Str8Lit("<<<<<<< HEAD\nx1\n=======\ny1\n>>>>>>> other\nk1\nk2\nk3\nk4\n<<<<<<< HEAD\nx2\n=======\ny2\n>>>>>>> other\n")));
+    /* simplify: conflicts at most 3 unchanged lines apart become one */
+    r = Merge3(a, Str8Lit("1\nm\nm2\n2\n"), Str8Lit("A1\nm\nm2\nA2\n"), Str8Lit("B1\nm\nm2\nB2\n"), &o);
+    Check(r.conflicts == 1);
+    Check(Str8Match(r.text, Str8Lit("<<<<<<< HEAD\nA1\nm\nm2\nA2\n=======\nB1\nm\nm2\nB2\n>>>>>>> other\n")));
+    /* ... and so do conflicts separated only by lines without letters or digits */
+    r = Merge3(a, Str8Lit("1\n}\n}\n}\n}\n2\n"), Str8Lit("A1\n}\n}\n}\n}\nA2\n"), Str8Lit("B1\n}\n}\n}\n}\nB2\n"), &o);
+    Check(r.conflicts == 1);
+    /* four unchanged lines with text keep them apart */
+    r = Merge3(a, Str8Lit("1\nk1\nk2\nk3\nk4\n2\n"), Str8Lit("A1\nk1\nk2\nk3\nk4\nA2\n"), Str8Lit("B1\nk1\nk2\nk3\nk4\nB2\n"), &o);
+    Check(r.conflicts == 2);
+    /* both add at the same place: conflict; at different places: clean */
+    r = Merge3(a, Str8Lit(""), Str8Lit("x\n"), Str8Lit("y\n"), &o);
+    Check(r.conflicts == 1);
+    r = Merge3(a, Str8Lit("m\n"), Str8Lit("x\nm\n"), Str8Lit("m\ny\n"), &o);
+    Check(r.conflicts == 0 && Str8Match(r.text, Str8Lit("x\nm\ny\n")));
+}
+
+/* ------------------------------------------------------------------ */
 /* binary diff */
 
 internal Repo *mem_repo(Arena *a) {
@@ -928,6 +1085,12 @@ int main(void) {
         PROP_ENTRY(chunkers_golden_boundaries, 1),
         PROP_ENTRY(diff_script_is_valid, 0),
         PROP_ENTRY(diff_is_minimal, 0),
+        PROP_ENTRY(merge3_one_side_changed_takes_it, 0),
+        PROP_ENTRY(merge3_same_change_on_both_sides, 0),
+        PROP_ENTRY(merge3_disjoint_edits_merge_cleanly, 0),
+        PROP_ENTRY(merge3_clean_merge_is_symmetric, 0),
+        PROP_ENTRY(merge3_markers_balanced, 0),
+        PROP_ENTRY(merge3_examples, 1),
         PROP_ENTRY(bindiff_reconstructs_new, 40),
         PROP_ENTRY(bindiff_single_insert_is_exact, 40),
         PROP_ENTRY(manifest_roundtrip, 0),

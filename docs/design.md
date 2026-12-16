@@ -560,17 +560,60 @@ The report then says:
 
 ## 6. Merge
 
-`merge` handles two cases.
-
 - **Fast-forward:** if HEAD is an ancestor of the other commit, the branch
   just moves forward (using the checkout engine).
-- **Three-way at file level:** find the merge base, then for each path pick
-  the side that changed it. If both sides changed a file differently, the
-  merge stops without touching anything and lists the conflicts.
+- **Three-way:** find the merge base, then per path: if one side changed
+  it, take that side; if both made the same change, take it. If both
+  changed a text file differently, merge its lines. If both changed a
+  binary file, or one side changed what the other deleted, it is a
+  conflict.
 
-There is no line-level merge with conflict markers yet. For binary files
-that is the right behaviour anyway (one side has to win); for text it is a
-known gap.
+### 6.1 Line merge
+
+`Merge3` (`src/base/base_merge.c`) diffs base to ours and base to theirs
+with the same Myers diff `gyt diff` uses. Walking the base, a change from
+one side only is taken as is. Changes from both sides that overlap, or
+touch with no unchanged line between them, form one region: if both
+turned it into the same lines it is taken once, otherwise it is a
+conflict. Then, as git's xdiff does at its default level:
+
+- **refine:** inside a conflict, our lines are diffed against theirs, and
+  lines both share move out of the markers, splitting the conflict;
+- **simplify:** two conflicts separated only by up to 3 unchanged lines,
+  or by lines with no letter or digit (a lone `}`), become one.
+
+With `merge.conflictStyle=diff3` the base is shown between the sides, and
+neither step applies (also as in git). On random inputs with realistic
+lines the output is byte-identical to `git merge-file` about 95% of the
+time; the rest are equally valid results where the diff aligned a repeated
+line differently.
+
+Whether a file is text: the `merge` attribute first (`-merge` or
+`merge=binary`: never merge lines; `merge` or `merge=text`: always), then
+the same detection as `diff` (the `diff`/`text` attributes, then a NUL
+sniff, files up to 8 MB).
+
+### 6.2 Conflicts
+
+A merge with conflicts commits nothing. The clean part is staged; each
+conflicted file is left in the working tree: text with conflict markers,
+binary as our version, and for modify/delete the side that still has the
+file. The index keeps our version of conflicted paths (gyt's index has no
+stages), and the state goes into `.gyt`:
+
+- `MERGE_HEAD`: their commit, the merge commit's second parent;
+- `MERGE_MSG`: the message, with the conflicts listed as comments;
+- `MERGE_CONFLICTS`: per unresolved path, the base, ours and theirs
+  versions (manifest, content hash, size, mode).
+
+`gyt add` or `gyt rm` of a path marks it resolved. `status` lists
+unresolved paths as "Unmerged paths" (`UU`, `AA`, `UD`, `DU` in short
+format). `commit` refuses while any are left and otherwise makes the merge
+commit (`merge --continue` is `commit --no-edit`). `checkout --ours` /
+`--theirs <path>` puts one side's version into the working tree.
+`merge --abort` returns the index and working tree to HEAD, keeping
+unrelated local changes. `reset` also ends a merge, and `switch` refuses
+while one is in progress.
 
 ---
 
@@ -743,7 +786,7 @@ on btrfs, and restoring them from 1.1 s to about 0.6 s.
 ### 9.1 Layers
 
 ```
-src/base/   types, arenas, strings, SHA-256 backends, chunkers, Myers diff
+src/base/   types, arenas, strings, SHA-256 backends, chunkers, Myers diff, 3-way merge
 src/os/     everything that touches the operating system
 src/gyt/    the version control system
 src/main.c  global options, option bundling, dispatch
@@ -766,6 +809,7 @@ types; it is the place to start reading. The modules, lowest first:
 | `gyt_status` | status computation and output |
 | `gyt_proto` | the wire protocol |
 | `gyt_out` | buffered colored output, formatting, pager |
+| `gyt_merge` | merge: three-way per path, line merges, conflict state, abort/continue |
 | `gyt_stage`, `gyt_branch`, `gyt_inspect`, `gyt_remote`, `gyt_serve`, `gyt_extras` | the commands |
 
 ### 9.2 Memory
@@ -849,8 +893,8 @@ What is missing, roughly in order:
 
 1. **http(s) transport**, and parallel object receive (clone runs at about
    500 MB/s on one core today).
-2. **Content merges** with conflict markers for text, and similarity-based
-   rename detection.
+2. **Rename detection** by similarity, for diff and merge (renames are
+   found only when the content is identical).
 3. **Compression** and a delta layer (store XOR deltas against a base), for data that
    deduplicates poorly.
 4. **Chunking:** a rule for long zero runs (FastCDC's weak spot, see the

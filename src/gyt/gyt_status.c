@@ -31,6 +31,47 @@ Status Status_Compute(Arena *arena, WorkState *ws, Pathspec *ps, b32 all_untrack
     return st;
 }
 
+/* a merge stopped on conflicts: its unresolved paths are listed on their
+ * own ("both modified" etc), not as staged, unstaged or untracked */
+void Status_AddMerge(Arena *arena, Repo *r, Status *st) {
+    MergeState ms = Merge_Load(arena, r);
+    st->merging = ms.active;
+    if (!ms.count) return;
+    st->unmerged = PushArrayNoZero(arena, String8, ms.count);
+    st->unmerged_xy = (char (*)[2])ArenaPush(arena, 2 * ms.count);
+    for (u64 i = 0; i < ms.count; i++) {
+        MergeConflict *c = &ms.v[i];
+        st->unmerged[i] = c->path;
+        char x = !c->ours ? 'D' : !c->base ? 'A' : 'U', y = !c->theirs ? 'D' : !c->base ? 'A' : 'U';
+        st->unmerged_xy[i][0] = x; st->unmerged_xy[i][1] = y;
+    }
+    st->unmerged_count = ms.count;
+    Changes *lists[2] = { &st->staged, &st->unstaged };
+    for (u32 l = 0; l < 2; l++) {
+        u64 keep = 0;
+        for (u64 i = 0; i < lists[l]->count; i++) {
+            b32 hit = b_false;
+            for (u64 k = 0; k < ms.count && !hit; k++) hit = Str8Match(Change_Path(&lists[l]->v[i]), ms.v[k].path);
+            if (!hit) lists[l]->v[keep++] = lists[l]->v[i];
+        }
+        lists[l]->count = keep;
+    }
+    u64 keep = 0;
+    for (u64 i = 0; i < st->untracked_count; i++) {
+        b32 hit = b_false;
+        for (u64 k = 0; k < ms.count && !hit; k++) hit = Str8Match(st->untracked[i], ms.v[k].path);
+        if (!hit) st->untracked[keep++] = st->untracked[i];
+    }
+    st->untracked_count = keep;
+}
+
+internal char const *unmerged_label(char const xy[2]) {
+    if (xy[0] == 'U' && xy[1] == 'U') return "both modified:   ";
+    if (xy[0] == 'A' && xy[1] == 'A') return "both added:      ";
+    if (xy[0] == 'D') return "deleted by us:   ";
+    return "deleted by them: ";
+}
+
 typedef struct { Hash *v; u64 count, cap; } HashStack;
 
 internal void hs_push(Arena *arena, HashStack *s, Hash h) {
@@ -112,6 +153,15 @@ void Status_PrintLong(Out *o, Repo *r, Head h, Status *st, b32 for_commit) {
     else OutF(o, "On branch %.*s\n", Str8Expand(h.branch));
     if (!h.detached && h.has_commit) print_tracking(o, r, h);
     if (!h.has_commit) OutF(o, "\nNo commits yet\n\n");
+    if (st->merging && st->unmerged_count) {
+        OutF(o, "You have unmerged paths.\n");
+        if (!for_commit) OutF(o, "  (fix conflicts and run \"gyt commit\")\n  (use \"gyt merge --abort\" to abort the merge)\n");
+        OutF(o, "\n");
+    } else if (st->merging) {
+        OutF(o, "All conflicts fixed but you are still merging.\n");
+        if (!for_commit) OutF(o, "  (use \"gyt commit\" to conclude merge)\n");
+        OutF(o, "\n");
+    }
 
     if (st->staged.count) {
         OutF(o, "Changes to be committed:\n");
@@ -122,6 +172,15 @@ void Status_PrintLong(Out *o, Repo *r, Head h, Status *st, b32 for_commit) {
             String8 p = c->kind == Ch_Ren ? Str8F(arena, "%.*s -> %.*s", Str8Expand(Path_Show(arena, r, c->a->path)), Str8Expand(Path_Show(arena, r, c->b->path)))
                                           : Path_Show(arena, r, Change_Path(c));
             OutF(o, "\t%s%s%.*s%s\n", Out_Col(o, C_GREEN), staged_label(c->kind), Str8Expand(p), Out_Col(o, C_RESET));
+        }
+        OutF(o, "\n");
+    }
+    if (st->unmerged_count) {
+        OutF(o, "Unmerged paths:\n");
+        if (!for_commit) OutF(o, "  (use \"gyt add <file>...\" to mark resolution)\n");
+        for (u64 i = 0; i < st->unmerged_count; i++) {
+            OutF(o, "\t%s%s%.*s%s\n", Out_Col(o, C_RED), unmerged_label(st->unmerged_xy[i]),
+                 Str8Expand(Path_Show(arena, r, st->unmerged[i])), Out_Col(o, C_RESET));
         }
         OutF(o, "\n");
     }
@@ -150,6 +209,8 @@ void Status_PrintLong(Out *o, Repo *r, Head h, Status *st, b32 for_commit) {
         OutF(o, "\n");
     }
     if (st->staged.count) return;
+    if (st->unmerged_count) { OutF(o, "no changes added to commit (use \"gyt add\" and/or \"gyt commit -a\")\n"); return; }
+    if (st->merging) return;
     if (st->unstaged.count) OutF(o, "no changes added to commit (use \"gyt add\" and/or \"gyt commit -a\")\n");
     else if (st->untracked_count) OutF(o, "nothing added to commit but untracked files present (use \"gyt add\" to track)\n");
     else if (!h.has_commit) OutF(o, "nothing to commit (create/copy files and use \"gyt add\" to track)\n");
@@ -174,8 +235,20 @@ internal void status_short(Out *o, Repo *r, Head h, Status *st, b32 porcelain, b
         else if (!h.has_commit) OutF(o, "## No commits yet on %.*s\n", Str8Expand(h.branch));
         else OutF(o, "## %s%.*s%s\n", Out_Col(o, C_GREEN), Str8Expand(h.branch), Out_Col(o, C_RESET));
     }
-    u64 i = 0, j = 0;
-    while (i < st->staged.count || j < st->unstaged.count) {
+    u64 i = 0, j = 0, u = 0;
+    while (i < st->staged.count || j < st->unstaged.count || u < st->unmerged_count) {
+        /* unmerged entries in path order among the others */
+        String8 next = {0};
+        b32 have = b_false;
+        if (i < st->staged.count) { next = Change_Path(&st->staged.v[i]); have = b_true; }
+        if (j < st->unstaged.count && (!have || Str8Cmp(Change_Path(&st->unstaged.v[j]), next) < 0)) { next = Change_Path(&st->unstaged.v[j]); have = b_true; }
+        if (u < st->unmerged_count && (!have || Str8Cmp(st->unmerged[u], next) < 0)) {
+            String8 p = st->unmerged[u];
+            String8 path = porcelain ? Path_QuoteEx(arena, p, b_true) : Path_ShowShort(arena, r, p);
+            OutF(o, "%s%c%c%s %.*s\n", Out_Col(o, C_RED), st->unmerged_xy[u][0], st->unmerged_xy[u][1], Out_Col(o, C_RESET), Str8Expand(path));
+            u++;
+            continue;
+        }
         Change *a = i < st->staged.count ? &st->staged.v[i] : 0;
         Change *b = j < st->unstaged.count ? &st->unstaged.v[j] : 0;
         i32 c = !a ? 1 : !b ? -1 : Str8Cmp(Change_Path(a), Change_Path(b));
@@ -218,6 +291,7 @@ i32 Cmd_Status(Arena *arena, String8 *args, u32 count) {
     ScanOpts so = { .untracked = !no_untracked, .ps = &ps };
     WorkState ws = Repo_State(r, so);
     Status st = Status_Compute(arena, &ws, &ps, all_untracked);
+    Status_AddMerge(arena, r, &st);
     Head h = Repo_Head(r);
     Out o = Out_Make(arena, r);
     if (porcelain) o.color = b_false;

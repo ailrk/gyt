@@ -58,8 +58,10 @@ What is different:
 - `.gitattributes` can pick how files are chunked:
   `*.sqlite gyt-chunk-size=16k`.
 - Renames are detected only when contents are identical.
-- `merge` refuses files changed on both sides instead of writing conflict
-  markers. No rebase, stash or reflog yet.
+- `merge` merges text files line by line like git, with conflict markers
+  where both sides changed the same lines; binary files changed on both
+  sides are conflicts to resolve with `checkout --ours/--theirs`. No
+  rebase, stash or reflog yet.
 
 ## Run a server
 
@@ -99,5 +101,4 @@ to the machine. `gyt sysinfo` shows what it detected.
 ## Status
 
 Usable for single users and small teams over ssh. Not yet done: http
-transport, content merges,
-similarity-based rename detection, rebase/stash/reflog, Windows.
+transport, similarity-based rename detection, rebase/stash/reflog, Windows.

@@ -5,6 +5,7 @@ srcs   := "src/base/base_arena.c \
            src/base/base_hash.c \
            src/base/base_cdc.c \
            src/base/base_diff.c \
+           src/base/base_merge.c \
            src/os/os_linux.c \
            src/gyt/gyt_store.c \
            src/gyt/gyt_pack.c \
@@ -20,6 +21,7 @@ srcs   := "src/base/base_arena.c \
            src/gyt/gyt_status.c \
            src/gyt/gyt_stage.c \
            src/gyt/gyt_branch.c \
+           src/gyt/gyt_merge.c \
            src/gyt/gyt_inspect.c \
            src/gyt/gyt_proto.c \
            src/gyt/gyt_remote.c \

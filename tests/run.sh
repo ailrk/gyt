@@ -175,6 +175,64 @@ gyt merge side2 | grep -q "Merge made by" || fail "three-way merge"
 gyt cat-file -p HEAD | grep -c "^parent " | grep -q 2 || fail "merge commit has two parents"
 ok "merge"
 
+# --- content merges: lines merge, overlaps conflict with markers
+cd "$T" && rm -rf cm && mkdir cm && cd cm && gyt init -q
+printf '1\n2\n3\n4\n5\n6\n7\n' > a.txt && printf 'x\ny\n' > c.txt && printf 'keep\n' > d.txt && printf 'mine\n' > local.txt
+head -c 1000 /dev/urandom > bin.dat && gyt add -A && gyt commit -qm base
+gyt switch -q -c side
+printf '1\nSIDE\n3\n4\n5\n6\n7\n' > a.txt && head -c 1000 /dev/urandom > bin.dat && gyt commit -qam side
+gyt switch -q master
+printf '1\n2\n3\n4\n5\n6\nMASTER\n' > a.txt && gyt commit -qam master
+gyt merge side | grep -q "Auto-merging a.txt" || fail "clean content merge"
+printf '1\nSIDE\n3\n4\n5\n6\nMASTER\n' | cmp -s - a.txt || fail "both line edits merged"
+gyt cat-file -p HEAD | grep -c "^parent " | grep -q 2 || fail "content merge commits"
+# conflicts: text (markers), binary, modify/delete
+gyt switch -q -c side2 HEAD~1 2>/dev/null || { gyt branch side2 HEAD~1 && gyt switch -q side2; }
+printf 'x\ntheirs\n' > c.txt && gyt rm -q d.txt && head -c 1000 /dev/urandom > bin.dat && gyt commit -qam side2
+gyt switch -q master
+printf 'x\nours\n' > c.txt && printf 'changed\n' > d.txt && head -c 1000 /dev/urandom > bin.dat && gyt commit -qam master2
+printf 'mine, edited\n' > local.txt
+pre=$(sum_tree)
+if gyt merge side2 > out.txt; then fail "conflicting merge should fail"; fi
+grep -q "CONFLICT (content): Merge conflict in c.txt" out.txt || fail "text conflict reported"
+grep -q "Cannot merge binary files: bin.dat" out.txt || fail "binary conflict reported"
+grep -q "CONFLICT (modify/delete): d.txt deleted in side2" out.txt || fail "modify/delete reported"
+rm out.txt
+printf 'x\n<<<<<<< HEAD\nours\n=======\ntheirs\n>>>>>>> side2\n' | cmp -s - c.txt || fail "conflict markers"
+gyt status | grep -q "You have unmerged paths" || fail "status: merging"
+gyt status --short | grep -q "^UU c.txt" || fail "status --short: UU"
+gyt status --short | grep -q "^UD d.txt" || fail "status --short: UD"
+gyt status --short | grep -q "^ M local.txt" || fail "unrelated local edit survives the merge"
+expect_fail commit -qm x
+expect_fail merge side2
+expect_fail switch -q side
+gyt merge --abort
+[ "$(sum_tree)" = "$pre" ] || fail "merge --abort restores the tree"
+[ ! -f .gyt/MERGE_HEAD ] || fail "abort clears merge state"
+# again, and resolve: edit, --theirs, rm, then --continue
+gyt merge side2 >/dev/null || true
+printf 'x\nours and theirs\n' > c.txt
+gyt checkout --theirs bin.dat
+expect_fail checkout --theirs d.txt
+gyt add c.txt bin.dat && gyt rm -q d.txt
+gyt status | grep -q "All conflicts fixed but you are still merging" || fail "status after resolving"
+gyt merge --continue >/dev/null
+[ "$(gyt cat-file -p HEAD | grep -c '^parent ')" = 2 ] || fail "--continue makes the merge commit"
+gyt log -1 | grep -q "Merge branch 'side2'" || fail "merge message"
+gyt log -1 | grep -q "Conflicts" && fail "comment lines stripped from the message"
+[ -z "$(gyt status --short | grep -v local.txt)" ] || fail "clean after concluding the merge"
+# diff3 style and the merge attribute
+gyt switch -q -c s3 && printf 'x\nS3\n' > c.txt && gyt commit -qam s3
+gyt switch -q master && printf 'x\nM3\n' > c.txt && gyt commit -qam m3
+gyt -c merge.conflictStyle=diff3 merge s3 >/dev/null || true
+grep -q "^||||||| " c.txt || fail "diff3 conflict style"
+gyt merge --abort
+printf 'c.txt -merge\n' > .gitattributes && gyt add .gitattributes && gyt commit -qm attrs
+gyt merge s3 | grep -q "Cannot merge binary files: c.txt" || fail "-merge attribute: no line merge"
+gyt reset -q --hard HEAD
+[ ! -f .gyt/MERGE_HEAD ] || fail "reset ends the merge"
+ok "content merges"
+
 # --- corruption is detected
 obj=$(find .gyt/objects -type f ! -path '*/pack/*' | head -n 1)
 chmod u+w "$obj"

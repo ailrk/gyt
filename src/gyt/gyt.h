@@ -7,6 +7,7 @@
 #include "../base/base_hash.h"
 #include "../base/base_cdc.h"
 #include "../base/base_diff.h"
+#include "../base/base_merge.h"
 #include "../os/os.h"
 
 /*
@@ -37,8 +38,9 @@
  *   gyt_remote    remotes and URLs: clone, fetch, pull, push, remote, ls-remote
  *   gyt_serve     the server side: serve (stdio, for ssh and local) and daemon (TCP)
  *   gyt_out       buffered/colored output, formatting helpers, pager
+ *   gyt_merge     merge: three-way per path, line merges, conflict state
  *   commands      gyt_stage (add rm mv commit restore reset), gyt_branch
- *                 (checkout switch branch tag merge), gyt_inspect (init config
+ *                 (checkout switch branch tag), gyt_inspect (init config
  *                 log show and plumbing), gyt_diff (diff), gyt_extras (stats
  *                 chunk sysinfo)
  *
@@ -300,6 +302,7 @@ b32      Repo_IsAncestor(Repo *r, Hash ancestor, Hash of);
 b32      Repo_MergeBase(Repo *r, Hash a, Hash b, Hash *out);
 
 void     Repo_HashFiles(Repo *r, FileRef **files, u64 count, b32 store); /* fill content (+ manifest if store) */
+FileRef  Repo_StoreBytes(Repo *r, String8 path, String8 data, b32 exec); /* bytes in memory, stored as that file */
 FileList Repo_FlattenTree(Repo *r, Hash tree);
 FileList Repo_CommitFiles(Repo *r, Hash commit);             /* flattened tree of a commit */
 Hash     Repo_BuildTree(Repo *r, FileList files);
@@ -464,6 +467,7 @@ typedef struct {
 Blob    Blob_FromBytes(String8 data);
 Blob    Blob_FromManifest(Arena *arena, Repo *r, Hash manifest);
 String8 Blob_Read(Arena *arena, Repo *r, Blob *b, u64 lo, u64 hi);
+b32     Diff_IsText(Arena *arena, Repo *r, String8 path, Blob *a, Blob *b);   /* attributes, then a NUL sniff */
 BinDiff BinDiff_Compute(Arena *arena, Repo *r, Blob *a, Blob *b);
 
 /* changes between two file lists; renames are exact (same content,
@@ -493,10 +497,33 @@ typedef struct {
     Changes  staged, unstaged;
     String8 *untracked;      /* display paths (collapsed dirs end in '/') */
     u64      untracked_count;
+    b32      merging;        /* a merge stopped on conflicts and isn't committed yet */
+    String8 *unmerged;       /* its unresolved paths ... */
+    char   (*unmerged_xy)[2];/* ... and their short codes: UU AA UD DU */
+    u64      unmerged_count;
 } Status;
 Status   Status_Compute(Arena *arena, WorkState *ws, Pathspec *ps, b32 all_untracked);
 void     Status_PrintLong(Out *o, Repo *r, Head h, Status *st, b32 for_commit);
 void     Status_PrintLocalChanges(Arena *arena, Repo *r);    /* "M\tpath" after a switch */
+void     Status_AddMerge(Arena *arena, Repo *r, Status *st);  /* unmerged paths move out of the other lists */
+
+/* ------------------------------------------------------------------ */
+/* merge state (gyt_merge.c): a merge that stopped on conflicts. Files in
+ * .gyt: MERGE_HEAD (their commit), MERGE_MSG (the commit message to use),
+ * MERGE_CONFLICTS (each unresolved path with its base/ours/theirs version). */
+
+typedef struct { String8 path; FileRef *base, *ours, *theirs; } MergeConflict;
+typedef struct {
+    b32            active;
+    Hash           theirs;
+    String8        msg;
+    MergeConflict *v;
+    u64            count;          /* unresolved */
+} MergeState;
+MergeState Merge_Load(Arena *arena, Repo *r);
+void       Merge_Resolve(Repo *r, Pathspec *ps);   /* add/rm: matching conflicts count as resolved */
+void       Merge_Clear(Repo *r);                   /* the merge is committed or abandoned */
+i32        Merge_CheckoutSide(Repo *r, Pathspec *ps, b32 theirs);   /* checkout --ours/--theirs */
 
 /* ------------------------------------------------------------------ */
 /* commands */

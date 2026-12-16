@@ -94,6 +94,7 @@ i32 Cmd_Add(Arena *arena, String8 *args, u32 count) {
         i++;
     }
     Index_Save(r);
+    if (!dry) Merge_Resolve(r, &ps);
     if (ignored.node_count) {
         OS_EPrintF("The following paths are ignored by one of your .gitignore files:\n");
         for (String8Node *nd = ignored.first; nd; nd = nd->next) OS_EPrintF("%.*s\n", Str8Expand(Path_Show(arena, r, nd->string)));
@@ -159,6 +160,7 @@ i32 Cmd_Rm(Arena *arena, String8 *args, u32 count) {
         if (!cached) Worktree_Remove(r, victims[k]);
     }
     Index_Save(r);
+    if (!dry) Merge_Resolve(r, &ps);
     return 0;
 }
 
@@ -288,6 +290,20 @@ i32 Cmd_Commit(Arena *arena, String8 *args, u32 count) {
     Repo *r = Repo_OpenWork(arena);
     Head h = Repo_Head(r);
     if (amend && !h.has_commit) OS_Die(Str8Lit("You have nothing to amend."));
+    MergeState ms = Merge_Load(arena, r);
+    if (ms.active && amend) OS_Die(Str8Lit("You are in the middle of a merge -- cannot amend."));
+    if (ms.active && all) {                       /* like add -u: what's in the tree is the resolution */
+        Pathspec everything = {0};
+        Merge_Resolve(r, &everything);
+        ms = Merge_Load(arena, r);
+    }
+    if (ms.count) {
+        OS_ErrorF("Committing is not possible because you have unmerged files.");
+        for (u64 i = 0; i < ms.count; i++) OS_EPrintF("\t%.*s\n", Str8Expand(Path_Show(arena, r, ms.v[i].path)));
+        OS_EPrintF("hint: Fix them up in the work tree, and then use 'gyt add/rm <file>'\n"
+                   "hint: as appropriate to mark resolution and make a commit.\n");
+        OS_Die(Str8Lit("Exiting because of an unresolved conflict."));
+    }
 
     /* -a: stage changes to tracked files first */
     ScanOpts so = { .untracked = b_true };
@@ -317,8 +333,9 @@ i32 Cmd_Commit(Arena *arena, String8 *args, u32 count) {
     if (h.has_commit && !(amend && !parent.parent_count)) before = Repo_CommitFiles(r, base_commit);
     /* nothing staged: git prints the status and exits 1 */
     b32 unchanged = h.has_commit ? HashMatch(tree, parent.tree) : r->index.count == 0;
-    if (unchanged && !amend && !allow_empty) {
+    if (unchanged && !amend && !allow_empty && !ms.active) {
         Status st = Status_Compute(arena, &ws, 0, b_false);
+        Status_AddMerge(arena, r, &st);
         Out o = Out_Make(arena, r);
         Status_PrintLong(&o, r, h, &st, b_false);
         Out_Flush(&o);
@@ -329,15 +346,17 @@ i32 Cmd_Commit(Arena *arena, String8 *args, u32 count) {
     if (msgs.node_count) msg = Message_Clean(arena, Str8ListJoin(arena, &msgs, Str8Lit("\n\n")), b_false);
     else if (file.size) msg = Message_Clean(arena, Str8Match(file, Str8Lit("-")) ? Str8Lit("") : OS_FileRead(arena, Repo_UserPath(arena, r, file)), b_false);
     else if (amend && no_edit) msg = parent.message;
+    else if (ms.active && no_edit) msg = Message_Clean(arena, ms.msg, b_true);
     else {
         Status st = Status_Compute(arena, &ws, 0, b_false);
+        Status_AddMerge(arena, r, &st);
         Out o = Out_Make(arena, r);
         o.color = b_false;
         Status_PrintLong(&o, r, h, &st, b_true);
         String8 body = Str8ListJoin(arena, &o.list, Str8Lit(""));
         String8List tmpl = {0};
         Str8ListPushF(arena, &tmpl, "%.*s\n# Please enter the commit message for your changes. Lines starting\n"
-                      "# with '#' will be ignored, and an empty message aborts the commit.\n#\n", Str8Expand(amend ? parent.message : Str8Lit("")));
+                      "# with '#' will be ignored, and an empty message aborts the commit.\n#\n", Str8Expand(amend ? parent.message : ms.active ? ms.msg : Str8Lit("")));
         for (String8 rest = body; rest.size;) { String8 line = Str8Eat(&rest, '\n'); Str8ListPushF(arena, &tmpl, line.size ? "# %.*s\n" : "#\n", Str8Expand(line)); }
         msg = Message_Clean(arena, editor_message(arena, r, Str8ListJoin(arena, &tmpl, Str8Lit(""))), b_true);
     }
@@ -345,8 +364,10 @@ i32 Cmd_Commit(Arena *arena, String8 *args, u32 count) {
 
     Commit c = {0};
     c.tree = tree;
-    if (amend) { c.parents = parent.parents; c.parent_count = parent.parent_count; }
-    else       { c.parents = &h.commit; c.parent_count = h.has_commit ? 1 : 0; }
+    Hash merge_parents[2] = { h.commit, ms.theirs };
+    if (amend)          { c.parents = parent.parents; c.parent_count = parent.parent_count; }
+    else if (ms.active) { c.parents = merge_parents; c.parent_count = 2; }
+    else                { c.parents = &h.commit; c.parent_count = h.has_commit ? 1 : 0; }
     c.author    = amend ? parent.author : Config_Ident(arena, r, b_false);
     c.committer = Config_Ident(arena, r, b_true);
     c.message   = msg;
@@ -354,6 +375,7 @@ i32 Cmd_Commit(Arena *arena, String8 *args, u32 count) {
     if (h.detached) Repo_SetHeadDetached(r, id);
     else Repo_WriteBranch(r, h.branch, id);
     Index_Save(r);
+    if (ms.active) Merge_Clear(r);
 
     Gc_Auto(r, quiet);
     if (quiet) return 0;
@@ -449,6 +471,11 @@ i32 Cmd_Reset(Arena *arena, String8 *args, u32 count) {
         return 0;
     }
     FileList tf = have_target ? Repo_CommitFiles(r, target) : (FileList){0};
+    if (mode == Hard) {                           /* their version of a path we deleted was left untracked */
+        MergeState ms = Merge_Load(arena, r);
+        for (u64 i = 0; i < ms.count; i++) if (!ms.v[i].ours && !FileList_Find(tf, ms.v[i].path)) Worktree_Remove(r, ms.v[i].path);
+    }
+    Merge_Clear(r);                               /* like git: a reset ends a merge in progress */
     if (mode == Hard) {
         ScanOpts so = { .untracked = b_true };
         WorkState ws = Repo_State(r, so);

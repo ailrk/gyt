@@ -502,6 +502,8 @@ internal b32 is_text(Arena *arena, Repo *r, String8 path, Blob *a, Blob *b) {
     return sniff_text(arena, r, a) && sniff_text(arena, r, b);
 }
 
+b32 Diff_IsText(Arena *arena, Repo *r, String8 path, Blob *a, Blob *b) { return is_text(arena, r, path, a, b); }
+
 /* ------------------------------------------------------------------ */
 /* changes between file lists */
 

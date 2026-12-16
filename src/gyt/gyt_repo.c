@@ -673,6 +673,44 @@ void Repo_HashFiles(Repo *r, FileRef **todo, u64 todo_count, b32 store) {
     if (packing) Pack_End(r);
 }
 
+/* store bytes that aren't a file on disk (a merge result) as `path` would be */
+FileRef Repo_StoreBytes(Repo *r, String8 path, String8 data, b32 exec) {
+    FileRef f = {0};
+    f.path = Str8Copy(r->arena, path);
+    f.size = data.size;
+    f.exec = exec;
+    ArenaTemp t = ScratchGet(&r->arena, 1);
+    Chunker ck = Repo_ChunkerFor(r, path);
+    b32 whole = data.size <= r->whole_max;
+    ChunkLens lens = {0};
+    if (whole) {
+        lens.v = PushArrayNoZero(t.arena, u32, 1);
+        if (data.size) lens.v[lens.count++] = (u32)data.size;
+    } else {
+        lens = ChunkBuffer(t.arena, &ck, data, r->threads);
+    }
+    ChunkRef *chunks = PushArrayNoZero(t.arena, ChunkRef, lens.count + 1);
+    u64 at = 0;
+    for (u64 k = 0; k < lens.count; k++) {
+        chunks[k].len = lens.v[k];
+        chunks[k].id  = Store_Put(r, Obj_Chunk, Str8(data.str + at, lens.v[k]));
+        at += lens.v[k];
+    }
+    ContentCtx cc;
+    ContentBegin(&cc, data.size);
+    ContentUpdate(&cc, data);
+    f.content = ContentEnd(&cc);
+    Manifest m = {0};
+    m.chunker     = whole ? Str8Lit("whole") : Str8C(ck.id);
+    m.content     = f.content;
+    m.size        = data.size;
+    m.chunks      = chunks;
+    m.chunk_count = lens.count;
+    f.manifest    = Repo_PutManifest(r, &m);
+    ScratchRelease(t);
+    return f;
+}
+
 /* ------------------------------------------------------------------ */
 /* trees <-> flat file lists */
 

@@ -25,6 +25,9 @@ internal void detached_advice(Arena *arena, Repo *r, String8 what, Hash id) {
 
 /* switch HEAD to a branch (existing or new) or detach at a commit */
 internal i32 do_switch(Arena *arena, Repo *r, String8 branch, b32 create, b32 reset_existing, String8 start, b32 detach, b32 force, b32 quiet) {
+    if (Merge_Load(arena, r).active && !force) {
+        OS_Die(Str8Lit("you are in the middle of a merge; commit it, or run 'gyt merge --abort' (or switch with -f to discard it)"));
+    }
     Head h = Repo_Head(r);
     Hash target = h.commit;
     b32 have_target = h.has_commit;
@@ -95,6 +98,7 @@ i32 Cmd_Switch(Arena *arena, String8 *args, u32 count) {
 i32 Cmd_Checkout(Arena *arena, String8 *args, u32 count) {
     String8 newb = {0};
     b32 create = b_false, reset_b = b_false, force = b_false, quiet = b_false, detach = b_false;
+    i32 side = 0;                                           /* --ours 1, --theirs 2 */
     String8 *pos = PushArrayNoZero(arena, String8, count + 1);
     u32 npos = 0, dashes = count;
     for (u32 i = 0; i < count; i++) {
@@ -105,10 +109,18 @@ i32 Cmd_Checkout(Arena *arena, String8 *args, u32 count) {
         else if (Arg_Is(a, "-f") || Arg_Is(a, "--force")) force = b_true;
         else if (Arg_Is(a, "-q") || Arg_Is(a, "--quiet")) quiet = b_true;
         else if (Arg_Is(a, "--detach")) detach = b_true;
+        else if (Arg_Is(a, "--ours")) side = 1;
+        else if (Arg_Is(a, "--theirs")) side = 2;
         else if (a.size && a.str[0] == '-') OS_DieF("unknown option '%.*s'", Str8Expand(a));
         else pos[npos++] = a;
     }
     Repo *r = Repo_OpenWork(arena);
+    if (side) {                                             /* checkout --ours|--theirs [--] <paths> */
+        Pathspec ps = dashes < count ? Pathspec_Make(arena, r, args + dashes + 1, count - dashes - 1)
+                                     : Pathspec_Make(arena, r, pos, npos);
+        if (!ps.count) OS_Die(Str8Lit("--ours/--theirs need paths"));
+        return Merge_CheckoutSide(r, &ps, side == 2);
+    }
     if (dashes < count) {                                   /* checkout [<tree-ish>] -- <paths> */
         Pathspec ps = Pathspec_Make(arena, r, args + dashes + 1, count - dashes - 1);
         if (npos == 0) return Worktree_RestorePaths(r, &ps, 0, b_false, b_true);
@@ -272,91 +284,3 @@ i32 Cmd_Tag(Arena *arena, String8 *args, u32 count) {
     return 0;
 }
 
-/* ------------------------------------------------------------------ */
-/* merge: fast-forward, or a three-way merge at file level */
-
-i32 Cmd_Merge(Arena *arena, String8 *args, u32 count) {
-    b32 ff_only = b_false, no_ff = b_false;
-    String8 msg = {0}, other = {0};
-    for (u32 i = 0; i < count; i++) {
-        String8 a = args[i];
-        if (Arg_Is(a, "--ff-only")) ff_only = b_true;
-        else if (Arg_Is(a, "--no-ff")) no_ff = b_true;
-        else if (Arg_Is(a, "--ff") || Arg_Is(a, "--no-edit") || Arg_Is(a, "--edit")) {}
-        else if (Arg_Is(a, "-m") && i + 1 < count) msg = args[++i];
-        else if (a.size && a.str[0] == '-') OS_DieF("unknown option '%.*s'", Str8Expand(a));
-        else other = a;
-    }
-    if (!other.size) OS_Die(Str8Lit("No remote for the current branch."));
-    Repo *r = Repo_OpenWork(arena);
-    Head h = Repo_Head(r);
-    Hash theirs = Repo_Resolve(r, other);
-    if (!h.has_commit) OS_Die(Str8Lit("merging into an unborn branch is not supported"));
-    if (Repo_IsAncestor(r, theirs, h.commit)) { OS_PrintF("Already up to date.\n"); return 0; }
-
-    ScanOpts so = { .untracked = b_true };
-    WorkState ws = Repo_State(r, so);
-    Changes staged = Changes_Compute(arena, ws.head, ws.index, b_false, 0);
-    if (staged.count) {
-        OS_ErrorF("Your local changes to the following files would be overwritten by merge:");
-        for (u64 i = 0; i < staged.count; i++) OS_EPrintF("\t%.*s\n", Str8Expand(Path_Show(arena, r, Change_Path(&staged.v[i]))));
-        OS_EPrintF("Please commit your changes or stash them before you merge.\nAborting\n");
-        return 2;
-    }
-    FileList tf = Repo_CommitFiles(r, theirs);
-    Out o = Out_Make(arena, r);
-    if (Repo_IsAncestor(r, h.commit, theirs) && !no_ff) {
-        OutF(&o, "Updating %.*s..%.*s\nFast-forward\n", Str8Expand(Hash_Short(arena, h.commit)), Str8Expand(Hash_Short(arena, theirs)));
-        if (!Worktree_MoveTo(r, &ws, tf, b_false, Move_Merge)) return 2;
-        if (h.detached) Repo_SetHeadDetached(r, theirs); else Repo_WriteBranch(r, h.branch, theirs);
-        DiffOpts opts = { .stat = b_true };
-        Diff_Render(&o, r, Changes_Compute(arena, ws.head, tf, b_true, 0), &opts);
-        Out_Flush(&o);
-        return 0;
-    }
-    if (ff_only) OS_Die(Str8Lit("Not possible to fast-forward, aborting."));
-
-    Hash base_id;
-    FileList base = {0};
-    if (Repo_MergeBase(r, h.commit, theirs, &base_id)) base = Repo_CommitFiles(r, base_id);
-    u64 n;
-    String8 *paths = FileList_UnionPaths(arena, base, ws.head, tf, &n);
-    FileList merged = {0};
-    merged.v = PushArrayNoZero(arena, FileRef, n + 1);
-    String8List conflicts = {0};
-    for (u64 k = 0; k < n; k++) {
-        FileRef *b = FileList_Find(base, paths[k]), *ours = FileList_Find(ws.head, paths[k]), *th = FileList_Find(tf, paths[k]);
-        FileRef *pick;
-        if (File_SameOpt(ours, th))     pick = ours;
-        else if (File_SameOpt(b, ours)) pick = th;
-        else if (File_SameOpt(b, th))   pick = ours;
-        else {
-            char const *kind = (!ours || !th) ? "modify/delete" : (!b ? "add/add" : "content");
-            Str8ListPushF(arena, &conflicts, "CONFLICT (%s): Merge conflict in %.*s", kind, Str8Expand(paths[k]));
-            continue;
-        }
-        if (pick) merged.v[merged.count++] = *pick;
-    }
-    if (conflicts.node_count) {
-        for (String8Node *nd = conflicts.first; nd; nd = nd->next) OS_PrintF("%.*s\n", Str8Expand(nd->string));
-        OS_Die(Str8Lit("these files changed on both sides; gyt can't merge file contents yet, so nothing was changed.\n"
-                       "Make the same change on one side (or pick a side with 'gyt checkout <branch> -- <file>'), commit, and merge again."));
-    }
-    if (!Worktree_MoveTo(r, &ws, merged, b_false, Move_Merge)) return 2;
-    Hash parents[2] = { h.commit, theirs };
-    Commit c = {0};
-    c.tree         = Repo_BuildTree(r, r->index);
-    c.parents      = parents;
-    c.parent_count = 2;
-    c.author       = Config_Ident(arena, r, b_false);
-    c.committer    = Config_Ident(arena, r, b_true);
-    c.message      = msg.size ? Message_Clean(arena, msg, b_false)
-                              : Str8F(arena, "Merge %s '%.*s'\n", Repo_ReadBranch(r, other, &base_id) ? "branch" : "commit", Str8Expand(other));
-    Hash id = Store_Put(r, Obj_Commit, Commit_Encode(arena, &c));
-    if (h.detached) Repo_SetHeadDetached(r, id); else Repo_WriteBranch(r, h.branch, id);
-    OutF(&o, "Merge made by the 'gyt' strategy.\n");
-    DiffOpts opts = { .stat = b_true };
-    Diff_Render(&o, r, Changes_Compute(arena, ws.head, merged, b_true, 0), &opts);
-    Out_Flush(&o);
-    return 0;
-}
