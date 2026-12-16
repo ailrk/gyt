@@ -1,8 +1,11 @@
 #include "gyt.h"
 
+#include <math.h>    /* log2 */
+
 /* on-disk object: "gy1" kind payload */
 #define OBJ_MAGIC     "gy1"
 #define OBJ_HEADER    4
+#define FRAME_LIMIT   ((u64)1 << 30)   /* biggest object we accept (as the protocol) */
 
 internal Hash obj_id(ObjKind kind, String8 payload) {
     u8 k = (u8)kind;
@@ -33,6 +36,109 @@ b32 Store_Exists(Repo *r, Hash id) {
 }
 
 
+/* ------------------------------------------------------------------ */
+/* records: what an object looks like on disk (a loose file, a pack entry)
+ *
+ *   "gy1" kind payload                      stored as is
+ *   "gyz" kind u32le(size) lz-stream        compressed (base_lz)
+ *
+ * The id is always the hash of the uncompressed kind || payload, so
+ * compression changes nothing about identity or deduplication. Objects
+ * that look compressed already (byte entropy above ~7.5 bits) are stored
+ * as is without trying, and a compressed form is kept only if it saves at
+ * least 5%. */
+
+#define LZ_MAGIC      "gyz"
+#define LZ_HEADER     (OBJ_HEADER + 4)
+#define LZ_MIN_SIZE   64
+
+/* order-0 entropy, bits per byte, of up to four 4 KiB samples */
+internal f64 sample_entropy(String8 p) {
+    u32 hist[256] = {0};
+    u64 total = 0;
+    usize step = p.size > KB(16) ? p.size / 4 : p.size;
+    for (usize at = 0; at < p.size; at += step) {
+        usize n = Min((usize)KB(4), p.size - at);
+        for (usize i = 0; i < n; i++) hist[p.str[at + i]]++;
+        total += n;
+        if (step == p.size) break;
+    }
+    f64 h = 0;
+    for (u32 i = 0; i < 256; i++) if (hist[i]) { f64 q = (f64)hist[i] / (f64)total; h -= q * log2(q); }
+    return h;
+}
+
+String8 Store_EncodeRecord(Arena *arena, Repo *r, ObjKind kind, String8 payload) {
+    if (r->compress && payload.size >= LZ_MIN_SIZE && payload.size <= 0xffffffffu && sample_entropy(payload) < 7.5) {
+        usize cap = LZ_HEADER + payload.size - payload.size / 20;      /* must save 5% */
+        u8 *buf = (u8*)ArenaPushAligned(arena, LZ_HEADER + Lz_Bound(payload.size), 1);
+        usize zn = Lz_Compress(arena, buf + LZ_HEADER, cap - LZ_HEADER, payload, r->compress);
+        if (zn && LZ_HEADER + zn <= cap) {
+            buf[0] = 'g'; buf[1] = 'y'; buf[2] = 'z'; buf[3] = (u8)kind;
+            for (u32 k = 0; k < 4; k++) buf[4 + k] = (u8)(payload.size >> (8 * k));
+            ArenaPopTo(arena, ArenaPos(arena) - (Lz_Bound(payload.size) - zn));   /* give back the slack */
+            return Str8(buf, LZ_HEADER + zn);
+        }
+    }
+    u8 *buf = (u8*)ArenaPushAligned(arena, OBJ_HEADER + payload.size, 1);
+    buf[0] = OBJ_MAGIC[0]; buf[1] = OBJ_MAGIC[1]; buf[2] = OBJ_MAGIC[2]; buf[3] = (u8)kind;
+    MemCopy(buf + OBJ_HEADER, payload.str, payload.size);
+    return Str8(buf, OBJ_HEADER + payload.size);
+}
+
+b32 Store_DecodeRecord(Arena *arena, String8 rec, ObjKind *kind, String8 *payload) {
+    if (rec.size < OBJ_HEADER) return b_false;
+    *kind = (ObjKind)rec.str[3];
+    if (MemMatch(rec.str, OBJ_MAGIC, 3)) { *payload = Str8Skip(rec, OBJ_HEADER); return b_true; }
+    if (!MemMatch(rec.str, LZ_MAGIC, 3) || rec.size < LZ_HEADER) return b_false;
+    u64 n = (u64)rec.str[4] | (u64)rec.str[5] << 8 | (u64)rec.str[6] << 16 | (u64)rec.str[7] << 24;
+    if (n > FRAME_LIMIT) return b_false;
+    u8 *out = (u8*)ArenaPushAligned(arena, n + 1, 1);
+    if (!Lz_Decompress(out, n, Str8Skip(rec, LZ_HEADER))) return b_false;
+    *payload = Str8(out, n);
+    return b_true;
+}
+
+b32 Store_RecordIsCompressed(String8 rec) { return rec.size >= LZ_HEADER && MemMatch(rec.str, LZ_MAGIC, 3); }
+
+internal void write_loose(Repo *r, String8 path, String8 rec) {
+    ArenaTemp scratch = ScratchGet(0, 0);
+    String8 tmp = Str8F(scratch.arena, "%.*s.tmp%d.%u", Str8Expand(path), OS_GetPid(), OS_ThreadId());
+    i32 fd = OS_FileCreate(tmp, 0444);
+    if (fd < 0) {                       /* fan-out dir missing (old repo) */
+        OS_MkDir(Str8PathDir(path));
+        fd = OS_FileCreate(tmp, 0444);
+    }
+    if (fd < 0) OS_DieF("cannot write object %.*s", Str8Expand(path));
+    OS_WriteAll(fd, rec);
+    OS_Close(fd);
+    if (!OS_Rename(tmp, path)) OS_DieF("cannot rename object %.*s", Str8Expand(path));
+    Unused(r);
+    ScratchRelease(scratch);
+}
+
+/* a record whose id is known (and checked by the caller): loose, or into
+ * the open pack. True if it was new. */
+internal b32 put_record(Repo *r, Hash id, ObjKind kind, String8 rec) {
+    ArenaTemp scratch = ScratchGet(0, 0);
+    String8 path = Store_ObjPath(scratch.arena, r, id);
+    b32 fresh = b_false;
+    if (OS_StatPath(path).kind == OS_Kind_File) {
+        /* already loose */
+    } else if (r->packs.w) {
+        fresh = Pack_Put(r, id, rec) == 1;
+    } else {
+        write_loose(r, path, rec);
+        fresh = b_true;
+    }
+    if (fresh) {
+        if (kind == Obj_Chunk) AtomicFetchAdd(&r->stats.chunks_new, 1);
+        AtomicFetchAdd(&r->stats.objects_new, 1);
+    }
+    ScratchRelease(scratch);
+    return fresh;
+}
+
 /* safe to call from many threads at once: each writer uses its own tmp
  * name and rename() is atomic, so racing writers of the same object agree.
  * While a pack is open (Pack_Begin), new objects go into it instead. */
@@ -41,30 +147,23 @@ Hash Store_Put(Repo *r, ObjKind kind, String8 payload) {
     if (r->dry_store) return id;
     if (Pack_Has(r, id)) return id;
     ArenaTemp scratch = ScratchGet(0, 0);
-    String8 path = Store_ObjPath(scratch.arena, r, id);
-    if (OS_StatPath(path).kind == OS_Kind_File) {
-        /* already loose */
-    } else if (r->packs.w) {
-        if (Pack_Put(r, id, kind, payload) == 1) {
-            if (kind == Obj_Chunk) AtomicFetchAdd(&r->stats.chunks_new, 1);
-            AtomicFetchAdd(&r->stats.objects_new, 1);
-        }
-    } else {
-        String8 tmp = Str8F(scratch.arena, "%.*s.tmp%d.%u", Str8Expand(path), OS_GetPid(), OS_ThreadId());
-        i32 fd = OS_FileCreate(tmp, 0444);
-        if (fd < 0) {                       /* fan-out dir missing (old repo) */
-            OS_MkDir(Str8PathDir(path));
-            fd = OS_FileCreate(tmp, 0444);
-        }
-        if (fd < 0) OS_DieF("cannot write object %.*s", Str8Expand(path));
-        u8 header[OBJ_HEADER] = { OBJ_MAGIC[0], OBJ_MAGIC[1], OBJ_MAGIC[2], (u8)kind };
-        OS_WriteAll(fd, Str8(header, OBJ_HEADER));
-        OS_WriteAll(fd, payload);
-        OS_Close(fd);
-        if (!OS_Rename(tmp, path)) OS_DieF("cannot rename object %.*s", Str8Expand(path));
-        if (kind == Obj_Chunk) AtomicFetchAdd(&r->stats.chunks_new, 1);
-        AtomicFetchAdd(&r->stats.objects_new, 1);
+    if (OS_StatPath(Store_ObjPath(scratch.arena, r, id)).kind != OS_Kind_File) {
+        put_record(r, id, kind, Store_EncodeRecord(scratch.arena, r, kind, payload));
     }
+    ScratchRelease(scratch);
+    return id;
+}
+
+/* a record as received (already compressed by the sender): verified by
+ * decoding it, then stored as it is. The id it has, or zero if malformed. */
+Hash Store_PutRecord(Repo *r, String8 rec) {
+    Hash zero = {0};
+    ArenaTemp scratch = ScratchGet(0, 0);
+    ObjKind kind;
+    String8 payload;
+    if (!Store_DecodeRecord(scratch.arena, rec, &kind, &payload)) { ScratchRelease(scratch); return zero; }
+    Hash id = obj_id(kind, payload);
+    if (!r->dry_store && !Pack_Has(r, id)) put_record(r, id, kind, rec);
     ScratchRelease(scratch);
     return id;
 }
@@ -112,25 +211,46 @@ Hash ContentFromBlocks(u64 size, Hash *blocks, u64 count) {
     return HashEnd(&c.outer);
 }
 
+/* the record of an object as stored, not checked */
+internal String8 read_record(Arena *arena, Repo *r, Hash id) {
+    String8 data = {0};
+    if (Pack_ReadRaw(arena, r, id, &data, ~(u64)0)) return data;
+    ArenaTemp scratch = ScratchGet(&arena, 1);
+    data = OS_FileRead(arena, Store_ObjPath(scratch.arena, r, id));
+    ScratchRelease(scratch);
+    if (!data.size) {                           /* maybe packed by another process since we looked */
+        Pack_Reload(r);
+        Pack_ReadRaw(arena, r, id, &data, ~(u64)0);
+    }
+    return data;
+}
+
+/* the record, checked: it decodes and hashes to id */
+String8 Store_GetRecord(Arena *arena, Repo *r, Hash id, ObjKind *out_kind) {
+    String8 rec = read_record(arena, r, id);
+    ArenaTemp scratch = ScratchGet(&arena, 1);
+    ObjKind kind;
+    String8 payload;
+    if (!Store_DecodeRecord(scratch.arena, rec, &kind, &payload)) {
+        OS_DieF("missing or malformed object %.*s", Str8Expand(HashToHex(scratch.arena, id)));
+    }
+    if (!HashMatch(obj_id(kind, payload), id)) OS_DieF("object %.*s is corrupt (hash mismatch)", Str8Expand(HashToHex(scratch.arena, id)));
+    ScratchRelease(scratch);
+    if (out_kind) *out_kind = kind;
+    return rec;
+}
+
 String8 Store_Get(Arena *arena, Repo *r, Hash id, ObjKind *out_kind) {
     ArenaTemp scratch = ScratchGet(&arena, 1);
-    String8 path = Store_ObjPath(scratch.arena, r, id);
-    String8 hex  = HashToHex(scratch.arena, id);
-    String8 data = {0};
-    if (!Pack_ReadRaw(arena, r, id, &data, ~(u64)0)) {
-        data = OS_FileRead(arena, path);
-        if (!data.size) {                       /* maybe packed by another process since we looked */
-            Pack_Reload(r);
-            Pack_ReadRaw(arena, r, id, &data, ~(u64)0);
-        }
+    String8 rec = read_record(scratch.arena, r, id);
+    ObjKind kind;
+    String8 payload;
+    if (!Store_DecodeRecord(arena, rec, &kind, &payload)) {
+        OS_DieF("missing or malformed object %.*s", Str8Expand(HashToHex(scratch.arena, id)));
     }
-    if (data.size < OBJ_HEADER || !MemMatch(data.str, OBJ_MAGIC, 3)) {
-        OS_DieF("missing or malformed object %.*s", Str8Expand(hex));
-    }
-    ObjKind kind    = (ObjKind)data.str[3];
-    String8 payload = Str8Skip(data, OBJ_HEADER);
+    if (!Store_RecordIsCompressed(rec)) payload = Str8Copy(arena, payload);   /* rec lives on scratch */
     if (!HashMatch(obj_id(kind, payload), id)) {
-        OS_DieF("object %.*s is corrupt (hash mismatch)", Str8Expand(hex));
+        OS_DieF("object %.*s is corrupt (hash mismatch)", Str8Expand(HashToHex(scratch.arena, id)));
     }
     ScratchRelease(scratch);
     if (out_kind) *out_kind = kind;
@@ -143,7 +263,8 @@ ObjKind Store_KindOf(Repo *r, Hash id) {
     if (!Pack_ReadRaw(scratch.arena, r, id, &head, OBJ_HEADER)) {
         head = OS_FileReadPrefix(scratch.arena, Store_ObjPath(scratch.arena, r, id), OBJ_HEADER);
     }
-    ObjKind k = head.size == OBJ_HEADER && MemMatch(head.str, OBJ_MAGIC, 3) ? (ObjKind)head.str[3] : (ObjKind)0;
+    b32 known = head.size == OBJ_HEADER && (MemMatch(head.str, OBJ_MAGIC, 3) || MemMatch(head.str, LZ_MAGIC, 3));
+    ObjKind k = known ? (ObjKind)head.str[3] : (ObjKind)0;
     ScratchRelease(scratch);
     return k;
 }

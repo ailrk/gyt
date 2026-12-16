@@ -754,6 +754,82 @@ PROP(merge3_examples) {
 }
 
 /* ------------------------------------------------------------------ */
+/* compression */
+
+/* text-like: words from a small vocabulary, with occasional runs and noise */
+internal String8 rand_compressible(Rng *rng, Arena *a, usize n) {
+    static char const *words[] = { "the ", "chunk ", "manifest ", "tree ", "commit ", "gyt ", "of ", "and ", "\n", "0123 ", "{ ", "} ", "int ", "return " };
+    u8 *p = (u8*)ArenaPushAligned(a, n + 1, 1);
+    usize i = 0;
+    while (i < n) {
+        u64 r = RngRange(rng, 0, 99);
+        if (r < 3) { usize run = Min(n - i, (usize)RngRange(rng, 1, 3000)); u8 b = (u8)RngNext(rng); for (usize k = 0; k < run; k++) p[i++] = b; }
+        else if (r < 6) { usize k = Min(n - i, (usize)RngRange(rng, 1, 40)); RngFill(rng, p + i, k); i += k; }
+        else { char const *w = words[RngRange(rng, 0, ArrayCount(words) - 1)]; for (usize k = 0; w[k] && i < n; k++) p[i++] = (u8)w[k]; }
+    }
+    return Str8(p, n);
+}
+
+internal String8 lz_roundtrip(PropCtx *ctx, String8 in, u32 level) {
+    usize cap = Lz_Bound(in.size);
+    u8 *z = (u8*)ArenaPushAligned(ctx->arena, cap, 1);
+    usize zn = Lz_Compress(ctx->arena, z, cap, in, level);
+    Check(zn > 0 && zn <= cap);
+    u8 *out = (u8*)ArenaPushAligned(ctx->arena, in.size + 1, 1);
+    Check(Lz_Decompress(out, in.size, Str8(z, zn)));
+    Check(MemMatch(out, in.str, in.size));
+    /* the exact size matters: one byte less or more is a failure */
+    if (in.size) Check(!Lz_Decompress(out, in.size - 1, Str8(z, zn)));
+    return Str8(z, zn);
+}
+
+PROP(lz_roundtrip_random) {
+    usize n = RngChance(ctx->rng, 10) ? 0 : RngRange(ctx->rng, 0, ctx->size * 3000);
+    String8 in = RngBytes(ctx->rng, ctx->arena, n);
+    String8 z = lz_roundtrip(ctx, in, (u32)RngRange(ctx->rng, 1, 3));
+    Check(z.size <= Lz_Bound(n));
+}
+
+PROP(lz_roundtrip_compressible) {
+    usize n = RngRange(ctx->rng, 0, ctx->size * 7000);             /* up to 700 KB: several blocks */
+    String8 in = rand_compressible(ctx->rng, ctx->arena, n);
+    String8 z = lz_roundtrip(ctx, in, (u32)RngRange(ctx->rng, 1, 3));
+    if (n > 20000) CheckF(z.size * 10 < n * 4, "ratio %.2f on text-like data", (f64)n / (f64)z.size);
+}
+
+PROP(lz_long_runs_and_overlaps) {
+    usize n = RngRange(ctx->rng, 1, ctx->size * 5000);
+    u8 *p = (u8*)ArenaPushAligned(ctx->arena, n, 1);
+    u32 period = (u32)RngRange(ctx->rng, 1, 9);                     /* matches overlapping their source */
+    for (usize i = 0; i < n; i++) p[i] = (u8)('a' + (i % period));
+    String8 z = lz_roundtrip(ctx, Str8(p, n), 2);
+    if (n > 10000) Check(z.size < n / 50);
+}
+
+/* anything at all may come off the network: the decoder must never read or
+ * write out of bounds (ASan watches), only say no */
+PROP(lz_decoder_survives_garbage) {
+    usize n = RngRange(ctx->rng, 0, ctx->size * 50);
+    String8 junk = RngBytes(ctx->rng, ctx->arena, RngRange(ctx->rng, 0, ctx->size * 50));
+    if (junk.size && RngChance(ctx->rng, 50)) junk.str[0] = (u8)(RngRange(ctx->rng, 0, 3) << 1 | RngRange(ctx->rng, 0, 1));
+    u8 *out = (u8*)ArenaPushAligned(ctx->arena, n + 1, 1);
+    Lz_Decompress(out, n, junk);
+}
+
+PROP(lz_decoder_survives_damage) {
+    String8 in = rand_compressible(ctx->rng, ctx->arena, RngRange(ctx->rng, 1, ctx->size * 2000));
+    usize cap = Lz_Bound(in.size);
+    u8 *z = (u8*)ArenaPushAligned(ctx->arena, cap, 1);
+    usize zn = Lz_Compress(ctx->arena, z, cap, in, 2);
+    Check(zn);
+    u32 flips = (u32)RngRange(ctx->rng, 1, 8);
+    for (u32 k = 0; k < flips; k++) z[RngRange(ctx->rng, 0, zn - 1)] ^= (u8)(1u << RngRange(ctx->rng, 0, 7));
+    usize cut = RngChance(ctx->rng, 30) ? RngRange(ctx->rng, 0, zn) : zn;
+    u8 *out = (u8*)ArenaPushAligned(ctx->arena, in.size + 1, 1);
+    Lz_Decompress(out, in.size, Str8(z, cut));                      /* true or false, but no crash */
+}
+
+/* ------------------------------------------------------------------ */
 /* binary diff */
 
 internal Repo *mem_repo(Arena *a) {
@@ -1091,6 +1167,11 @@ int main(void) {
         PROP_ENTRY(merge3_clean_merge_is_symmetric, 0),
         PROP_ENTRY(merge3_markers_balanced, 0),
         PROP_ENTRY(merge3_examples, 1),
+        PROP_ENTRY(lz_roundtrip_random, 0),
+        PROP_ENTRY(lz_roundtrip_compressible, 0),
+        PROP_ENTRY(lz_long_runs_and_overlaps, 0),
+        PROP_ENTRY(lz_decoder_survives_garbage, 0),
+        PROP_ENTRY(lz_decoder_survives_damage, 0),
         PROP_ENTRY(bindiff_reconstructs_new, 40),
         PROP_ENTRY(bindiff_single_insert_is_exact, 40),
         PROP_ENTRY(manifest_roundtrip, 0),

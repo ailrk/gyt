@@ -80,6 +80,16 @@ typedef void OS_ThreadFn(void *ctx);
 void    OS_ParallelRun(u32 count, OS_ThreadFn *fn, void *ctx);
 u32     OS_CoreCount(void);
 
+/* a mutex with a condition variable, for producer/consumer queues between
+ * the threads of OS_ParallelRun */
+typedef struct OS_Sync OS_Sync;
+OS_Sync *OS_SyncAlloc(void);
+void    OS_SyncFree(OS_Sync *s);
+void    OS_SyncLock(OS_Sync *s);
+void    OS_SyncUnlock(OS_Sync *s);
+void    OS_SyncWait(OS_Sync *s);       /* with the lock held: release, sleep until woken, relock */
+void    OS_SyncWakeAll(OS_Sync *s);
+
 /* CPU features for picking hardware backends (detection is OS-specific on ARM) */
 typedef enum {
     OS_Cpu_X86_SSE41,

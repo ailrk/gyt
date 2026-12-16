@@ -376,6 +376,21 @@ void OS_ParallelRun(u32 count, OS_ThreadFn *fn, void *ctx) {
     ScratchRelease(scratch);
 }
 
+struct OS_Sync { pthread_mutex_t m; pthread_cond_t c; };
+
+OS_Sync *OS_SyncAlloc(void) {
+    OS_Sync *s = (OS_Sync*)malloc(sizeof(OS_Sync));
+    if (!s) OS_Die(Str8Lit("out of memory"));
+    pthread_mutex_init(&s->m, 0);
+    pthread_cond_init(&s->c, 0);
+    return s;
+}
+void OS_SyncFree(OS_Sync *s)    { pthread_cond_destroy(&s->c); pthread_mutex_destroy(&s->m); free(s); }
+void OS_SyncLock(OS_Sync *s)    { pthread_mutex_lock(&s->m); }
+void OS_SyncUnlock(OS_Sync *s)  { pthread_mutex_unlock(&s->m); }
+void OS_SyncWait(OS_Sync *s)    { pthread_cond_wait(&s->c, &s->m); }
+void OS_SyncWakeAll(OS_Sync *s) { pthread_cond_broadcast(&s->c); }
+
 u32 OS_CoreCount(void) {
     cpu_set_t set;
     if (sched_getaffinity(0, sizeof(set), &set) == 0) {

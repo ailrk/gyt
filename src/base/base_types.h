@@ -43,6 +43,7 @@ typedef i32      b32;
 #define Unlikely(x)         __builtin_expect(!!(x),0)
 
 #define MemZero(p,n)        __builtin_memset((p),0,(n))
+#define MemSet(p,v,n)       __builtin_memset((p),(v),(n))
 #define MemCopy(d,s,n)      __builtin_memcpy((d),(s),(n))
 #define MemMove(d,s,n)      __builtin_memmove((d),(s),(n))
 #define MemMatch(a,b,n)     (__builtin_memcmp((a),(b),(n))==0)

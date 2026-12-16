@@ -254,9 +254,8 @@ internal void copy_worker(void *p) {
         u64 i = AtomicFetchAdd(&c->next, 1);
         if (i >= c->count) break;
         ArenaTemp t = ScratchGet(0, 0);
-        ObjKind kind;
-        String8 payload = Store_Get(t.arena, c->r, c->ids[i], &kind);   /* verifies the hash */
-        Pack_Put(c->r, c->ids[i], kind, payload);
+        String8 rec = Store_GetRecord(t.arena, c->r, c->ids[i], 0);   /* checked; copied as stored */
+        Pack_Put(c->r, c->ids[i], rec);
         ScratchRelease(t);
     }
 }

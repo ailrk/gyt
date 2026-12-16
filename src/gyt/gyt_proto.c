@@ -1,6 +1,7 @@
 #include "gyt.h"
 
 #include <stdio.h>   /* snprintf */
+#include <stdlib.h>  /* malloc: per-slot buffers shared between threads */
 
 #define PACK_ROLL MB(128)   /* receiving: seal the pack after this many bytes */
 
@@ -12,6 +13,10 @@
  *
  *   'M' text message      'I' object ids (n * 32 bytes)    'B' bitmap
  *   'O' object (kind byte, 32-byte id, payload)            'D' end of a sequence
+ *   'Z' 32-byte id + the object's stored record, compressed ("gyz"...):
+ *       sent as is, so neither side recompresses; only to a peer that
+ *       said "caps lz" (the server in its advertisement, the client in
+ *       its fetch request)
  *   'E' fatal error text (the peer prints "remote: ..." and stops)
  *
  * Transfer, for fetch (server sends) and push (client sends) alike:
@@ -396,37 +401,119 @@ u8 *Proto_RecvBitmap(Arena *arena, Conn *c, u64 count, u64 *nwant_out) {
     return want;
 }
 
-/* sender: the wanted objects, in offer order (chunks first, commits last) */
-TransferStats Proto_SendWanted(Conn *c, Repo *r, ObjList objs, u8 *want, u64 nwant, char const *label) {
-    TransferStats st = {0};
-    ArenaTemp t = ScratchGet(0, 0);
-    u64 t0 = OS_TimeNs();
-    for (u64 i = 0; i < objs.count; i++) {
-        if (!want[i]) continue;
-        ArenaTemp o = ArenaTempBegin(t.arena);
-        ObjKind kind;
-        String8 payload = Store_Get(t.arena, r, objs.v[i].id, &kind);
-        u8 hdr[33];
-        hdr[0] = (u8)kind;
-        MemCopy(hdr + 1, objs.v[i].id.b, 32);
-        Conn_Send(c, F_OBJ, Str8(hdr, 33), payload, Str8(0, 0));
-        st.objects++; st.bytes += payload.size;
-        ArenaTempEnd(o);
-        if ((st.objects & 255) == 0 && label) progress(label, st.objects, nwant, st.bytes, t0, b_false);
+/* sender: the wanted objects, in offer order (chunks first, commits last).
+ * Reading an object verifies its hash, which is the expensive part, so
+ * loader threads read ahead into a window of slots and one thread sends
+ * them in order. */
+typedef struct { u8 *buf; u64 cap, len; ObjKind kind; Hash id; b32 ready, z; } SendSlot;
+typedef struct {
+    Conn      *c;
+    Repo      *r;
+    ObjList    objs;
+    u64       *order;        /* indexes of the wanted objects */
+    u64        n;
+    SendSlot  *slots;
+    u64        window;
+    u64        next_load;    /* next order[] index a loader takes */
+    u64        sent;         /* how many have been sent */
+    u32        role;
+    OS_Sync   *sync;
+    TransferStats st;
+    char const *label;
+    u64        t0;
+    b32        lz;
+} SendCtx;
+
+internal void send_worker(void *p) {
+    SendCtx *x = (SendCtx*)p;
+    b32 sender = AtomicFetchAdd(&x->role, 1) == 0;
+    if (sender) {
+        for (u64 k = 0; k < x->n; k++) {
+            SendSlot *s = &x->slots[k % x->window];
+            OS_SyncLock(x->sync);
+            while (!s->ready) OS_SyncWait(x->sync);
+            OS_SyncUnlock(x->sync);
+            if (s->z) Conn_Send(x->c, F_ZOBJ, Str8(s->id.b, 32), Str8(s->buf, s->len), Str8(0, 0));
+            else {
+                u8 hdr[33];
+                hdr[0] = (u8)s->kind;
+                MemCopy(hdr + 1, s->id.b, 32);
+                Conn_Send(x->c, F_OBJ, Str8(hdr, 33), Str8(s->buf, s->len), Str8(0, 0));
+            }
+            x->st.objects++; x->st.bytes += s->len;
+            if ((x->st.objects & 255) == 0 && x->label) progress(x->label, x->st.objects, x->n, x->st.bytes, x->t0, b_false);
+            OS_SyncLock(x->sync);
+            s->ready = b_false;
+            x->sent = k + 1;
+            OS_SyncWakeAll(x->sync);
+            OS_SyncUnlock(x->sync);
+        }
+        return;
     }
-    Conn_SendDone(c);
-    Conn_Flush(c);
-    if (label && nwant) progress(label, st.objects, nwant, st.bytes, t0, b_true);
-    ScratchRelease(t);
-    return st;
+    for (;;) {
+        OS_SyncLock(x->sync);
+        u64 k = x->next_load;
+        if (k >= x->n) { OS_SyncUnlock(x->sync); return; }
+        x->next_load++;
+        while (k >= x->sent + x->window) OS_SyncWait(x->sync);   /* its slot is still being sent */
+        OS_SyncUnlock(x->sync);
+        ArenaTemp t = ScratchGet(0, 0);
+        ObjRef *o = &x->objs.v[x->order[k]];
+        ObjKind kind;
+        String8 payload;
+        b32 z = b_false;
+        if (x->lz) {                                    /* a compressed record goes as stored */
+            String8 rec = Store_GetRecord(t.arena, x->r, o->id, &kind);
+            z = Store_RecordIsCompressed(rec);
+            if (z) payload = rec;
+            else if (!Store_DecodeRecord(t.arena, rec, &kind, &payload)) OS_Die(Str8Lit("internal: record changed"));
+        } else {
+            payload = Store_Get(t.arena, x->r, o->id, &kind);
+        }
+        SendSlot *s = &x->slots[k % x->window];
+        if (s->cap < payload.size) {
+            free(s->buf);
+            s->cap = Max(payload.size, (u64)KB(256));
+            s->buf = (u8*)malloc(s->cap);
+            if (!s->buf) OS_Die(Str8Lit("out of memory"));
+        }
+        MemCopy(s->buf, payload.str, payload.size);
+        s->len = payload.size; s->kind = kind; s->id = o->id; s->z = z;
+        ScratchRelease(t);
+        OS_SyncLock(x->sync);
+        s->ready = b_true;
+        OS_SyncWakeAll(x->sync);
+        OS_SyncUnlock(x->sync);
+    }
 }
 
-TransferStats Proto_SendObjects(Conn *c, Repo *r, ObjList objs, char const *label) {
+TransferStats Proto_SendWanted(Conn *c, Repo *r, ObjList objs, u8 *want, u64 nwant, b32 lz, char const *label) {
+    ArenaTemp t = ScratchGet(0, 0);
+    SendCtx x = {0};
+    x.c = c; x.r = r; x.objs = objs; x.label = label; x.t0 = OS_TimeNs(); x.lz = lz;
+    x.order = PushArrayNoZero(t.arena, u64, nwant + 1);
+    for (u64 i = 0; i < objs.count; i++) if (want[i]) x.order[x.n++] = i;
+    u32 threads = (u32)Clamp(1, (u64)r->threads, 64);
+    x.window = (u64)threads * 8;
+    x.slots = PushArray(t.arena, SendSlot, x.window);
+    x.sync = OS_SyncAlloc();
+    /* at least one loader besides the sender */
+    if (x.n) OS_ParallelRun(Max(2u, threads + 1), send_worker, &x);
+    OS_SyncFree(x.sync);
+    for (u64 i = 0; i < x.window; i++) free(x.slots[i].buf);
+    Conn_SendDone(c);
+    Conn_Flush(c);
+    if (label && nwant) progress(label, x.st.objects, nwant, x.st.bytes, x.t0, b_true);
+    ScratchRelease(t);
+    return x.st;
+}
+
+TransferStats Proto_SendObjects(Conn *c, Repo *r, ObjList objs, b32 lz, char const *label) {
     ArenaTemp t = ScratchGet(0, 0);
     Proto_SendOffer(c, objs);
     u64 nwant = 0;
     u8 *want = Proto_RecvBitmap(t.arena, c, objs.count, &nwant);
-    TransferStats st = Proto_SendWanted(c, r, objs, want, nwant, label);
+    TransferStats st = Proto_SendWanted(c, r, objs, want, nwant, lz, label);
     ScratchRelease(t);
     return st;
 }
@@ -471,38 +558,151 @@ void Proto_SendBitmap(Conn *c, u8 *bits, u64 count) {
     Conn_Flush(c);
 }
 
-/* receiver: objects until 'D', each verified by hash. A big transfer goes
- * into packs, sealed every PACK_ROLL bytes so an interrupted one keeps most
- * of its work (only what's sealed survives; fetch picks up the rest). */
-TransferStats Proto_RecvStream(Conn *c, Repo *r, u64 nwant, char const *label) {
-    TransferStats st = {0};
-    ArenaTemp t = ScratchGet(0, 0);
-    u64 t0 = OS_TimeNs();
-    b32 packing = Pack_Wanted(r, nwant) && Pack_Begin(r);
-    u64 since_seal = 0;
-    for (;;) {
-        ArenaTemp o = ArenaTempBegin(t.arena);
-        Frame f = Conn_Recv(t.arena, c);
-        if (f.type == F_DONE) { ArenaTempEnd(o); break; }
-        if (packing && since_seal >= PACK_ROLL) { Pack_End(r); packing = Pack_Begin(r); since_seal = 0; }
-        if (f.type != F_OBJ || f.payload.size < 33) OS_Die(Str8Lit("protocol error: expected an object"));
-        ObjKind kind = (ObjKind)f.payload.str[0];
+/* receiver: objects until 'D', each verified by hash. One thread reads
+ * frames off the connection into a ring of buffers; the others verify and
+ * store them (Store_Put, and the open pack, are safe from many threads).
+ * A big transfer goes into packs, sealed every PACK_ROLL bytes so an
+ * interrupted one keeps most of its work (only what's sealed survives;
+ * fetch picks up the rest); sealing waits for the workers to drain. */
+typedef struct { u8 *buf; u64 cap, len; u8 type; } RecvSlot;
+typedef struct {
+    Conn      *c;
+    Repo      *r;
+    RecvSlot  *slots;
+    u32       *free_q, *ready_q;     /* stacks of slot numbers */
+    u32        nfree, nready, nslots;
+    u32        busy;                 /* slots being stored right now */
+    b32        done;
+    u32        role;
+    OS_Sync   *sync;
+    TransferStats st;
+    u64        nwant, t0;
+    char const *label;
+    b32        packing;
+} RecvCtx;
+
+internal void recv_store(RecvCtx *x, RecvSlot *s) {
+    if (s->len < 33) OS_Die(Str8Lit("protocol error: expected an object"));
+    if (s->type == F_ZOBJ) {                            /* a stored record: decoded to check it, kept as is */
+        Hash claimed;
+        MemCopy(claimed.b, s->buf, 32);
+        String8 rec = Str8(s->buf + 32, s->len - 32);
+        if (!Store_RecordIsCompressed(rec)) OS_Die(Str8Lit("protocol error: bad compressed object"));
+        ObjKind kind = (ObjKind)rec.str[3];
         if (kind != Obj_Chunk && kind != Obj_Node && kind != Obj_Manifest && kind != Obj_Tree && kind != Obj_Commit) {
             OS_Die(Str8Lit("protocol error: unknown object kind"));
         }
-        Hash claimed;
-        MemCopy(claimed.b, f.payload.str + 1, 32);
-        Hash id = Store_Put(r, kind, Str8Skip(f.payload, 33));
+        Hash id = Store_PutRecord(x->r, rec);
         if (!HashMatch(id, claimed)) OS_Die(Str8Lit("received a corrupt object (hash mismatch)"));
-        st.objects++; st.bytes += f.payload.size - 33;
-        since_seal += f.payload.size;
-        ArenaTempEnd(o);
-        if ((st.objects & 255) == 0 && label) progress(label, st.objects, nwant, st.bytes, t0, b_false);
+        return;
     }
-    if (packing) Pack_End(r);
-    if (label && nwant) progress(label, st.objects, nwant, st.bytes, t0, b_true);
+    ObjKind kind = (ObjKind)s->buf[0];
+    if (kind != Obj_Chunk && kind != Obj_Node && kind != Obj_Manifest && kind != Obj_Tree && kind != Obj_Commit) {
+        OS_Die(Str8Lit("protocol error: unknown object kind"));
+    }
+    Hash claimed;
+    MemCopy(claimed.b, s->buf + 1, 32);
+    Hash id = Store_Put(x->r, kind, Str8(s->buf + 33, s->len - 33));
+    if (!HashMatch(id, claimed)) OS_Die(Str8Lit("received a corrupt object (hash mismatch)"));
+}
+
+internal void recv_worker(void *p) {
+    RecvCtx *x = (RecvCtx*)p;
+    b32 reader = AtomicFetchAdd(&x->role, 1) == 0;
+    if (!reader) {
+        for (;;) {
+            OS_SyncLock(x->sync);
+            while (!x->nready && !x->done) OS_SyncWait(x->sync);
+            if (!x->nready) { OS_SyncUnlock(x->sync); return; }
+            u32 k = x->ready_q[--x->nready];
+            x->busy++;
+            OS_SyncUnlock(x->sync);
+            recv_store(x, &x->slots[k]);
+            OS_SyncLock(x->sync);
+            x->busy--;
+            x->free_q[x->nfree++] = k;
+            OS_SyncWakeAll(x->sync);
+            OS_SyncUnlock(x->sync);
+        }
+    }
+    u64 since_seal = 0;
+    for (;;) {
+        if (x->packing && since_seal >= PACK_ROLL) {
+            OS_SyncLock(x->sync);
+            while (x->nready || x->busy) OS_SyncWait(x->sync);
+            Pack_End(x->r);
+            x->packing = Pack_Begin(x->r);
+            OS_SyncUnlock(x->sync);
+            since_seal = 0;
+        }
+        OS_SyncLock(x->sync);
+        while (!x->nfree) OS_SyncWait(x->sync);
+        u32 k = x->free_q[--x->nfree];
+        OS_SyncUnlock(x->sync);
+        RecvSlot *s = &x->slots[k];
+        u8 h[5];
+        conn_read(x->c, h, 5);
+        u32 len = (u32)h[1] | (u32)h[2] << 8 | (u32)h[3] << 16 | (u32)h[4] << 24;
+        if (len > FRAME_MAX) OS_Die(Str8Lit("protocol error: frame too large"));
+        if (s->cap < len) {
+            free(s->buf);
+            s->cap = Max((u64)len, (u64)KB(256));
+            s->buf = (u8*)malloc(s->cap);
+            if (!s->buf) OS_Die(Str8Lit("out of memory"));
+        }
+        conn_read(x->c, s->buf, len);
+        s->len = len;
+        s->type = h[0];
+        if (h[0] == F_ERR) OS_DieF("remote: %.*s", (int)len, (char*)s->buf);
+        b32 last = h[0] == F_DONE;
+        if (!last && h[0] != F_OBJ && h[0] != F_ZOBJ) OS_Die(Str8Lit("protocol error: expected an object"));
+        OS_SyncLock(x->sync);
+        if (last) { x->free_q[x->nfree++] = k; x->done = b_true; }
+        else {
+            x->ready_q[x->nready++] = k;
+            x->st.objects++; x->st.bytes += len - Min(len, 33u);
+        }
+        OS_SyncWakeAll(x->sync);
+        OS_SyncUnlock(x->sync);
+        if (last) break;
+        since_seal += len;
+        if ((x->st.objects & 255) == 0 && x->label) progress(x->label, x->st.objects, x->nwant, x->st.bytes, x->t0, b_false);
+    }
+    /* the reader helps store what's left */
+    for (;;) {
+        OS_SyncLock(x->sync);
+        if (!x->nready) { while (x->busy) OS_SyncWait(x->sync); OS_SyncUnlock(x->sync); return; }
+        u32 k = x->ready_q[--x->nready];
+        x->busy++;
+        OS_SyncUnlock(x->sync);
+        recv_store(x, &x->slots[k]);
+        OS_SyncLock(x->sync);
+        x->busy--;
+        x->free_q[x->nfree++] = k;
+        OS_SyncWakeAll(x->sync);
+        OS_SyncUnlock(x->sync);
+    }
+}
+
+TransferStats Proto_RecvStream(Conn *c, Repo *r, u64 nwant, char const *label) {
+    ArenaTemp t = ScratchGet(0, 0);
+    RecvCtx x = {0};
+    x.c = c; x.r = r; x.nwant = nwant; x.label = label; x.t0 = OS_TimeNs();
+    u32 threads = (u32)Clamp(1, (u64)r->io_threads, 64);
+    x.nslots = threads * 8;
+    x.slots = PushArray(t.arena, RecvSlot, x.nslots);
+    x.free_q = PushArrayNoZero(t.arena, u32, x.nslots);
+    x.ready_q = PushArrayNoZero(t.arena, u32, x.nslots);
+    for (u32 i = 0; i < x.nslots; i++) x.free_q[x.nfree++] = i;
+    x.sync = OS_SyncAlloc();
+    x.packing = Pack_Wanted(r, nwant) && Pack_Begin(r);
+    OS_ParallelRun(Max(2u, threads + 1), recv_worker, &x);
+    if (x.packing) Pack_End(r);
+    OS_SyncFree(x.sync);
+    for (u32 i = 0; i < x.nslots; i++) free(x.slots[i].buf);
+    if (label && nwant) progress(label, x.st.objects, nwant, x.st.bytes, x.t0, b_true);
     ScratchRelease(t);
-    return st;
+    return x.st;
 }
 
 TransferStats Proto_RecvObjects(Conn *c, Repo *r, char const *label) {
@@ -520,7 +720,7 @@ TransferStats Proto_RecvObjects(Conn *c, Repo *r, char const *label) {
 
 String8 Proto_Advertise(Arena *arena, Repo *r) {
     String8List l = {0};
-    Str8ListPush(arena, &l, Str8Lit("gyt-protocol 1\n"));
+    Str8ListPush(arena, &l, Str8Lit("gyt-protocol 1\ncaps lz\n"));
     Head h = Repo_Head(r);
     if (!h.detached) Str8ListPushF(arena, &l, "symref HEAD refs/heads/%.*s\n", Str8Expand(h.branch));
     else Str8ListPushF(arena, &l, "%.*s HEAD\n", Str8Expand(HashToHex(arena, h.commit)));
@@ -547,6 +747,7 @@ RefAd Proto_ParseAdvert(Arena *arena, String8 text) {
     while (text.size) {
         String8 line = Str8Eat(&text, '\n');
         if (Str8HasPrefix(line, Str8Lit("symref HEAD "))) { ad.head_target = Str8Copy(arena, Str8Skip(line, 12)); continue; }
+        if (Str8HasPrefix(line, Str8Lit("caps "))) { ad.caps_lz |= Str8FindSubstr(line, Str8Lit(" lz")) != STR8_NOT_FOUND; continue; }
         String8 hex = Str8Eat(&line, ' ');
         Hash id;
         if (!HashFromHex(hex, &id)) continue;

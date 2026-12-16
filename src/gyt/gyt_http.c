@@ -251,7 +251,7 @@ TransferStats Http_Fetch(Arena *arena, Repo *r, String8 url, String8 fetch_msg, 
     return st;
 }
 
-String8 Http_Push(Arena *arena, Repo *r, String8 url, String8 updates, ObjList objs, char const *label) {
+String8 Http_Push(Arena *arena, Repo *r, String8 url, String8 updates, ObjList objs, b32 lz, char const *label) {
     HttpUrl u = http_url(arena, url);
     HttpCall h = http_start(arena, &u, "push-check", b_true);
     Proto_SendOffer(h.c, objs);
@@ -261,7 +261,7 @@ String8 Http_Push(Arena *arena, Repo *r, String8 url, String8 updates, ObjList o
     http_finish(&h);
     h = http_start(arena, &u, "push", b_true);
     Conn_SendMsg(h.c, Str8F(arena, "push\nobjects %llu\n%.*s", (unsigned long long)nwant, Str8Expand(updates)));
-    Proto_SendWanted(h.c, r, objs, want, nwant, label);
+    Proto_SendWanted(h.c, r, objs, want, nwant, lz, label);
     http_response(arena, &h);
     Frame f = Conn_Expect(arena, h.c, F_MSG);
     http_finish(&h);

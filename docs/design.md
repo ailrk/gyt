@@ -121,6 +121,47 @@ Rules the store follows:
 - **Fan-out directories.** The 256 directories `00`..`ff` are created at
   `init`, so storing an object never needs a `mkdir`.
 
+#### 3.1.0 Records and compression
+
+What is stored for an object (a loose file, or an entry in a pack) is a
+record:
+
+```
+"gy1" kind payload                    stored as is
+"gyz" kind u32le(size) lz-stream      compressed
+```
+
+The id is always the hash of the uncompressed `kind || payload`, so
+compression changes nothing about identity or deduplication, and both kinds
+of record can sit side by side in one repository. New objects are
+compressed unless that doesn't pay: an object whose byte entropy (sampled,
+order 0) is above 7.5 bits is stored as is without trying (compressed
+media, random data: the common case for big files, at no cost), and a
+compressed record is kept only if it is at least 5% smaller.
+`core.compression` (or `GYT_COMPRESS`) sets the level, 1 to 3, 0 for off;
+1 is the default, since 2 and 3 gain about 1%.
+
+The codec is gyt's own (`src/base/base_lz.c`, no library), in the deflate
+family: LZ77 matches from hash chains with one step of lazy matching
+(window 16 MiB, matches from 4 bytes), then two canonical Huffman codes
+(literals and lengths; distances) of at most 15 bits, per block of 256 KiB;
+a block that doesn't shrink is stored. Large values are a code plus extra
+bits, two codes per power of two. The decoder checks everything and simply
+fails on a malformed stream, since compressed records also arrive from the
+network; the property tests feed it random bytes, flipped bits and
+truncated streams under AddressSanitizer.
+
+Measured on one aarch64 core: on source code and documentation in
+64 KiB chunks it compresses 3.3-3.5x, against 3.5x for gzip -6 on the same
+chunks, at about 110 MB/s, and decompresses at about 400 MB/s. A mixed
+389 MB sample (129 MB of Python source, 61 MB of documentation, 200 MB of
+random data) stores in 247 MB instead of 380 MB; `add` takes 0.56 s
+instead of 0.42 s.
+
+An older gyt can't read compressed records; with `core.compression=0` new
+objects stay readable by it. Over the network nothing changes for older
+peers (7.2).
+
 #### 3.1.1 Packs
 
 Creating a file per object is the slow part of storing a lot of data: a
@@ -740,6 +781,14 @@ u8 type | u32 length (little endian) | payload
 | `O` | object: kind byte, 32-byte id, payload |
 | `D` | end of a sequence |
 | `E` | fatal error; the peer prints `remote: ...` and stops |
+| `Z` | object as stored: 32-byte id, then its compressed record |
+
+`Z` frames carry a compressed record exactly as it is stored, so neither
+side decompresses and recompresses it (the receiver decodes it once, to
+check the hash) and fewer bytes travel. They go only to a peer that said it
+takes them: the server's advertisement has a `caps lz` line, and a client's
+fetch request does too. Peers that don't know `caps lz` ignore the line
+and get plain `O` frames, so old and new versions work together.
 
 The server first sends its refs (and where HEAD points). The client then
 sends `fetch` or `push`.
@@ -769,6 +818,14 @@ to a 50 MB file sends one chunk and a few KB of metadata.
 The receiver reads the whole offer before it answers. Both sides write
 large amounts here, and answering early could fill both pipes and deadlock
 on very large repositories.
+
+Both ends work on all cores. Reading an object to send verifies its hash,
+so loader threads read ahead into a window of slots while one thread sends
+them in order; the receiver has one thread reading frames into a ring of
+buffers and the others verifying and storing them (into the pack being
+written, which is thread-safe; sealing a pack every 128 MB waits for the
+workers to drain). Cloning 600 MB on one machine went from 610-870 MB/s to
+about 1.2 GB/s, and pushing it to an empty server from 1.6 s to 0.6 s.
 
 ### 7.4 Ordering and resuming
 
@@ -918,7 +975,7 @@ on btrfs, and restoring them from 1.1 s to about 0.6 s.
 ### 9.1 Layers
 
 ```
-src/base/   types, arenas, strings, SHA-256 backends, chunkers, Myers diff, 3-way merge
+src/base/   types, arenas, strings, SHA-256 backends, chunkers, Myers diff, 3-way merge, LZ codec
 src/os/     everything that touches the operating system
 src/gyt/    the version control system
 src/main.c  global options, option bundling, dispatch
@@ -1025,13 +1082,12 @@ comparison.
 
 What is missing, roughly in order:
 
-1. **Parallel object receive** (clone runs at about 500-700 MB/s on one
-   core today).
-2. **Compression** and a delta layer (store XOR deltas against a base), for data that
-   deduplicates poorly.
-3. **Chunking:** a rule for long zero runs (FastCDC's weak spot, see the
+1. **A delta layer** (store XOR deltas against a similar chunk), for data
+   that deduplicates poorly, and compression across objects (today each
+   object is compressed on its own).
+2. **Chunking:** a rule for long zero runs (FastCDC's weak spot, see the
    benchmark), and format-aware chunkers as plugins (tensor boundaries in
    model files, entries in archives).
-4. **Interactive rebase, annotated tags.**
-5. **Windows** (`os_win32.c`), `fsck`, and the CRDT
+3. **Interactive rebase, annotated tags.**
+4. **Windows** (`os_win32.c`), `fsck`, and the CRDT
    mode (syncing application state between peers, local-first style).

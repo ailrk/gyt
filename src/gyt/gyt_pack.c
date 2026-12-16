@@ -10,7 +10,7 @@
  *
  *   objects/pack/pack-<hex>.pack   "gypack1\n", then objects back to back,
  *                                  each exactly the bytes of a loose object
- *                                  ("gy1" kind payload)
+ *                                  (a record: "gy1"/"gyz", see gyt_store)
  *   objects/pack/pack-<hex>.idx    "gyidx1\n\0", u64 count, u32 fanout[256]
  *                                  (cumulative counts by first id byte),
  *                                  then count x { id[32], u64 offset, u64 length }
@@ -282,21 +282,17 @@ b32 Pack_Begin(Repo *r) {
     return b_true;
 }
 
-i32 Pack_Put(Repo *r, Hash id, ObjKind kind, String8 payload) {
+i32 Pack_Put(Repo *r, Hash id, String8 rec) {
     PackWriter *w = r->packs.w;
     if (!w) return -1;
-    u64 len = 4 + payload.size;
     spin_lock(&r->packs.lock);
     if (wtable_find(w, id)) { spin_unlock(&r->packs.lock); return 0; }
     WEntry *e = wtable_add(w, id);
     e->offset = w->end;
-    e->len    = len;
-    w->end   += len;
+    e->len    = rec.size;
+    w->end   += rec.size;
     spin_unlock(&r->packs.lock);
-    u8 header[4] = { 'g', 'y', '1', (u8)kind };
-    if (!OS_FileWriteAt(w->fd, Str8(header, 4), e->offset) || !OS_FileWriteAt(w->fd, payload, e->offset + 4)) {
-        OS_DieF("cannot write %.*s", Str8Expand(w->tmp_path));
-    }
+    if (!OS_FileWriteAt(w->fd, rec, e->offset)) OS_DieF("cannot write %.*s", Str8Expand(w->tmp_path));
     __atomic_store_n(&e->ready, 1, __ATOMIC_RELEASE);
     return 1;
 }

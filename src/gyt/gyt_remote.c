@@ -203,7 +203,7 @@ internal Link do_fetch(Arena *arena, Repo *r, RemoteSpec rs, b32 keep_open, b32 
     HashList haves = local_tips(arena, r);
     if (nw) {
         String8List msg = {0};
-        Str8ListPush(arena, &msg, Str8Lit("fetch\n"));
+        Str8ListPush(arena, &msg, Str8Lit("fetch\ncaps lz\n"));
         for (u64 i = 0; i < nw; i++) Str8ListPushF(arena, &msg, "want %.*s\n", Str8Expand(HashToHex(arena, wants[i])));
         for (u64 i = 0; i < haves.count; i++) Str8ListPushF(arena, &msg, "have %.*s\n", Str8Expand(HashToHex(arena, haves.v[i])));
         if (l.http) Http_Fetch(arena, r, l.url, Str8ListJoin(arena, &msg, Str8Lit("")), progress ? "Receiving objects" : 0);
@@ -516,10 +516,10 @@ i32 Cmd_Push(Arena *arena, String8 *args, u32 count) {
         String8 status;
         if (l.http) {
             String8 updates = Str8Skip(Str8ListJoin(arena, &msg, Str8Lit("")), 5);    /* without "push\n" */
-            status = Http_Push(arena, r, l.url, updates, objs, quiet ? 0 : "Writing objects");
+            status = Http_Push(arena, r, l.url, updates, objs, l.ad.caps_lz, quiet ? 0 : "Writing objects");
         } else {
             Conn_SendMsg(l.c, Str8ListJoin(arena, &msg, Str8Lit("")));
-            Proto_SendObjects(l.c, r, objs, quiet ? 0 : "Writing objects");
+            Proto_SendObjects(l.c, r, objs, l.ad.caps_lz, quiet ? 0 : "Writing objects");
             status = Conn_Expect(arena, l.c, F_MSG).payload;
         }
         for (String8 rest = status; rest.size;) Str8ListPush(arena, &remote_status, Str8Eat(&rest, '\n'));

@@ -351,6 +351,28 @@ gyt rebase master >/dev/null 2>&1 || true; gyt rebase --skip >/dev/null 2>&1 || 
 [ "$(gyt log --oneline | sed 's/^[0-9a-f]* //' | head -2 | tr '\n' ' ')" = "keep m11 " ] && grep -q ELEVEN-m a && [ -f keep.txt ] && [ "$(gyt branch --show-current)" = sk ] || fail "rebase --skip drops the commit"
 ok "rebase"
 
+# --- compression: text is stored compressed, random data as is, both read back
+cd "$T" && rm -rf cz && mkdir cz && cd cz && gyt init -q
+i=0; while [ $i -lt 3000 ]; do echo "line $i of a fairly repetitive text file"; i=$((i + 1)); done > text.txt
+head -c 200000 /dev/urandom > noise.bin
+gyt add text.txt noise.bin && gyt commit -qm cz
+obj_of() { gyt cat-file -p HEAD^{tree} 2>/dev/null | awk -v f="$1" '$5 == f { print $2 }'; }
+tree=$(gyt cat-file -p HEAD | sed -n 's/^tree //p')
+m=$(gyt cat-file -p "$tree" | awk '$5 == "text.txt" { print $2 }')
+c=$(gyt cat-file -p "$m" | awk 'NR > 5 { print $1; exit }')
+f=".gyt/objects/$(echo "$c" | cut -c1-2)/$(echo "$c" | cut -c3-)"
+[ "$(head -c 3 "$f")" = gyz ] || fail "text is stored compressed"
+[ "$(wc -c < "$f")" -lt 30000 ] || fail "compressed text is small"
+m2=$(gyt cat-file -p "$tree" | awk '$5 == "noise.bin" { print $2 }')
+c2=$(gyt cat-file -p "$m2" | awk 'NR > 5 { print $1; exit }')
+[ "$(head -c 3 ".gyt/objects/$(echo "$c2" | cut -c1-2)/$(echo "$c2" | cut -c3-)")" = gy1 ] || fail "random data is stored as is"
+sum=$(sum_tree); rm text.txt noise.bin && gyt restore . && [ "$(sum_tree)" = "$sum" ] || fail "compressed objects read back"
+echo more >> text.txt && GYT_COMPRESS=0 gyt commit -qam raw
+[ -z "$(gyt status --short)" ] && gyt show --stat HEAD | grep -q "text.txt" || fail "GYT_COMPRESS=0 mixes with compressed objects"
+chmod u+w "$f" && printf 'X' | dd of="$f" bs=1 seek=20 conv=notrunc 2>/dev/null
+if gyt cat-file -p "$c" >/dev/null 2>&1; then fail "a damaged compressed object is caught"; fi
+ok "compression"
+
 # --- corruption is detected
 obj=$(find .gyt/objects -type f ! -path '*/pack/*' | head -n 1)
 chmod u+w "$obj"

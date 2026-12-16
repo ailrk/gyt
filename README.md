@@ -57,6 +57,8 @@ What is different:
   was, how many bytes changed, where, and a small graph of the file.
 - `.gitattributes` can pick how files are chunked:
   `*.sqlite gyt-chunk-size=16k`.
+- Objects are compressed (gyt's own deflate-class codec, no library);
+  data that is already compressed is detected and stored as is at no cost.
 - Renames are detected by similarity, like git; big files are compared by
   their chunks without being read, and merges follow renames.
 - `merge` merges text files line by line like git, with conflict markers
@@ -114,7 +116,7 @@ On a 12-core Ryzen 5900X:
 | commit after a 5-byte edit to it | 0.12 s, stores 90 KB |
 | status, 10,000 files, nothing changed | 32 ms |
 | diff two versions of a 1 GB file | 56 ms |
-| clone 256 MB on the same machine | 400-580 MB/s |
+| clone on the same machine (all cores) | about 1.2 GB/s |
 
 Hashing uses SHA-256 CPU instructions when present (x86 and ARM), chunking
 runs on all cores, and the program adapts its thread count and batch sizes

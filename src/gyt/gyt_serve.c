@@ -100,9 +100,11 @@ typedef enum { Fetch_Stream, Fetch_Offer, Fetch_Wanted } FetchStep;
 internal void serve_fetch(Arena *arena, Repo *r, Conn *c, String8 msg, FetchStep step) {
     u64 cap = msg.size / 70 + 2, nw = 0, nh = 0;
     Hash *wants = PushArrayNoZero(arena, Hash, cap), *haves = PushArrayNoZero(arena, Hash, cap);
+    b32 lz = b_false;
     for (String8 rest = msg; rest.size;) {
         String8 line = Str8Eat(&rest, '\n');
         Hash id;
+        if (Str8Match(line, Str8Lit("caps lz"))) { lz = b_true; continue; }
         if (Str8HasPrefix(line, Str8Lit("want ")) && HashFromHex(Str8Skip(line, 5), &id)) {
             if (!Store_Exists(r, id)) { Conn_SendError(c, Str8Lit("want of an object the server doesn't have")); OS_Exit(1); }
             wants[nw++] = id;
@@ -111,12 +113,12 @@ internal void serve_fetch(Arena *arena, Repo *r, Conn *c, String8 msg, FetchStep
         }
     }
     ObjList objs = Proto_Needed(arena, r, wants, nw, haves, nh);
-    if (step == Fetch_Stream) Proto_SendObjects(c, r, objs, 0);
+    if (step == Fetch_Stream) Proto_SendObjects(c, r, objs, lz, 0);
     else if (step == Fetch_Offer) { Proto_SendOffer(c, objs); Conn_Flush(c); }
     else {
         u64 nwant = 0;
         u8 *want = Proto_RecvBitmap(arena, c, objs.count, &nwant);
-        Proto_SendWanted(c, r, objs, want, nwant, 0);
+        Proto_SendWanted(c, r, objs, want, nwant, lz, 0);
     }
 }
 

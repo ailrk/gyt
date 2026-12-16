@@ -8,6 +8,7 @@
 #include "../base/base_cdc.h"
 #include "../base/base_diff.h"
 #include "../base/base_merge.h"
+#include "../base/base_lz.h"
 #include "../os/os.h"
 
 /*
@@ -196,6 +197,7 @@ typedef struct {
 
     b32        dry_store;     /* Store_Put computes ids but writes nothing (hash-object) */
     i32        pack_mode;     /* GYT_PACK: -1 never, 0 by size, 1 always */
+    u32        compress;      /* level for new objects, 0 = off (core.compression, GYT_COMPRESS) */
     PackState  packs;
     String8    reflog_msg;    /* why refs are moving, for the reflog (Repo_SetReflogMsg) */
     b32        no_stat_cache; /* GYT_NO_CACHE: re-hash tracked files instead of trusting stat info */
@@ -226,6 +228,12 @@ b32      Store_Exists(Repo *r, Hash id);
 String8  Store_ObjPath(Arena *arena, Repo *r, Hash id);
 Hash     Store_ChunkId(String8 data);                            /* id a chunk with these bytes has */
 ObjKind  Store_KindOf(Repo *r, Hash id);                         /* 0 if missing */
+/* records: an object as stored ("gy1" kind payload, or "gyz" compressed) */
+String8  Store_EncodeRecord(Arena *arena, Repo *r, ObjKind kind, String8 payload);   /* compressed if worth it */
+b32      Store_DecodeRecord(Arena *arena, String8 rec, ObjKind *kind, String8 *payload);
+b32      Store_RecordIsCompressed(String8 rec);
+String8  Store_GetRecord(Arena *arena, Repo *r, Hash id, ObjKind *kind);   /* checked, as stored */
+Hash     Store_PutRecord(Repo *r, String8 rec);              /* checked, stored as is; zero id if malformed */
 u64      Store_FindPrefix(Arena *arena, Repo *r, String8 hex, Hash **out);  /* loose and packed ids starting with hex */
 
 /* packs (gyt_pack.c). An operation that writes many objects brackets its
@@ -237,7 +245,7 @@ b32       Pack_Wanted(Repo *r, u64 objects);    /* by GYT_PACK and size */
 b32       Pack_Begin(Repo *r);                  /* false if one is already open */
 String8   Pack_End(Repo *r);                    /* seal it, make it visible; its name ("pack-<hex>"), empty if nothing was written */
 b32       Pack_Has(Repo *r, Hash id);           /* sealed packs and the open one */
-i32       Pack_Put(Repo *r, Hash id, ObjKind kind, String8 payload);  /* 1 written, 0 already there, -1 no open pack */
+i32       Pack_Put(Repo *r, Hash id, String8 record);  /* 1 written, 0 already there, -1 no open pack */
 b32       Pack_ReadRaw(Arena *arena, Repo *r, Hash id, String8 *out, u64 max); /* "gy1"+kind+payload, first `max` bytes */
 void      Pack_Reload(Repo *r);                 /* pick up packs other processes sealed */
 u64       Pack_FindPrefix(Arena *arena, Repo *r, String8 hex, Hash **out);
@@ -398,7 +406,7 @@ String8 *FileList_UnionPaths(Arena *arena, FileList a, FileList b, FileList c, u
 /* ------------------------------------------------------------------ */
 /* wire protocol (gyt_proto.c) */
 
-enum { F_MSG = 'M', F_IDS = 'I', F_BITS = 'B', F_OBJ = 'O', F_DONE = 'D', F_ERR = 'E' };
+enum { F_MSG = 'M', F_IDS = 'I', F_BITS = 'B', F_OBJ = 'O', F_ZOBJ = 'Z', F_DONE = 'D', F_ERR = 'E' };
 typedef struct { u8 type; String8 payload; } Frame;
 /* how much of the incoming bytes form the stream: everything until EOF
  * (pipes, sockets, a close-delimited HTTP body), a length, or HTTP chunks */
@@ -436,13 +444,14 @@ typedef struct { u64 objects, bytes; } TransferStats;
 ObjList Proto_Needed(Arena *arena, Repo *r, Hash *tips, u64 ntips, Hash *haves, u64 nhaves);
 /* everything reachable from tips is present (haves: known-complete commits) */
 b32     Proto_Connected(Repo *r, Hash *tips, u64 ntips, Hash *haves, u64 nhaves);
-TransferStats Proto_SendObjects(Conn *c, Repo *r, ObjList objs, char const *progress_label);
+/* lz: the receiver takes compressed records ('Z' frames), as it said with "caps lz" */
+TransferStats Proto_SendObjects(Conn *c, Repo *r, ObjList objs, b32 lz, char const *progress_label);
 TransferStats Proto_RecvObjects(Conn *c, Repo *r, char const *progress_label);
 /* the same three steps one at a time, for transports without a two-way
  * stream (HTTP: each step is its own request) */
 void          Proto_SendOffer(Conn *c, ObjList objs);                                       /* I... D */
 u8           *Proto_RecvBitmap(Arena *arena, Conn *c, u64 count, u64 *nwant);              /* B... D, a byte per object */
-TransferStats Proto_SendWanted(Conn *c, Repo *r, ObjList objs, u8 *want, u64 nwant, char const *progress_label);  /* O... D */
+TransferStats Proto_SendWanted(Conn *c, Repo *r, ObjList objs, u8 *want, u64 nwant, b32 lz, char const *progress_label);  /* O/Z... D */
 u8           *Proto_RecvOfferMissing(Arena *arena, Conn *c, Repo *r, u64 *offered, u64 *nwant);  /* bits of the missing */
 void          Proto_SendBitmap(Conn *c, u8 *bits, u64 count);
 TransferStats Proto_RecvStream(Conn *c, Repo *r, u64 nwant, char const *progress_label);  /* O... D */
@@ -451,6 +460,7 @@ typedef struct {
     String8 *names; Hash *ids; u64 count;   /* "refs/heads/main" etc */
     String8  head_target;                    /* "refs/heads/main" unless detached */
     Hash     head_detached;
+    b32      caps_lz;                        /* takes compressed records */
 } RefAd;
 String8 Proto_Advertise(Arena *arena, Repo *r);
 RefAd   Proto_ParseAdvert(Arena *arena, String8 text);
@@ -461,7 +471,7 @@ b32           Http_IsUrl(String8 url);           /* http:// or https:// */
 String8       Url_Redact(Arena *arena, String8 url);   /* without "user:password@", for printing */
 RefAd         Http_Advert(Arena *arena, String8 url);
 TransferStats Http_Fetch(Arena *arena, Repo *r, String8 url, String8 fetch_msg, char const *progress_label);
-String8       Http_Push(Arena *arena, Repo *r, String8 url, String8 updates, ObjList objs, char const *progress_label);  /* the status lines */
+String8       Http_Push(Arena *arena, Repo *r, String8 url, String8 updates, ObjList objs, b32 lz, char const *progress_label);  /* the status lines */
 
 /* ------------------------------------------------------------------ */
 /* output (gyt_out.c) */
