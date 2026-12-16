@@ -7,8 +7,8 @@ set -eu
 GYT=$(cd "$(dirname "$1")" && pwd)/$(basename "$1")
 T=$(mktemp -d "${TMPDIR:-/tmp}/gyt-remote.XXXXXX")
 TESTS=$(cd "$(dirname "$0")" && pwd)
-DAEMON_PID= HTTP_PID=
-trap '[ -n "$DAEMON_PID" ] && kill $DAEMON_PID 2>/dev/null; [ -n "$HTTP_PID" ] && kill $HTTP_PID 2>/dev/null; rm -rf "$T"' EXIT
+DAEMON_PID= HTTP_PID= LOCK_PID=
+trap 'for p in $DAEMON_PID $HTTP_PID $LOCK_PID; do kill $p 2>/dev/null; done; rm -rf "$T"' EXIT
 export GYT_CONFIG_GLOBAL=/dev/null GYT_PAGER=cat NO_COLOR=1
 export GYT_AUTHOR_NAME=T GYT_AUTHOR_EMAIL=t@x GYT_COMMITTER_NAME=T GYT_COMMITTER_EMAIL=t@x
 pass=0
@@ -226,6 +226,37 @@ rm -rf pch && gyt clone -q --filter=size:1m "http://127.0.0.1:$hp/pc.gyt" pch &&
 kill $HTTP_PID 2>/dev/null; wait $HTTP_PID 2>/dev/null || true; HTTP_PID=
 rm -rf pc pcs pch pcsrc
 ok "partial clone and sparse checkout"
+
+# --- file locking: lock, push refused for others, read-only lockable files
+cd "$T" && rm -rf lk.gyt lkseed la lb && gyt init -q --bare lk.gyt && gyt init -q lkseed && cd lkseed
+echo '*.psd lockable' > .gitattributes && head -c 100000 /dev/urandom > art.psd && echo code > main.c
+gyt add -A && gyt commit -qm init && gyt push -q ../lk.gyt master && cd "$T"
+asA() { GYT_AUTHOR_NAME=Alice GYT_AUTHOR_EMAIL=alice@x GYT_COMMITTER_NAME=Alice GYT_COMMITTER_EMAIL=alice@x "$GYT" "$@"; }
+asB() { GYT_AUTHOR_NAME=Bob GYT_AUTHOR_EMAIL=bob@x GYT_COMMITTER_NAME=Bob GYT_COMMITTER_EMAIL=bob@x "$GYT" "$@"; }
+asA clone -q lk.gyt la && asB clone -q lk.gyt lb
+[ ! -w la/art.psd ] && [ -w la/main.c ] || fail "lockable files are checked out read-only"
+cd la && asA lock art.psd | grep -q "Locked art.psd" && [ -w art.psd ] || fail "lock makes the file writable"
+cd ../lb
+asB lock art.psd 2>&1 | grep -q "locked by Alice <alice@x>" || fail "a lock held by someone else"
+asB locks | grep -q "^art.psd	Alice <alice@x>	ID:" || fail "locks lists it"
+[ -z "$(asB locks --mine)" ] || fail "locks --mine"
+chmod u+w art.psd && echo bob >> art.psd && asB commit -qam "bob edits"
+asB push origin master 2>&1 | grep -q "remote rejected.*locked: art.psd is locked by Alice" || fail "push of a file locked by someone else is refused"
+asB reset -q --hard HEAD~1 && echo b >> main.c && asB commit -qam "bob main" && asB push -q origin master || fail "other files can still be pushed"
+cd ../la && asA pull -q >/dev/null && echo alice >> art.psd && asA commit -qam "alice edits" && asA push -q origin master || fail "the lock holder pushes"
+asA unlock art.psd | grep -q "Unlocked art.psd" && [ ! -w art.psd ] || fail "unlock makes it read-only again"
+cd ../lb && asB pull -q >/dev/null && asB lock art.psd >/dev/null || fail "lock after it was released"
+cd ../la
+if asA unlock art.psd 2>/dev/null; then fail "unlocking someone else's lock needs --force"; fi
+asA unlock --force art.psd >/dev/null && [ -z "$(asA locks)" ] || fail "unlock --force"
+lp=$((20000 + ($$ + 13) % 20000))
+"$GYT" daemon --port=$lp --base-path="$T" --export-all & LOCK_PID=$!
+sleep 0.5
+asA locks --remote "gyt://127.0.0.1:$lp/lk.gyt" >/dev/null || fail "listing locks on a read-only daemon"
+asA lock --remote "gyt://127.0.0.1:$lp/lk.gyt" art.psd 2>&1 | grep -q "needs push access" || fail "a read-only daemon refuses locks"
+kill $LOCK_PID 2>/dev/null; wait $LOCK_PID 2>/dev/null || true; LOCK_PID=
+cd "$T" && rm -rf la lb lkseed
+ok "file locking"
 
 # --- a gc'd server still serves clones, and takes pushes
 cd "$T/server.gyt" && gyt gc -q --prune=now

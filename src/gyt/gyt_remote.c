@@ -521,6 +521,8 @@ i32 Cmd_Push(Arena *arena, String8 *args, u32 count) {
     if (to_send) {
         String8List msg = {0};
         Str8ListPush(arena, &msg, Str8Lit("push\n"));
+        Ident me = Config_IdentSoft(arena, r);
+        Str8ListPushF(arena, &msg, "ident %.*s <%.*s>\n", Str8Expand(me.name), Str8Expand(me.email));   /* for locks */
         u64 ntips = 0;
         Hash *tips = PushArrayNoZero(arena, Hash, nr + 1);
         for (u32 i = 0; i < nr; i++) {
@@ -692,4 +694,17 @@ void Promisor_Fetch(Repo *r, Hash *ids, u64 n) {
         link_close(&l);
     }
     ScratchRelease(t);
+}
+
+/* ------------------------------------------------------------------ */
+/* a one-message request (locks): send it, get the reply */
+
+String8 Remote_Request(Arena *arena, Repo *r, String8 url, String8 msg, char const *http_op) {
+    Unused(r);
+    if (Http_IsUrl(url)) return Http_Request(arena, url, msg, http_op);
+    Link l = link_open(arena, url);
+    Conn_SendMsg(l.c, msg);
+    String8 reply = Str8Copy(arena, Conn_Expect(arena, l.c, F_MSG).payload);
+    link_close(&l);
+    return reply;
 }

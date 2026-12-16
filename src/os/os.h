@@ -151,6 +151,7 @@ String8 OS_GetCwd(Arena *arena);
 i64     OS_TimeUnix(void);
 u64     OS_TimeUnixNs(void);                       /* wall clock, ns */
 u64     OS_TimeNs(void);                           /* monotonic */
+void    OS_SleepMs(u32 ms);
 i32     OS_GetPid(void);
 b32     OS_ProcessAlive(i32 pid);                  /* a process with this id exists */
 b32     OS_IsTerminal(i32 fd);

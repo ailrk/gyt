@@ -49,12 +49,19 @@ internal String8 check_update(Arena *arena, Repo *r, Update *u) {
 /* stream_objects < 0: the full offer/bitmap/objects exchange (a two-way
  * stream); otherwise the objects alone follow, that many (HTTP, where the
  * offer was a separate push-check request) */
-internal void serve_push(Arena *arena, Repo *r, Conn *c, String8 msg, b32 read_only, i64 stream_objects) {
+internal void serve_push(Arena *arena, Repo *r, Conn *c, String8 msg, b32 read_only, i64 stream_objects, String8 auth_user) {
     if (read_only) { Conn_SendError(c, Str8Lit("pushing is not allowed here")); OS_Exit(1); }
     Update *ups = PushArray(arena, Update, msg.size / 64 + 2);
     u32 n = 0;
+    String8 pusher = auth_user;                    /* who, for locks: the authenticated user, else the email sent */
     for (String8 rest = msg; rest.size;) {
         String8 line = Str8Eat(&rest, '\n');
+        if (Str8HasPrefix(line, Str8Lit("ident ")) && !auth_user.size) {
+            String8 id = Str8Skip(line, 6);
+            usize lt = Str8FindByteRev(id, '<'), gt = Str8FindByteRev(id, '>');
+            pusher = lt != STR8_NOT_FOUND && gt != STR8_NOT_FOUND && gt > lt ? Str8Substr(id, lt + 1, gt) : id;
+            continue;
+        }
         if (!Str8HasPrefix(line, Str8Lit("update "))) continue;
         line = Str8Skip(line, 7);
         Update *u = &ups[n];
@@ -78,6 +85,7 @@ internal void serve_push(Arena *arena, Repo *r, Conn *c, String8 msg, b32 read_o
         Update *u = &ups[i];
         String8 why = check_update(arena, r, u);
         if (!why.size && !HashIsZero(u->neu) && !Proto_Connected(r, &u->neu, 1, have, nh)) why = Str8Lit("missing necessary objects");
+        if (!why.size && Str8HasPrefix(u->ref, Str8Lit("refs/heads/"))) why = Locks_CheckPush(arena, r, u->neu, have, nh, pusher);
         if (!why.size && !Repo_UpdateRef(r, u->ref, u->old, u->neu, &why)) {}
         if (why.size) Str8ListPushF(arena, &out, "ng %.*s %.*s\n", Str8Expand(u->ref), Str8Expand(why));
         else Str8ListPushF(arena, &out, "ok %.*s\n", Str8Expand(u->ref));
@@ -142,7 +150,8 @@ internal void serve_session(Arena *arena, Repo *r, Conn *c, b32 read_only) {
         if (Str8Match(cmd, Str8Lit("bye"))) { ScratchRelease(t); break; }
         if (Str8Match(cmd, Str8Lit("fetch"))) serve_fetch(t.arena, r, c, body, Fetch_Stream);
         else if (Str8Match(cmd, Str8Lit("objects"))) Proto_ServeObjects(c, r, Str8FindSubstr(body, Str8Lit("caps lz")) != STR8_NOT_FOUND);
-        else if (Str8Match(cmd, Str8Lit("push"))) serve_push(t.arena, r, c, body, read_only, -1);
+        else if (Str8Match(cmd, Str8Lit("push"))) serve_push(t.arena, r, c, body, read_only, -1, Str8(0, 0));
+        else if (Str8Match(cmd, Str8Lit("locks"))) { Conn_SendMsg(c, Locks_Serve(t.arena, r, body, Str8(0, 0), !read_only)); Conn_Flush(c); }
         else { Conn_SendError(c, Str8F(t.arena, "unknown command '%.*s'", Str8Expand(cmd))); OS_Exit(1); }
         ScratchRelease(t);
     }
@@ -202,6 +211,7 @@ i32 Cmd_Serve(Arena *arena, String8 *args, u32 count) {
  *   POST <repo>/gyt/push-check    ids -> bitmap of the ones missing here
  *   POST <repo>/gyt/push          ref updates + objects -> per-ref status
  *   POST <repo>/gyt/objects       object ids -> those objects (partial clones)
+ *   POST <repo>/gyt/locks         lock, unlock, list (taking locks needs push rights)
  *
  * Bodies are protocol frames (Content-Type application/x-gyt). Protocol
  * errors are 'E' frames in a 200 response, like on the other transports;
@@ -286,7 +296,8 @@ internal i32 http_serve(Arena *arena, Conn *c, HttpReq *rq, String8 base, b32 ex
     String8 op = Str8Skip(rq->path, at + 5), repo = Str8Prefix(rq->path, at);
     b32 is_get = Str8Match(rq->method, Str8Lit("GET")), is_post = Str8Match(rq->method, Str8Lit("POST"));
     b32 known = Str8Match(op, Str8Lit("refs")) || Str8Match(op, Str8Lit("fetch-offer")) || Str8Match(op, Str8Lit("fetch")) ||
-                Str8Match(op, Str8Lit("push-check")) || Str8Match(op, Str8Lit("push")) || Str8Match(op, Str8Lit("objects"));
+                Str8Match(op, Str8Lit("push-check")) || Str8Match(op, Str8Lit("push")) || Str8Match(op, Str8Lit("objects")) ||
+                Str8Match(op, Str8Lit("locks"));
     if (!known) return http_fail(c, cgi, 404, "Not Found", Str8F(arena, "unknown operation '%.*s'", Str8Expand(op)));
     if (Str8Match(op, Str8Lit("refs")) ? !is_get : !is_post) return http_fail(c, cgi, 405, "Method Not Allowed", Str8Lit("wrong method"));
 
@@ -297,9 +308,10 @@ internal i32 http_serve(Arena *arena, Conn *c, HttpReq *rq, String8 base, b32 ex
         return http_fail(c, cgi, 404, "Not Found", Str8F(arena, "'%.*s' does not appear to be a gyt repository", Str8Expand(repo)));
     }
     b32 pushing = Str8HasPrefix(op, Str8Lit("push"));
+    i32 cfg = config_receivepack(arena, r);
+    b32 may_write = cgi ? (cfg >= 0 ? cfg : rq->remote_user.size > 0) : (push_flag && cfg != 0);   /* push, and take locks */
     if (pushing) {
-        i32 cfg = config_receivepack(arena, r);
-        b32 allowed = cgi ? (cfg >= 0 ? cfg : rq->remote_user.size > 0) : (push_flag && cfg != 0);
+        b32 allowed = may_write;
         if (!allowed) {
             if (cgi && !rq->remote_user.size && cfg < 0) return http_fail(c, cgi, 401, "Unauthorized", Str8Lit("pushing requires an authenticated user"));
             return http_fail(c, cgi, 403, "Forbidden", Str8Lit("pushing is not allowed here"));
@@ -318,13 +330,15 @@ internal i32 http_serve(Arena *arena, Conn *c, HttpReq *rq, String8 base, b32 ex
         Frame f = Conn_Expect(arena, c, F_MSG);
         String8 body = f.payload;
         String8 cmd = Str8Eat(&body, '\n');
-        if (Str8Match(op, Str8Lit("objects"))) {
+        if (Str8Match(op, Str8Lit("locks"))) {
+            Conn_SendMsg(c, Locks_Serve(arena, r, body, rq->remote_user, may_write));
+        } else if (Str8Match(op, Str8Lit("objects"))) {
             Proto_ServeObjects(c, r, Str8FindSubstr(body, Str8Lit("caps lz")) != STR8_NOT_FOUND);
         } else if (Str8Match(op, Str8Lit("push"))) {
             if (!Str8Match(cmd, Str8Lit("push"))) { Conn_SendError(c, Str8Lit("bad request")); return 0; }
             String8 first = body, count_line = Str8Eat(&first, '\n');
             i64 n = Str8HasPrefix(count_line, Str8Lit("objects ")) ? (i64)Str8ToU64(Str8Skip(count_line, 8), 10) : 0;
-            serve_push(arena, r, c, body, b_false, n);
+            serve_push(arena, r, c, body, b_false, n, rq->remote_user);
         } else {
             if (!Str8Match(cmd, Str8Lit("fetch"))) { Conn_SendError(c, Str8Lit("bad request")); return 0; }
             serve_fetch(arena, r, c, body, Str8Match(op, Str8Lit("fetch")) ? Fetch_Wanted : Fetch_Offer);

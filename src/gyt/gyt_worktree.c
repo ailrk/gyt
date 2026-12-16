@@ -31,6 +31,7 @@ typedef struct {
     Manifest  m;
     u64      *offs;
     OS_Map    map;      /* tmp file, mapped for verification */
+    u32       mode;
     Hash     *blocks;
 } OutFile;
 
@@ -96,7 +97,8 @@ internal void materialize_batch(Repo *r, FileRef **files, u64 count) {
         if (at != o->m.size) OS_DieF("manifest of %.*s is inconsistent", Str8Expand(o->f->path));
         String8 dir = Str8PathDir(o->abs);
         if (dir.size) OS_MkDirP(dir);
-        o->fd = OS_FileCreate(o->tmp, o->f->exec ? 0755 : 0644);
+        o->mode = Lock_FileMode(r, o->f->path, o->f->exec);    /* lockable files are read-only unless locked here */
+        o->fd = OS_FileCreate(o->tmp, o->mode);
         if (o->fd < 0) OS_DieF("cannot write %.*s", Str8Expand(o->abs));
         OS_FileResize(o->fd, o->m.size);
         jobs += at / OUT_JOB_BYTES + 1;
@@ -145,17 +147,29 @@ internal void materialize_batch(Repo *r, FileRef **files, u64 count) {
     }
     OS_ParallelRun((u32)Min((u64)r->threads, Max(c.job_count, 1ull)), out_hash_worker, &c);
 
-    for (u64 i = 0; i < count; i++) {
-        OutFile *o = &c.files[i];
-        Hash got = ContentFromBlocks(o->m.size, o->blocks, (o->m.size + CONTENT_BLOCK - 1) / CONTENT_BLOCK);
-        OS_FileUnmap(o->map);
-        if (!HashMatch(got, o->m.content)) {
-            OS_FileDelete(o->tmp);
-            OS_DieF("content hash mismatch rebuilding %.*s", Str8Expand(o->f->path));
+    /* attribute files go in first: they decide the modes of the rest (a
+     * lockable file is checked out read-only) */
+    b32 attrs = b_false;
+    for (u32 pass = 0; pass < 2; pass++) {
+        for (u64 i = 0; i < count; i++) {
+            OutFile *o = &c.files[i];
+            usize sl = Str8FindByteRev(o->f->path, '/');
+            String8 base = sl == STR8_NOT_FOUND ? o->f->path : Str8Skip(o->f->path, sl + 1);
+            b32 is_attr = Str8Match(base, Str8Lit(".gitattributes")) || Str8Match(base, Str8Lit(".gytattributes"));
+            if (is_attr != (pass == 0)) continue;
+            Hash got = ContentFromBlocks(o->m.size, o->blocks, (o->m.size + CONTENT_BLOCK - 1) / CONTENT_BLOCK);
+            OS_FileUnmap(o->map);
+            if (!HashMatch(got, o->m.content)) {
+                OS_FileDelete(o->tmp);
+                OS_DieF("content hash mismatch rebuilding %.*s", Str8Expand(o->f->path));
+            }
+            if (pass == 1) o->mode = Lock_FileMode(r, o->f->path, o->f->exec);
+            OS_Chmod(o->tmp, o->mode);
+            if (!OS_Rename(o->tmp, o->abs)) OS_DieF("cannot replace %.*s", Str8Expand(o->abs));
+            o->f->mtime_ns = OS_StatPath(o->abs).mtime_ns;
+            attrs |= is_attr;
         }
-        OS_Chmod(o->tmp, o->f->exec ? 0755 : 0644);
-        if (!OS_Rename(o->tmp, o->abs)) OS_DieF("cannot replace %.*s", Str8Expand(o->abs));
-        o->f->mtime_ns = OS_StatPath(o->abs).mtime_ns;
+        if (pass == 0 && attrs) r->rules = 0;          /* reread the rules */
     }
     ScratchRelease(temp);
 }

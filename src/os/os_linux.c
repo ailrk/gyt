@@ -381,6 +381,11 @@ u64 OS_TimeNs(void) {
     return (u64)ts.tv_sec * 1000000000ull + (u64)ts.tv_nsec;
 }
 
+void OS_SleepMs(u32 ms) {
+    struct timespec ts = { (time_t)(ms / 1000), (long)(ms % 1000) * 1000000L };
+    while (nanosleep(&ts, &ts) != 0 && errno == EINTR) {}
+}
+
 i32  OS_GetPid(void)     { return (i32)getpid(); }
 b32  OS_ProcessAlive(i32 pid) { return pid > 0 && (kill(pid, 0) == 0 || errno == EPERM); }
 b32  OS_IsTerminal(i32 fd) { return isatty(fd) == 1; }

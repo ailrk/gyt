@@ -968,6 +968,42 @@ them. Changing the set writes what became included and removes what was
 excluded, unless it has local changes. Together with a partial clone, only
 the contents of the directories you work in are ever downloaded.
 
+### 7.9 File locking
+
+Files nobody can merge (images, scenes, binaries) are edited by one person
+at a time; locks say who. Like git-lfs locks, but part of the server:
+
+    gyt lock <path>...                 take the lock, or hear who has it
+    gyt unlock [--force] <path>...     give it back (--force: someone else's)
+    gyt locks [--mine] [--remote <r>]  list them
+
+The server keeps a repository's locks in its `locks` file (id, path, owner
+key, owner, time per line) and changes it only while holding `locks.lock`.
+The requests are one message each way (`locks` on the stream transports,
+`POST .../gyt/locks` over HTTP): `op lock|unlock|list`, the client's
+identity, paths. Taking or giving back a lock needs push access; listing
+needs read access.
+
+Who owns a lock: the authenticated user when the server has one
+(`REMOTE_USER` behind an HTTPS server), otherwise the email from the
+client's `user.email`. Without authentication (ssh with a shared account, a
+plain daemon, a local path) locks are cooperative: they keep honest people
+from stepping on each other, not determined ones.
+
+**Pushes are checked.** For each branch it updates, the server walks the
+commits the push brings (those not reachable from what it had) and refuses
+the update if one of them changes a file someone else has locked:
+`! [remote rejected] master -> master (locked: art.psd is locked by Alice)`.
+Other files, and the lock holder's own pushes, go through.
+
+**Lockable files are read-only.** Files with the `lockable` attribute
+(`*.psd lockable` in `.gitattributes`) are checked out without write
+permission unless this clone holds their lock (`.gyt/info/locks`, kept in
+step by lock, unlock and `locks`), so nobody starts editing an asset
+without noticing that it needs a lock. `gyt lock` makes the file writable,
+`gyt unlock` read-only again. In a checkout, attribute files are put in
+place first so the modes of the other files follow the new rules.
+
 ---
 
 ## 8. Performance and hardware
@@ -1056,6 +1092,7 @@ types; it is the place to start reading. The modules, lowest first:
 | `gyt_merge` | merge: three-way per path, line merges, conflict state, abort/continue |
 | `gyt_stash`, `gyt_rebase` | stash and rebase, on top of the tree merge |
 | `gyt_sparse` | sparse checkout |
+| `gyt_lock` | file locking: the server's lock list, push checks, read-only lockable files |
 | `gyt_stage`, `gyt_branch`, `gyt_inspect`, `gyt_remote`, `gyt_serve`, `gyt_extras` | the commands |
 
 ### 9.2 Memory

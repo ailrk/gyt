@@ -45,6 +45,7 @@
  *   gyt_merge     merge: three-way per path, line merges, conflict state
  *   gyt_stash     stash (commits of the index and working tree; refs/stash's reflog)
  *   gyt_sparse    sparse checkout
+ *   gyt_lock      file locking (lock, unlock, locks; push checks)
  *   gyt_rebase    rebase (replaying commits with the tree merge)
  *   commands      gyt_stage (add rm mv commit restore reset), gyt_branch
  *                 (checkout switch branch tag), gyt_inspect (init config
@@ -497,6 +498,7 @@ b32           Http_IsUrl(String8 url);           /* http:// or https:// */
 String8       Url_Redact(Arena *arena, String8 url);   /* without "user:password@", for printing */
 RefAd         Http_Advert(Arena *arena, String8 url);
 TransferStats Http_Fetch(Arena *arena, Repo *r, String8 url, String8 fetch_msg, char const *progress_label);
+String8       Http_Request(Arena *arena, String8 url, String8 msg, char const *op);   /* one message each way */
 void          Http_Objects(Arena *arena, Repo *r, String8 url, Hash *ids, u64 n, char const *progress_label);
 String8       Http_Push(Arena *arena, Repo *r, String8 url, String8 updates, ObjList objs, b32 lz, char const *progress_label);  /* the status lines */
 
@@ -605,6 +607,14 @@ b32      Sparse_Includes(Repo *r, String8 path);             /* always true when
 void     Sparse_Init(Arena *arena, Repo *r);                  /* clone --sparse: top level only */
 u32      Sparse_PercentPresent(Repo *r, FileList index);
 
+/* file locking (gyt_lock.c) */
+String8  Locks_Serve(Arena *arena, Repo *r, String8 msg, String8 auth_user, b32 may_write);   /* server: a "locks" request -> reply */
+String8  Locks_CheckPush(Arena *arena, Repo *r, Hash neu, Hash *have, u64 nhave, String8 pusher_key);   /* why not, or empty */
+b32      Lock_HeldHere(Repo *r, String8 path);              /* this clone holds the lock */
+u32      Lock_FileMode(Repo *r, String8 path, b32 exec);     /* lockable files: read-only unless held */
+/* a one-message request to a remote ("locks"): its reply text (gyt_remote.c) */
+String8  Remote_Request(Arena *arena, Repo *r, String8 url, String8 msg, char const *http_op);
+
 /* ------------------------------------------------------------------ */
 /* merge state (gyt_merge.c): a merge that stopped on conflicts. Files in
  * .gyt: MERGE_HEAD (their commit), MERGE_MSG (the commit message to use),
@@ -649,6 +659,7 @@ CmdFn Cmd_Init, Cmd_Add, Cmd_Rm, Cmd_Mv, Cmd_Commit, Cmd_Status, Cmd_Restore, Cm
       Cmd_Config, Cmd_RevParse, Cmd_CatFile, Cmd_LsFiles, Cmd_LsTree, Cmd_HashObject,
       Cmd_CheckIgnore, Cmd_CheckAttr,
       Cmd_Clone, Cmd_Fetch, Cmd_Pull, Cmd_Push, Cmd_Remote, Cmd_LsRemote, Cmd_Serve, Cmd_Daemon, Cmd_HttpBackend,
-      Cmd_Stats, Cmd_Chunk, Cmd_Sysinfo, Cmd_Gc, Cmd_Reflog, Cmd_Stash, Cmd_Rebase, Cmd_Fsck, Cmd_SparseCheckout;
+      Cmd_Stats, Cmd_Chunk, Cmd_Sysinfo, Cmd_Gc, Cmd_Reflog, Cmd_Stash, Cmd_Rebase, Cmd_Fsck, Cmd_SparseCheckout,
+      Cmd_Lock, Cmd_Unlock, Cmd_Locks;
 
 #endif /* GYT_H */

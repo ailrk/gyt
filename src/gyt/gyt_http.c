@@ -278,3 +278,14 @@ void Http_Objects(Arena *arena, Repo *r, String8 url, Hash *ids, u64 n, char con
     Proto_RecvStream(h.c, r, n, label);
     http_finish(&h);
 }
+
+/* a one-message request (locks) */
+String8 Http_Request(Arena *arena, String8 url, String8 msg, char const *op) {
+    HttpUrl u = http_url(arena, url);
+    HttpCall h = http_start(arena, &u, op, b_true);
+    Conn_SendMsg(h.c, msg);
+    http_response(arena, &h);
+    String8 reply = Str8Copy(arena, Conn_Expect(arena, h.c, F_MSG).payload);
+    http_finish(&h);
+    return reply;
+}

@@ -90,6 +90,11 @@ For big repositories, `gyt clone --filter=chunks <url>` (or
 downloaded when checked out; `--sparse` and `gyt sparse-checkout set
 <dir>...` keep only some directories in the working tree.
 
+For files nobody can merge, mark them `lockable` in `.gitattributes`:
+they are checked out read-only until you `gyt lock` them, and the server
+refuses pushes that change a file someone else has locked (`gyt locks`
+lists them, `gyt unlock` releases).
+
 For HTTPS, put `gyt http-backend` behind a web server as a CGI program; the
 web server does TLS and logins, and pushing needs a logged-in user. For
 nginx with fcgiwrap:
