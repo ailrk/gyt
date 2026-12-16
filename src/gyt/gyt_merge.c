@@ -54,9 +54,9 @@ internal FileRef *side_decode(Arena *arena, String8 s, String8 path) {
 MergeState Merge_Load(Arena *arena, Repo *r) {
     MergeState ms = {0};
     String8 head = Str8Trim(OS_FileRead(arena, state_path(arena, r, "MERGE_HEAD")));
-    if (!head.size || !HashFromHex(head, &ms.theirs)) return ms;
-    ms.active = b_true;
-    ms.msg = OS_FileRead(arena, state_path(arena, r, "MERGE_MSG"));
+    ms.active = head.size && HashFromHex(head, &ms.theirs);
+    if (ms.active) ms.msg = OS_FileRead(arena, state_path(arena, r, "MERGE_MSG"));
+    /* conflicts can also come from stash apply or a rebase step (no MERGE_HEAD) */
     String8 text = OS_FileRead(arena, state_path(arena, r, "MERGE_CONFLICTS"));
     u64 lines = 0;
     for (usize i = 0; i < text.size; i++) lines += text.str[i] == '\n';
@@ -90,7 +90,7 @@ internal void conflicts_save(Repo *r, MergeConflict *v, u64 n) {
 void Merge_Resolve(Repo *r, Pathspec *ps) {
     ArenaTemp t = ScratchGet(0, 0);
     MergeState ms = Merge_Load(t.arena, r);
-    if (ms.active && ms.count) {
+    if (ms.count) {                               /* a merge's, or a rebase step's or stash apply's */
         u64 keep = 0;
         for (u64 i = 0; i < ms.count; i++) if (!Pathspec_Match(ps, ms.v[i].path)) ms.v[keep++] = ms.v[i];
         if (keep != ms.count) conflicts_save(r, ms.v, keep);
@@ -178,10 +178,6 @@ internal i32 merge_abort(Arena *arena, Repo *r, MergeState *ms) {
 /* ------------------------------------------------------------------ */
 /* content merge of one path */
 
-typedef struct {
-    String8 ours_label, base_label, theirs_label;
-    b32     diff3;
-} MergeLabels;
 
 typedef enum { Text_No, Text_Yes, Text_Sniff } TextRule;
 
@@ -265,81 +261,21 @@ internal FileList list_moved(Arena *arena, FileList l, Move *moves, u64 nmoves) 
 typedef struct { String8 path; FileRef *base, *ours, *theirs; String8 report; } Forced;
 
 /* ------------------------------------------------------------------ */
-/* the command */
+/* the three-way merge of trees, shared by merge, stash apply and rebase */
 
-typedef struct { String8 path; String8 text; b32 exec; } MarkerFile;
-
-i32 Cmd_Merge(Arena *arena, String8 *args, u32 count) {
-    b32 ff_only = b_false, no_ff = b_false, abort = b_false, cont = b_false;
-    String8 msg = {0}, other = {0};
-    for (u32 i = 0; i < count; i++) {
-        String8 a = args[i];
-        if (Arg_Is(a, "--ff-only")) ff_only = b_true;
-        else if (Arg_Is(a, "--no-ff")) no_ff = b_true;
-        else if (Arg_Is(a, "--abort")) abort = b_true;
-        else if (Arg_Is(a, "--continue")) cont = b_true;
-        else if (Arg_Is(a, "--ff") || Arg_Is(a, "--no-edit") || Arg_Is(a, "--edit")) {}
-        else if (Arg_Is(a, "-m") && i + 1 < count) msg = args[++i];
-        else if (a.size && a.str[0] == '-') OS_DieF("unknown option '%.*s'", Str8Expand(a));
-        else other = a;
-    }
-    Repo *r = Repo_OpenWork(arena);
-    MergeState ms = Merge_Load(arena, r);
-    if (abort) {
-        if (!ms.active) OS_Die(Str8Lit("There is no merge to abort (MERGE_HEAD missing)."));
-        return merge_abort(arena, r, &ms);
-    }
-    if (cont) {
-        if (!ms.active) OS_Die(Str8Lit("There is no merge in progress (MERGE_HEAD missing)."));
-        String8 cargs[1] = { Str8Lit("--no-edit") };
-        return Cmd_Commit(arena, cargs, 1);
-    }
-    if (ms.active) OS_Die(Str8Lit("You have not concluded your merge (MERGE_HEAD exists).\n"
-                                  "Please, commit your changes before you merge."));
-    if (!other.size) OS_Die(Str8Lit("No remote for the current branch."));
-    Head h = Repo_Head(r);
-    Hash theirs = Repo_Resolve(r, other);
-    if (!h.has_commit) OS_Die(Str8Lit("merging into an unborn branch is not supported"));
-    if (Repo_IsAncestor(r, theirs, h.commit)) { OS_PrintF("Already up to date.\n"); return 0; }
-
-    ScanOpts so = { .untracked = b_true };
-    WorkState ws = Repo_State(r, so);
-    Changes staged = Changes_Compute(arena, ws.head, ws.index, b_false, 0);
-    if (staged.count) {
-        OS_ErrorF("Your local changes to the following files would be overwritten by merge:");
-        for (u64 i = 0; i < staged.count; i++) OS_EPrintF("\t%.*s\n", Str8Expand(Path_Show(arena, r, Change_Path(&staged.v[i]))));
-        OS_EPrintF("Please commit your changes or stash them before you merge.\nAborting\n");
-        return 2;
-    }
-    FileList tf = Repo_CommitFiles(r, theirs);
-    Out o = Out_Make(arena, r);
-    if (Repo_IsAncestor(r, h.commit, theirs) && !no_ff) {
-        OutF(&o, "Updating %.*s..%.*s\nFast-forward\n", Str8Expand(Hash_Short(arena, h.commit)), Str8Expand(Hash_Short(arena, theirs)));
-        if (!Worktree_MoveTo(r, &ws, tf, b_false, Move_Merge)) return 2;
-        if (h.detached) Repo_SetHeadDetached(r, theirs); else Repo_WriteBranch(r, h.branch, theirs);
-        DiffOpts opts = { .stat = b_true };
-        Changes ch = Changes_Compute(arena, ws.head, tf, b_true, 0);
-        Changes_Similar(arena, r, &ch, b_false, b_false);
-        Diff_Render(&o, r, ch, &opts);
-        Out_Flush(&o);
-        return 0;
-    }
-    if (ff_only) OS_Die(Str8Lit("Not possible to fast-forward, aborting."));
-
-    Hash base_id = {0};
-    FileList base = {0};
-    b32 has_base = Repo_MergeBase(r, h.commit, theirs, &base_id);
-    if (has_base) base = Repo_CommitFiles(r, base_id);
+MergeLabels Merge_Labels(Arena *arena, Repo *r, String8 ours, String8 base, String8 theirs) {
     String8 style = Config_GetOr(arena, r, Str8Lit("merge.conflictstyle"), Str8Lit("merge"));
-    MergeLabels lb = { Str8Lit("HEAD"), has_base ? Hash_Short(arena, base_id) : Str8Lit("empty tree"), other,
-                       Str8Match(style, Str8Lit("diff3")) || Str8Match(style, Str8Lit("zdiff3")) };
+    MergeLabels lb = { ours, base, theirs, Str8Match(style, Str8Lit("diff3")) || Str8Match(style, Str8Lit("zdiff3")) };
+    return lb;
+}
 
+TreeMerge Merge_Trees(Arena *arena, Repo *r, FileList base, b32 has_base, FileList ours_in, FileList theirs_in, MergeLabels *lb) {
     /* line renames up: move base and the other side to the renamed paths */
-    FileList ours_l = ws.head;
+    FileList ours_l = ours_in, tf = theirs_in;
     Forced *forced = 0;
     u64 nforced = 0;
     if (has_base) {
-        RenList ro = renames_from(arena, r, base, ws.head), rt = renames_from(arena, r, base, tf);
+        RenList ro = renames_from(arena, r, base, ours_in), rt = renames_from(arena, r, base, tf);
         Move *mb = PushArrayNoZero(arena, Move, ro.count + rt.count + 1);
         Move *mo = PushArrayNoZero(arena, Move, rt.count + 1), *mt = PushArrayNoZero(arena, Move, ro.count + 1);
         forced = PushArrayNoZero(arena, Forced, ro.count + rt.count + 1);
@@ -351,22 +287,22 @@ i32 Cmd_Merge(Arena *arena, String8 *args, u32 count) {
             if (to_o.size && to_t.size) {
                 if (Str8Match(to_o, to_t)) { mb[nb++] = (Move){ p, to_o }; continue; }
                 mb[nb++] = (Move){ p, Str8Lit("") };
-                String8 rep = Str8F(arena, "CONFLICT (rename/rename): %.*s renamed to %.*s in HEAD and to %.*s in %.*s.",
-                                    Str8Expand(p), Str8Expand(to_o), Str8Expand(to_t), Str8Expand(other));
-                forced[nforced++] = (Forced){ to_o, 0, FileList_Find(ws.head, to_o), 0, rep };     /* "added by us" */
+                String8 rep = Str8F(arena, "CONFLICT (rename/rename): %.*s renamed to %.*s in %.*s and to %.*s in %.*s.",
+                                    Str8Expand(p), Str8Expand(to_o), Str8Expand(lb->ours_label), Str8Expand(to_t), Str8Expand(lb->theirs_label));
+                forced[nforced++] = (Forced){ to_o, 0, FileList_Find(ours_in, to_o), 0, rep };     /* "added by us" */
                 forced[nforced++] = (Forced){ to_t, 0, 0, FileList_Find(tf, to_t), Str8(0, 0) };   /* "added by them" */
                 continue;
             }
             b32 by_ours = to_o.size != 0;
             String8 to = by_ours ? to_o : to_t;
-            FileList other_side = by_ours ? tf : ws.head;
+            FileList other_side = by_ours ? tf : ours_in;
             if (!FileList_Find(other_side, p)) {               /* deleted there */
                 mb[nb++] = (Move){ p, Str8Lit("") };
-                String8 rep = by_ours ? Str8F(arena, "CONFLICT (rename/delete): %.*s renamed to %.*s in HEAD, but deleted in %.*s.",
-                                              Str8Expand(p), Str8Expand(to), Str8Expand(other))
-                                      : Str8F(arena, "CONFLICT (rename/delete): %.*s renamed to %.*s in %.*s, but deleted in HEAD.",
-                                              Str8Expand(p), Str8Expand(to), Str8Expand(other));
-                forced[nforced++] = (Forced){ to, bf, by_ours ? FileList_Find(ws.head, to) : 0, by_ours ? 0 : FileList_Find(tf, to), rep };
+                String8 rep = by_ours ? Str8F(arena, "CONFLICT (rename/delete): %.*s renamed to %.*s in %.*s, but deleted in %.*s.",
+                                              Str8Expand(p), Str8Expand(to), Str8Expand(lb->ours_label), Str8Expand(lb->theirs_label))
+                                      : Str8F(arena, "CONFLICT (rename/delete): %.*s renamed to %.*s in %.*s, but deleted in %.*s.",
+                                              Str8Expand(p), Str8Expand(to), Str8Expand(lb->theirs_label), Str8Expand(lb->ours_label));
+                forced[nforced++] = (Forced){ to, bf, by_ours ? FileList_Find(ours_in, to) : 0, by_ours ? 0 : FileList_Find(tf, to), rep };
                 continue;
             }
             if (FileList_Find(other_side, to)) continue;       /* the other side has its own file there: no lining up */
@@ -374,7 +310,7 @@ i32 Cmd_Merge(Arena *arena, String8 *args, u32 count) {
             if (by_ours) mt[nt++] = (Move){ p, to }; else mo[no++] = (Move){ p, to };
         }
         base   = list_moved(arena, base, mb, nb);
-        ours_l = list_moved(arena, ws.head, mo, no);
+        ours_l = list_moved(arena, ours_in, mo, no);
         tf     = list_moved(arena, tf, mt, nt);
     }
 
@@ -414,7 +350,7 @@ i32 Cmd_Merge(Arena *arena, String8 *args, u32 count) {
                 continue;
             }
             Merge3Result mr;
-            if (merge_text(arena, r, p, b, ours, th, &lb, &mr)) {
+            if (merge_text(arena, r, p, b, ours, th, lb, &mr)) {
                 Str8ListPushF(arena, &report, "Auto-merging %.*s", Str8Expand(shown));
                 if (!mr.conflicts) {
                     merged.v[merged.count++] = Repo_StoreBytes(r, p, mr.text, exec);
@@ -423,16 +359,16 @@ i32 Cmd_Merge(Arena *arena, String8 *args, u32 count) {
                 Str8ListPushF(arena, &report, "CONFLICT (%s): Merge conflict in %.*s", b ? "content" : "add/add", Str8Expand(shown));
                 markers[nmark++] = (MarkerFile){ p, mr.text, exec };
             } else {
-                Str8ListPushF(arena, &report, "warning: Cannot merge binary files: %.*s (HEAD vs. %.*s)", Str8Expand(shown), Str8Expand(other));
+                Str8ListPushF(arena, &report, "warning: Cannot merge binary files: %.*s (%.*s vs. %.*s)", Str8Expand(shown), Str8Expand(lb->ours_label), Str8Expand(lb->theirs_label));
                 Str8ListPushF(arena, &report, "Auto-merging %.*s", Str8Expand(shown));
                 Str8ListPushF(arena, &report, "CONFLICT (%s): Merge conflict in %.*s", b ? "content" : "add/add", Str8Expand(shown));
             }
         } else if (ours) {
-            Str8ListPushF(arena, &report, "CONFLICT (modify/delete): %.*s deleted in %.*s and modified in HEAD.  Version HEAD of %.*s left in tree.",
-                          Str8Expand(shown), Str8Expand(other), Str8Expand(shown));
+            Str8ListPushF(arena, &report, "CONFLICT (modify/delete): %.*s deleted in %.*s and modified in %.*s.  Version %.*s of %.*s left in tree.",
+                          Str8Expand(shown), Str8Expand(lb->theirs_label), Str8Expand(lb->ours_label), Str8Expand(lb->ours_label), Str8Expand(shown));
         } else {
-            Str8ListPushF(arena, &report, "CONFLICT (modify/delete): %.*s deleted in HEAD and modified in %.*s.  Version %.*s of %.*s left in tree.",
-                          Str8Expand(shown), Str8Expand(other), Str8Expand(other), Str8Expand(shown));
+            Str8ListPushF(arena, &report, "CONFLICT (modify/delete): %.*s deleted in %.*s and modified in %.*s.  Version %.*s of %.*s left in tree.",
+                          Str8Expand(shown), Str8Expand(lb->ours_label), Str8Expand(lb->theirs_label), Str8Expand(lb->theirs_label), Str8Expand(shown));
             left_theirs[nleft++] = th;
         }
         /* the index keeps ours for now; the conflict remembers all three */
@@ -440,10 +376,20 @@ i32 Cmd_Merge(Arena *arena, String8 *args, u32 count) {
         conf[nconf++] = (MergeConflict){ p, b, ours, th };
     }
 
+    TreeMerge tm = { merged, conf, nconf, markers, nmark, left_theirs, nleft, report };
+    return tm;
+}
+
+/* puts a merge result in the index and working tree: ws->head is what the
+ * index and tree are taken to hold now (HEAD, or the index for stash
+ * apply). False, with nothing touched, if local changes are in the way. */
+b32 Merge_ApplyToWorktree(Arena *arena, Repo *r, WorkState *ws, TreeMerge *tm) {
+    MergeConflict *conf = tm->conf;
+    u64 nconf = tm->nconf;
     /* conflicted files get rewritten: they must not carry local edits */
     String8List blocked = {0}, untracked = {0};
     for (u64 i = 0; i < nconf; i++) {
-        FileRef *w = FileList_Find(ws.work, conf[i].path), *ix = FileList_Find(ws.index, conf[i].path);
+        FileRef *w = FileList_Find(ws->work, conf[i].path), *ix = FileList_Find(ws->index, conf[i].path);
         if (conf[i].ours && w && w->tracked && ix && !File_Same(w, ix)) Str8ListPush(arena, &blocked, conf[i].path);
         if (!conf[i].ours && w && !w->tracked && !w->ignored) Str8ListPush(arena, &untracked, conf[i].path);
     }
@@ -455,28 +401,104 @@ i32 Cmd_Merge(Arena *arena, String8 *args, u32 count) {
         }
         OS_EPrintF(blocked.node_count ? "Please commit your changes or stash them before you merge.\nAborting\n"
                                       : "Please move or remove them before you merge.\nAborting\n");
+        return b_false;
+    }
+    if (!Worktree_MoveTo(r, ws, tm->merged, b_false, Move_Merge)) return b_false;
+    for (u64 i = 0; i < tm->nmark; i++) {
+        String8 abs = Str8PathJoin(arena, r->root, tm->markers[i].path);
+        if (!OS_FileWriteAtomic(abs, tm->markers[i].text, tm->markers[i].exec ? 0755 : 0644)) OS_DieF("cannot write %.*s", Str8Expand(abs));
+    }
+    Worktree_Write(r, tm->left_theirs, tm->nleft);
+    if (tm->nconf) conflicts_save(r, tm->conf, tm->nconf);
+    return b_true;
+}
+
+/* ------------------------------------------------------------------ */
+/* the command */
+
+
+i32 Cmd_Merge(Arena *arena, String8 *args, u32 count) {
+    b32 ff_only = b_false, no_ff = b_false, abort = b_false, cont = b_false, quiet = b_false;
+    String8 msg = {0}, other = {0};
+    for (u32 i = 0; i < count; i++) {
+        String8 a = args[i];
+        if (Arg_Is(a, "--ff-only")) ff_only = b_true;
+        else if (Arg_Is(a, "--no-ff")) no_ff = b_true;
+        else if (Arg_Is(a, "--abort")) abort = b_true;
+        else if (Arg_Is(a, "--continue")) cont = b_true;
+        else if (Arg_Is(a, "--ff") || Arg_Is(a, "--no-edit") || Arg_Is(a, "--edit")) {}
+        else if (Arg_Is(a, "-q") || Arg_Is(a, "--quiet")) quiet = b_true;
+        else if (Arg_Is(a, "-m") && i + 1 < count) msg = args[++i];
+        else if (a.size && a.str[0] == '-') OS_DieF("unknown option '%.*s'", Str8Expand(a));
+        else other = a;
+    }
+    Repo *r = Repo_OpenWork(arena);
+    MergeState ms = Merge_Load(arena, r);
+    if (abort) {
+        if (!ms.active) OS_Die(Str8Lit("There is no merge to abort (MERGE_HEAD missing)."));
+        return merge_abort(arena, r, &ms);
+    }
+    if (cont) {
+        if (!ms.active) OS_Die(Str8Lit("There is no merge in progress (MERGE_HEAD missing)."));
+        String8 cargs[1] = { Str8Lit("--no-edit") };
+        return Cmd_Commit(arena, cargs, 1);
+    }
+    if (ms.active) OS_Die(Str8Lit("You have not concluded your merge (MERGE_HEAD exists).\n"
+                                  "Please, commit your changes before you merge."));
+    if (ms.count) OS_Die(Str8Lit("Merging is not possible because you have unmerged files."));
+    if (!other.size) OS_Die(Str8Lit("No remote for the current branch."));
+    Head h = Repo_Head(r);
+    Hash theirs = Repo_Resolve(r, other);
+    if (!h.has_commit) OS_Die(Str8Lit("merging into an unborn branch is not supported"));
+    if (Repo_IsAncestor(r, theirs, h.commit)) { if (!quiet) OS_PrintF("Already up to date.\n"); return 0; }
+
+    ScanOpts so = { .untracked = b_true };
+    WorkState ws = Repo_State(r, so);
+    Changes staged = Changes_Compute(arena, ws.head, ws.index, b_false, 0);
+    if (staged.count) {
+        OS_ErrorF("Your local changes to the following files would be overwritten by merge:");
+        for (u64 i = 0; i < staged.count; i++) OS_EPrintF("\t%.*s\n", Str8Expand(Path_Show(arena, r, Change_Path(&staged.v[i]))));
+        OS_EPrintF("Please commit your changes or stash them before you merge.\nAborting\n");
         return 2;
     }
-    if (!Worktree_MoveTo(r, &ws, merged, b_false, Move_Merge)) return 2;
-    for (String8Node *nd = report.first; nd; nd = nd->next) OutF(&o, "%.*s\n", Str8Expand(nd->string));
+    FileList tf = Repo_CommitFiles(r, theirs);
+    Out o = Out_Make(arena, r);
+    if (Repo_IsAncestor(r, h.commit, theirs) && !no_ff) {
+        OutF(&o, "Updating %.*s..%.*s\nFast-forward\n", Str8Expand(Hash_Short(arena, h.commit)), Str8Expand(Hash_Short(arena, theirs)));
+        if (!Worktree_MoveTo(r, &ws, tf, b_false, Move_Merge)) return 2;
+        Repo_SetReflogMsg(r, Str8F(arena, "merge %.*s: Fast-forward", Str8Expand(other)));
+        if (h.detached) Repo_SetHeadDetached(r, theirs); else Repo_WriteBranch(r, h.branch, theirs);
+        DiffOpts opts = { .stat = b_true };
+        Changes ch = Changes_Compute(arena, ws.head, tf, b_true, 0);
+        Changes_Similar(arena, r, &ch, b_false, b_false);
+        Diff_Render(&o, r, ch, &opts);
+        if (!quiet) Out_Flush(&o);
+        return 0;
+    }
+    if (ff_only) OS_Die(Str8Lit("Not possible to fast-forward, aborting."));
+
+    Hash base_id = {0};
+    FileList base = {0};
+    b32 has_base = Repo_MergeBase(r, h.commit, theirs, &base_id);
+    if (has_base) base = Repo_CommitFiles(r, base_id);
+
+    FileList tf_orig = tf;
+    MergeLabels lb = Merge_Labels(arena, r, Str8Lit("HEAD"), has_base ? Hash_Short(arena, base_id) : Str8Lit("empty tree"), other);
+    TreeMerge tm = Merge_Trees(arena, r, base, has_base, ws.head, tf_orig, &lb);
+    if (!Merge_ApplyToWorktree(arena, r, &ws, &tm)) return 2;
+    for (String8Node *nd = tm.report.first; nd; nd = nd->next) OutF(&o, "%.*s\n", Str8Expand(nd->string));
 
     String8 subject = msg.size ? Message_Clean(arena, msg, b_false)
                                : Str8F(arena, "Merge %s '%.*s'\n", Repo_ReadBranch(r, other, &base_id) ? "branch" : "commit", Str8Expand(other));
-    if (nconf) {
-        for (u64 i = 0; i < nmark; i++) {
-            String8 abs = Str8PathJoin(arena, r->root, markers[i].path);
-            if (!OS_FileWriteAtomic(abs, markers[i].text, markers[i].exec ? 0755 : 0644)) OS_DieF("cannot write %.*s", Str8Expand(abs));
-        }
-        Worktree_Write(r, left_theirs, nleft);
+    if (tm.nconf) {
         String8List m = {0};
         Str8ListPush(arena, &m, subject);
         Str8ListPush(arena, &m, Str8Lit("\n# Conflicts:\n"));
-        for (u64 i = 0; i < nconf; i++) Str8ListPushF(arena, &m, "#\t%.*s\n", Str8Expand(conf[i].path));
-        conflicts_save(r, conf, nconf);
+        for (u64 i = 0; i < tm.nconf; i++) Str8ListPushF(arena, &m, "#\t%.*s\n", Str8Expand(tm.conf[i].path));
         OS_FileWriteAtomic(state_path(arena, r, "MERGE_MSG"), Str8ListJoin(arena, &m, Str8Lit("")), 0644);
         OS_FileWriteAtomic(state_path(arena, r, "MERGE_HEAD"), Str8F(arena, "%.*s\n", Str8Expand(HashToHex(arena, theirs))), 0644);
         OutF(&o, "Automatic merge failed; fix conflicts and then commit the result.\n");
-        Out_Flush(&o);
+        if (!quiet) Out_Flush(&o);
         return 1;
     }
 
@@ -489,12 +511,13 @@ i32 Cmd_Merge(Arena *arena, String8 *args, u32 count) {
     c.committer    = Config_Ident(arena, r, b_true);
     c.message      = subject;
     Hash id = Store_Put(r, Obj_Commit, Commit_Encode(arena, &c));
+    Repo_SetReflogMsg(r, Str8F(arena, "merge %.*s: Merge made by the 'gyt' strategy.", Str8Expand(other)));
     if (h.detached) Repo_SetHeadDetached(r, id); else Repo_WriteBranch(r, h.branch, id);
     OutF(&o, "Merge made by the 'gyt' strategy.\n");
     DiffOpts opts = { .stat = b_true };
-    Changes ch = Changes_Compute(arena, ws.head, merged, b_true, 0);
+    Changes ch = Changes_Compute(arena, ws.head, tm.merged, b_true, 0);
     Changes_Similar(arena, r, &ch, b_false, b_false);
     Diff_Render(&o, r, ch, &opts);
-    Out_Flush(&o);
+    if (!quiet) Out_Flush(&o);
     return 0;
 }

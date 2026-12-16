@@ -25,9 +25,11 @@ internal void detached_advice(Arena *arena, Repo *r, String8 what, Hash id) {
 
 /* switch HEAD to a branch (existing or new) or detach at a commit */
 internal i32 do_switch(Arena *arena, Repo *r, String8 branch, b32 create, b32 reset_existing, String8 start, b32 detach, b32 force, b32 quiet) {
-    if (Merge_Load(arena, r).active && !force) {
+    MergeState ms = Merge_Load(arena, r);
+    if (ms.active && !force) {
         OS_Die(Str8Lit("you are in the middle of a merge; commit it, or run 'gyt merge --abort' (or switch with -f to discard it)"));
     }
+    if (ms.count && !force) OS_Die(Str8Lit("you need to resolve your current index first"));
     Head h = Repo_Head(r);
     Hash target = h.commit;
     b32 have_target = h.has_commit;
@@ -56,14 +58,21 @@ internal i32 do_switch(Arena *arena, Repo *r, String8 branch, b32 create, b32 re
         Commit pc = Repo_ReadCommit(arena, r, h.commit);
         OS_EPrintF("Previous HEAD position was %.*s %.*s\n", Str8Expand(Hash_Short(arena, h.commit)), Str8Expand(Message_Subject(pc.message)));
     }
+    /* git's reflog wording: "checkout: moving from <where> to <what was asked>" */
+    String8 from = h.detached ? Hash_Short(arena, h.commit) : h.branch;
+    String8 to = create || !detach ? branch : start;
     if (create) {
+        Repo_SetReflogMsg(r, Str8F(arena, "branch: Created from %.*s", Str8Expand(start.size ? start : Str8Lit("HEAD"))));
         if (have_target) Repo_WriteBranch(r, branch, target);
+        Repo_SetReflogMsg(r, Str8F(arena, "checkout: moving from %.*s to %.*s", Str8Expand(from), Str8Expand(to)));
         Repo_SetHeadBranch(r, branch);
         if (!quiet) { Status_PrintLocalChanges(arena, r); OS_EPrintF(reset_existing ? "Switched to and reset branch '%.*s'\n" : "Switched to a new branch '%.*s'\n", Str8Expand(branch)); }
     } else if (detach) {
+        Repo_SetReflogMsg(r, Str8F(arena, "checkout: moving from %.*s to %.*s", Str8Expand(from), Str8Expand(to)));
         Repo_SetHeadDetached(r, target);
         if (!quiet) { Status_PrintLocalChanges(arena, r); detached_advice(arena, r, start, target); }
     } else {
+        Repo_SetReflogMsg(r, Str8F(arena, "checkout: moving from %.*s to %.*s", Str8Expand(from), Str8Expand(to)));
         Repo_SetHeadBranch(r, branch);
         if (!quiet) { Status_PrintLocalChanges(arena, r); OS_EPrintF("Switched to branch '%.*s'\n", Str8Expand(branch)); }
     }
@@ -80,10 +89,14 @@ i32 Cmd_Switch(Arena *arena, String8 *args, u32 count) {
         else if (Arg_Is(a, "-d") || Arg_Is(a, "--detach")) detach = b_true;
         else if (Arg_Is(a, "-f") || Arg_Is(a, "--force") || Arg_Is(a, "--discard-changes")) force = b_true;
         else if (Arg_Is(a, "-q") || Arg_Is(a, "--quiet")) quiet = b_true;
-        else if (a.size && a.str[0] == '-') OS_DieF("unknown option '%.*s'", Str8Expand(a));
+        else if (a.size > 1 && a.str[0] == '-') OS_DieF("unknown option '%.*s'", Str8Expand(a));
         else target = a;
     }
     Repo *r = Repo_OpenWork(arena);
+    if (Str8Match(target, Str8Lit("-"))) {                  /* the previous branch, from the reflog */
+        target = Repo_PreviousBranch(arena, r, 1);
+        if (!target.size) OS_Die(Str8Lit("no previous branch"));
+    }
     if (create) return do_switch(arena, r, newb, b_true, reset_b, target, b_false, force, quiet);
     if (!target.size && !detach) OS_Die(Str8Lit("missing branch or commit argument"));
     if (detach) return do_switch(arena, r, Str8(0, 0), b_false, b_false, target.size ? target : Str8Lit("HEAD"), b_true, force, quiet);
@@ -111,7 +124,7 @@ i32 Cmd_Checkout(Arena *arena, String8 *args, u32 count) {
         else if (Arg_Is(a, "--detach")) detach = b_true;
         else if (Arg_Is(a, "--ours")) side = 1;
         else if (Arg_Is(a, "--theirs")) side = 2;
-        else if (a.size && a.str[0] == '-') OS_DieF("unknown option '%.*s'", Str8Expand(a));
+        else if (a.size > 1 && a.str[0] == '-') OS_DieF("unknown option '%.*s'", Str8Expand(a));
         else pos[npos++] = a;
     }
     Repo *r = Repo_OpenWork(arena);
@@ -126,6 +139,10 @@ i32 Cmd_Checkout(Arena *arena, String8 *args, u32 count) {
         if (npos == 0) return Worktree_RestorePaths(r, &ps, 0, b_false, b_true);
         FileList src = Repo_CommitFiles(r, Repo_Resolve(r, pos[0]));
         return Worktree_RestorePaths(r, &ps, &src, b_true, b_true);
+    }
+    if (npos && Str8Match(pos[0], Str8Lit("-"))) {
+        pos[0] = Repo_PreviousBranch(arena, r, 1);
+        if (!pos[0].size) OS_Die(Str8Lit("no previous branch"));
     }
     if (create) return do_switch(arena, r, newb, b_true, reset_b, npos ? pos[0] : Str8(0, 0), b_false, force, quiet);
     if (!npos) OS_Die(Str8Lit("you must specify a branch or path to checkout"));
@@ -163,7 +180,7 @@ i32 Cmd_Branch(Arena *arena, String8 *args, u32 count) {
         else if (Arg_Is(a, "-v") || Arg_Is(a, "-vv") || Arg_Is(a, "--verbose")) verbose = b_true;
         else if (Arg_Is(a, "--show-current")) op = ShowCurrent;
         else if (Arg_Is(a, "-a") || Arg_Is(a, "--all") || Arg_Is(a, "-l") || Arg_Is(a, "--list") || Arg_Is(a, "-r")) {}
-        else if (a.size && a.str[0] == '-') OS_DieF("unknown option '%.*s'", Str8Expand(a));
+        else if (a.size > 1 && a.str[0] == '-') OS_DieF("unknown option '%.*s'", Str8Expand(a));
         else pos[npos++] = a;
     }
     if (op == List && npos) op = Create;
@@ -201,6 +218,7 @@ i32 Cmd_Branch(Arena *arena, String8 *args, u32 count) {
         if (Repo_ReadBranch(r, name, &existing) && !force) OS_DieF("a branch named '%.*s' already exists", Str8Expand(name));
         if (npos < 2 && !h.has_commit) OS_DieF("not a valid object name: '%.*s'", Str8Expand(h.branch));
         Hash at = npos >= 2 ? Repo_Resolve(r, pos[1]) : h.commit;
+        Repo_SetReflogMsg(r, Str8F(arena, "branch: Created from %.*s", Str8Expand(npos >= 2 ? pos[1] : Str8Lit("HEAD"))));
         Repo_WriteBranch(r, name, at);
         return 0;
     }
@@ -234,8 +252,21 @@ i32 Cmd_Branch(Arena *arena, String8 *args, u32 count) {
     }
     if (!Repo_ValidRefName(neu)) OS_DieF("'%.*s' is not a valid branch name", Str8Expand(neu));
     if (Repo_ReadBranch(r, neu, &tmp) && !force && !Str8Match(old, neu)) OS_DieF("a branch named '%.*s' already exists", Str8Expand(neu));
-    Repo_DeleteRef(r, Str8Cat2(arena, Str8Lit("refs/heads/"), old));
-    Repo_WriteBranch(r, neu, id);
+    /* the log moves with the branch */
+    String8 old_full = Str8Cat2(arena, Str8Lit("refs/heads/"), old), neu_full = Str8Cat2(arena, Str8Lit("refs/heads/"), neu);
+    ReflogEntry *hist = 0;
+    u64 nhist = Repo_ReadReflog(arena, r, old_full, &hist);
+    Repo_SetReflogMsg(r, Str8F(arena, "Branch: renamed %.*s to %.*s", Str8Expand(old_full), Str8Expand(neu_full)));
+    Repo_DeleteRef(r, old_full);
+    Repo_WriteRef(r, neu_full, id);
+    if (nhist) {
+        ReflogEntry *now = 0;
+        u64 nnow = Repo_ReadReflog(arena, r, neu_full, &now);
+        ReflogEntry *all = PushArrayNoZero(arena, ReflogEntry, nhist + nnow + 1);
+        MemCopy(all, hist, sizeof(ReflogEntry) * nhist);
+        MemCopy(all + nhist, now, sizeof(ReflogEntry) * nnow);
+        Repo_WriteReflog(r, neu_full, all, nhist + nnow);
+    }
     if (!h.detached && Str8Match(h.branch, old)) Repo_SetHeadBranch(r, neu);
     return 0;
 }
@@ -253,7 +284,7 @@ i32 Cmd_Tag(Arena *arena, String8 *args, u32 count) {
         else if (Arg_Is(a, "-f") || Arg_Is(a, "--force")) force = b_true;
         else if (Arg_Is(a, "-l") || Arg_Is(a, "--list")) list = b_true;
         else if (Arg_Is(a, "-a") || Arg_Is(a, "-m") || Arg_Is(a, "-s")) OS_Die(Str8Lit("annotated tags are not supported yet; use a lightweight tag"));
-        else if (a.size && a.str[0] == '-') OS_DieF("unknown option '%.*s'", Str8Expand(a));
+        else if (a.size > 1 && a.str[0] == '-') OS_DieF("unknown option '%.*s'", Str8Expand(a));
         else pos[npos++] = a;
     }
     Repo *r = Repo_Open(arena);

@@ -219,6 +219,7 @@ internal Link do_fetch(Arena *arena, Repo *r, RemoteSpec rs, b32 keep_open, b32 
         Hash old = {0};
         b32 had = Repo_ReadRef(r, local[i], &old);
         if (had && HashMatch(old, l.ad.ids[i])) continue;
+        Repo_SetReflogMsg(r, Str8F(arena, "fetch: %s", !had ? "storing head" : Repo_IsAncestor(r, old, l.ad.ids[i]) ? "fast-forward" : "forced-update"));
         Repo_WriteRef(r, local[i], l.ad.ids[i]);
         if (quiet) continue;
         if (!printed) { OS_EPrintF("From %.*s\n", Str8Expand(Url_Redact(arena, rs.url))); printed = b_true; }
@@ -328,6 +329,7 @@ i32 Cmd_Clone(Arena *arena, String8 *args, u32 count) {
         if (branch.size) OS_DieF("Remote branch %.*s not found in upstream origin", Str8Expand(branch));
         return 0;
     }
+    Repo_SetReflogMsg(r, Str8F(arena, "clone: from %.*s", Str8Expand(Url_Redact(arena, url))));
     Repo_WriteBranch(r, branch, tip);
     Repo_SetHeadBranch(r, branch);
     set_upstream(arena, r, branch, Str8Lit("origin"), branch);
@@ -347,10 +349,13 @@ i32 Cmd_Pull(Arena *arena, String8 *args, u32 count) {
     String8 pos[2] = {0};
     u32 npos = 0;
     b32 ff_only = b_false, quiet = b_false;
+    i32 rebase = -1;                                       /* -1: pull.rebase decides */
     for (u32 i = 0; i < count; i++) {
         if (Arg_Is(args[i], "--ff-only")) ff_only = b_true;
         else if (Arg_Is(args[i], "-q") || Arg_Is(args[i], "--quiet")) quiet = b_true;
-        else if (Arg_Is(args[i], "--no-rebase") || Arg_Is(args[i], "--ff") || Arg_Is(args[i], "--no-edit")) {}
+        else if (Arg_Is(args[i], "-r") || Arg_Is(args[i], "--rebase")) rebase = 1;
+        else if (Arg_Is(args[i], "--no-rebase")) rebase = 0;
+        else if (Arg_Is(args[i], "--ff") || Arg_Is(args[i], "--no-edit")) {}
         else if (args[i].size && args[i].str[0] == '-') OS_DieF("unknown option '%.*s'", Str8Expand(args[i]));
         else if (npos < 2) pos[npos++] = args[i];
     }
@@ -375,6 +380,14 @@ i32 Cmd_Pull(Arena *arena, String8 *args, u32 count) {
     String8 target = rs.name.size ? Str8F(arena, "refs/remotes/%.*s/%.*s", Str8Expand(rs.name), Str8Expand(branch)) : Str8F(arena, "refs/heads/%.*s", Str8Expand(branch));
     Hash tip;
     if (!Repo_ReadRef(r, target, &tip)) OS_DieF("couldn't find remote ref %.*s", Str8Expand(branch));
+    if (rebase < 0) rebase = Config_Bool(arena, r, Str8Lit("pull.rebase"), b_false);
+    if (rebase) {
+        String8 rargs[2];
+        u32 nr = 0;
+        if (quiet) rargs[nr++] = Str8Lit("-q");
+        rargs[nr++] = target;
+        return Cmd_Rebase(arena, rargs, nr);
+    }
     String8 margs[4];
     u32 nm = 0;
     if (ff_only) margs[nm++] = Str8Lit("--ff-only");
@@ -540,17 +553,17 @@ i32 Cmd_Push(Arena *arena, String8 *args, u32 count) {
         }
         if (rs.name.size && Str8HasPrefix(p->dst, Str8Lit("refs/heads/"))) {
             String8 tracking = Str8F(arena, "refs/remotes/%.*s/%.*s", Str8Expand(rs.name), Str8Expand(to));
+            Repo_SetReflogMsg(r, Str8Lit("update by push"));
             if (HashIsZero(p->neu)) Repo_DeleteRef(r, tracking); else Repo_WriteRef(r, tracking, p->neu);
         }
+        b32 track = set_up && rs.name.size && p->src.size && Str8HasPrefix(p->dst, Str8Lit("refs/heads/"));
+        if (track) set_upstream(arena, r, p->src, rs.name, to);       /* -u works with -q too */
         if (quiet) continue;
         if (HashIsZero(p->neu)) OS_EPrintF(" - [deleted]         %.*s\n", Str8Expand(to));
         else if (HashIsZero(p->old)) OS_EPrintF(" * %-17s %.*s -> %.*s\n", Str8HasPrefix(p->dst, Str8Lit("refs/tags/")) ? "[new tag]" : "[new branch]", Str8Expand(from), Str8Expand(to));
         else if (Store_Exists(r, p->old) && Repo_IsAncestor(r, p->old, p->neu)) OS_EPrintF("   %.*s..%.*s  %.*s -> %.*s\n", Str8Expand(Hash_Short(arena, p->old)), Str8Expand(Hash_Short(arena, p->neu)), Str8Expand(from), Str8Expand(to));
         else OS_EPrintF(" + %.*s...%.*s %.*s -> %.*s (forced update)\n", Str8Expand(Hash_Short(arena, p->old)), Str8Expand(Hash_Short(arena, p->neu)), Str8Expand(from), Str8Expand(to));
-        if (set_up && rs.name.size && p->src.size && Str8HasPrefix(p->dst, Str8Lit("refs/heads/"))) {
-            set_upstream(arena, r, p->src, rs.name, to);
-            OS_EPrintF("branch '%.*s' set up to track '%.*s/%.*s'.\n", Str8Expand(p->src), Str8Expand(rs.name), Str8Expand(to));
-        }
+        if (track) OS_EPrintF("branch '%.*s' set up to track '%.*s/%.*s'.\n", Str8Expand(p->src), Str8Expand(rs.name), Str8Expand(to));
     }
     if (failed) {
         OS_ErrorF("failed to push some refs to '%.*s'", Str8Expand(Url_Redact(arena, rs.url)));

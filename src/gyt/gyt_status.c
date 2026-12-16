@@ -159,6 +159,17 @@ void Status_PrintLong(Out *o, Repo *r, Head h, Status *st, b32 for_commit) {
     else OutF(o, "On branch %.*s\n", Str8Expand(h.branch));
     if (!h.detached && h.has_commit) print_tracking(o, r, h);
     if (!h.has_commit) OutF(o, "\nNo commits yet\n\n");
+    String8 rb_branch, rb_onto;
+    b32 rb_stopped;
+    if (Rebase_Status(arena, r, &rb_branch, &rb_onto, &rb_stopped)) {
+        OutF(o, "You are currently rebasing branch '%.*s' on '%.*s'.\n", Str8Expand(rb_branch), Str8Expand(rb_onto));
+        if (!for_commit) {
+            if (st->unmerged_count) OutF(o, "  (fix conflicts and then run \"gyt rebase --continue\")\n  (use \"gyt rebase --skip\" to skip this patch)\n");
+            else OutF(o, "  (all conflicts fixed: run \"gyt rebase --continue\")\n");
+            OutF(o, "  (use \"gyt rebase --abort\" to check out the original branch)\n");
+        }
+        OutF(o, "\n");
+    }
     if (st->merging && st->unmerged_count) {
         OutF(o, "You have unmerged paths.\n");
         if (!for_commit) OutF(o, "  (fix conflicts and run \"gyt commit\")\n  (use \"gyt merge --abort\" to abort the merge)\n");

@@ -244,6 +244,15 @@ b32 OS_Rename(String8 from, String8 to) {
     return rc == 0;
 }
 
+b32 OS_FileAppend(String8 path, String8 data) {
+    i32 fd;
+    WithCPath(p, path, fd = open(p, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644));
+    if (fd < 0) return b_false;
+    b32 ok = OS_WriteFull(fd, data);
+    close(fd);
+    return ok;
+}
+
 b32 OS_FileWriteAtomic(String8 path, String8 data, u32 mode) {
     ArenaTemp scratch = ScratchGet(0, 0);
     String8 tmp = Str8F(scratch.arena, "%.*s.tmp%d", Str8Expand(path), OS_GetPid());

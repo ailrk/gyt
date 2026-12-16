@@ -178,6 +178,23 @@ String8List Config_List(Arena *arena, Repo *r, b32 global_only, b32 local_only) 
 }
 
 /* "Name <email>" for author or committer; dies like git if unknown */
+/* for reflogs: never dies, like git falls back on the system's idea of the user */
+Ident Config_IdentSoft(Arena *arena, Repo *r) {
+    String8 name  = OS_GetEnv(Str8Lit("GYT_COMMITTER_NAME"));
+    String8 email = OS_GetEnv(Str8Lit("GYT_COMMITTER_EMAIL"));
+    if (!name.size)  name  = Config_GetOr(arena, r, Str8Lit("user.name"), Str8Lit(""));
+    if (!email.size) email = Config_GetOr(arena, r, Str8Lit("user.email"), Str8Lit(""));
+    if (!name.size || !email.size) {
+        String8 user = OS_GetEnv(Str8Lit("USER"));
+        if (!user.size) user = Str8Lit("unknown");
+        if (!name.size)  name  = user;
+        if (!email.size) email = Str8F(arena, "%.*s@localhost", Str8Expand(user));
+    }
+    Ident id = { name, email, OS_TimeUnix(), 0 };
+    id.tz = OS_TzOffsetMinutes(id.time);
+    return id;
+}
+
 Ident Config_Ident(Arena *arena, Repo *r, b32 committer) {
     Ident id = {0};
     String8 env_name  = OS_GetEnv(committer ? Str8Lit("GYT_COMMITTER_NAME")  : Str8Lit("GYT_AUTHOR_NAME"));

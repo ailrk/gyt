@@ -657,6 +657,53 @@ commit (`merge --continue` is `commit --no-edit`). `checkout --ours` /
 unrelated local changes. `reset` also ends a merge, and `switch` refuses
 while one is in progress.
 
+### 6.4 Rebase, stash and the reflog
+
+These three share the tree merge above (`Merge_Trees`, then
+`Merge_ApplyToWorktree`, which also records conflicts).
+
+**Reflog.** Every move of HEAD, a branch, a remote-tracking ref or
+`refs/stash` appends a line to `.gyt/logs/<ref>` in git's format
+(`<old> <new> <ident> <time> <tz>\t<why>`), with git's wording for the
+reason (`commit: ...`, `checkout: moving from a to b`, `reset: moving to
+HEAD~1`, `rebase (pick): ...`). The ref writers do the appending; a command
+only states its reason first. `HEAD@{n}`, `<branch>@{n}`, `@{n}` and
+`@{-n}` (the n-th previous branch; `checkout -` and `switch -`) resolve
+through it. Deleting a branch deletes its log, renaming moves it. `gc`
+treats every logged commit as reachable, and drops entries older than
+`gc.reflogExpire` (90 days; `gyt reflog expire --expire=now --all`
+empties them, so a following `gc --prune=now` can drop the commits).
+
+**Stash** stores what git does: a commit W of the working tree's tracked
+files whose parents are HEAD and a commit I of the index (and, with `-u`,
+a third parent U with the untracked files). `refs/stash` points at the
+newest W and its reflog is the stack (`stash@{n}`), so `drop` rewrites the
+log. `apply` is a three-way merge of W^1 -> W into the current index and
+working tree (the two-way rule taken from the index, so staged changes
+stay and local edits in the way stop it); afterwards the changes are
+unstaged again, except new files, or with `--index` the stashed index is
+merged in too. Conflicts are reported like a merge's (markers labelled
+"Updated upstream" / "Stashed changes"), and `pop` then keeps the stash.
+
+**Rebase** replays `<upstream>..HEAD` (merge commits left out, parents
+first) onto the new base with HEAD detached: each pick is the tree merge of
+(the commit's parent, HEAD, the commit), committed with the original
+author and message. A pick that changes nothing is dropped, which also
+drops commits that are already upstream. A conflict stops the rebase:
+status shows it, `gyt add` resolves, `--continue` commits what is staged
+with the original message, `--skip` drops the commit, `--abort` returns to
+the original branch and commit. When all picks are done the branch is
+moved to the result and checked out again. The state is in
+`.gyt/rebase-merge/` (head-name, onto, orig-head, todo, stopped).
+`pull --rebase` (or `pull.rebase=true`) fetches and rebases onto the
+upstream. Interactive rebase (`-i`) is not implemented.
+
+Run side by side with git on the same scenarios (rebase with a dropped
+duplicate, `--onto`, conflicts with `--continue`/`--skip`/`--abort`; stash
+push/apply/pop/`--index` and a conflicting pop; reflog after commits,
+checkouts, a reset and a rename), gyt leaves the same files, statuses,
+histories and reflog messages, differing only in commit ids.
+
 ---
 
 ## 7. Remotes
@@ -896,6 +943,7 @@ types; it is the place to start reading. The modules, lowest first:
 | `gyt_http` | the protocol over HTTP, client side (the server is in `gyt_serve`) |
 | `gyt_out` | buffered colored output, formatting, pager |
 | `gyt_merge` | merge: three-way per path, line merges, conflict state, abort/continue |
+| `gyt_stash`, `gyt_rebase` | stash and rebase, on top of the tree merge |
 | `gyt_stage`, `gyt_branch`, `gyt_inspect`, `gyt_remote`, `gyt_serve`, `gyt_extras` | the commands |
 
 ### 9.2 Memory
@@ -984,6 +1032,6 @@ What is missing, roughly in order:
 3. **Chunking:** a rule for long zero runs (FastCDC's weak spot, see the
    benchmark), and format-aware chunkers as plugins (tensor boundaries in
    model files, entries in archives).
-4. **Reflog, stash, rebase, annotated tags.**
+4. **Interactive rebase, annotated tags.**
 5. **Windows** (`os_win32.c`), `fsck`, and the CRDT
    mode (syncing application state between peers, local-first style).

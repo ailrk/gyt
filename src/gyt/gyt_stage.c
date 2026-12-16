@@ -387,10 +387,12 @@ i32 Cmd_Commit(Arena *arena, String8 *args, u32 count) {
     c.committer = Config_Ident(arena, r, b_true);
     c.message   = msg;
     Hash id = Store_Put(r, Obj_Commit, Commit_Encode(arena, &c));
+    Repo_SetReflogMsg(r, Str8F(arena, "commit%s: %.*s", amend ? " (amend)" : ms.active ? " (merge)" : !h.has_commit ? " (initial)" : "",
+                               Str8Expand(Message_Subject(msg))));
     if (h.detached) Repo_SetHeadDetached(r, id);
     else Repo_WriteBranch(r, h.branch, id);
     Index_Save(r);
-    if (ms.active) Merge_Clear(r);
+    Merge_Clear(r);                               /* a merge concluded, or conflicts all resolved */
 
     Gc_Auto(r, quiet);
     if (quiet) return 0;
@@ -512,6 +514,7 @@ i32 Cmd_Reset(Arena *arena, String8 *args, u32 count) {
         Index_Save(r);
     }
     if (have_target) {
+        Repo_SetReflogMsg(r, Str8F(arena, "reset: moving to %.*s", Str8Expand(rev.size ? rev : Str8Lit("HEAD"))));
         if (h.detached || !h.branch.size) Repo_SetHeadDetached(r, target);
         else Repo_WriteBranch(r, h.branch, target);
     }

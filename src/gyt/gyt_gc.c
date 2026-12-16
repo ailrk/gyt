@@ -141,6 +141,32 @@ internal void walk_push(Arena *arena, Hash **stack, u64 *top, u64 *cap, Hash h) 
     (*stack)[(*top)++] = h;
 }
 
+/* files under dir, as "<prefix>/<name>" paths */
+internal void log_files(Arena *arena, String8 dir, String8 prefix, String8List *out) {
+    OS_NameList names = OS_DirList(arena, dir);
+    for (u32 i = 0; i < names.count; i++) {
+        String8 p = Str8PathJoin(arena, dir, names.names[i]), rel = Str8PathJoin(arena, prefix, names.names[i]);
+        OS_Kind k = OS_StatPath(p).kind;
+        if (k == OS_Kind_Dir) log_files(arena, p, rel, out);
+        else if (k == OS_Kind_File) Str8ListPush(arena, out, rel);
+    }
+}
+
+/* drop reflog entries from before the cutoff (gc: gc.reflogExpire, 90 days) */
+internal void reflogs_expire(Arena *arena, Repo *r, u64 cutoff_unix) {
+    String8List logs = {0};
+    String8 logdir = Str8PathJoin(arena, r->dir, Str8Lit("logs"));
+    Str8ListPush(arena, &logs, Str8Lit("HEAD"));
+    log_files(arena, Str8PathJoin(arena, logdir, Str8Lit("refs")), Str8Lit("refs"), &logs);
+    for (String8Node *n = logs.first; n; n = n->next) {
+        if (Str8Match(n->string, Str8Lit("refs/stash"))) continue;          /* stashes stay until dropped */
+        ReflogEntry *v = 0;
+        u64 cnt = Repo_ReadReflog(arena, r, n->string, &v), keep = 0;
+        for (u64 k = 0; k < cnt; k++) if ((u64)v[k].who.time > cutoff_unix) v[keep++] = v[k];
+        if (keep != cnt) Repo_WriteReflog(r, n->string, v, keep);
+    }
+}
+
 /* every object reachable from refs, HEAD and the index. Commits, trees,
  * manifests and nodes are read; chunks are leaves and only marked. Dies
  * if something reachable is missing, before gc has deleted anything. */
@@ -156,6 +182,25 @@ internal HashSet reachable(Arena *arena, Repo *r, u64 *roots_out) {
     }
     Head h = Repo_Head(r);
     if (h.has_commit) { walk_push(arena, &stack, &top, &cap, h.commit); roots++; }
+    /* everything a reflog remembers (HEAD@{n}, stash@{n}) stays: that's the
+     * safety net after a reset or a rebase */
+    String8List logs = {0};
+    String8 logdir = Str8PathJoin(arena, r->dir, Str8Lit("logs"));
+    if (OS_StatPath(Str8PathJoin(arena, logdir, Str8Lit("HEAD"))).kind == OS_Kind_File) Str8ListPush(arena, &logs, Str8Lit("HEAD"));
+    String8List logrefs = {0};
+    log_files(arena, Str8PathJoin(arena, logdir, Str8Lit("refs")), Str8Lit("refs"), &logrefs);
+    for (String8Node *n = logrefs.first; n; n = n->next) Str8ListPush(arena, &logs, n->string);
+    for (String8Node *n = logs.first; n; n = n->next) {
+        ReflogEntry *v = 0;
+        u64 cnt = Repo_ReadReflog(arena, r, n->string, &v);
+        for (u64 k = 0; k < cnt; k++) {
+            Hash ids[2] = { v[k].old, v[k].neu };
+            for (u32 q = 0; q < 2; q++) {
+                if (HashIsZero(ids[q]) || !Store_Exists(r, ids[q])) continue;
+                walk_push(arena, &stack, &top, &cap, ids[q]); roots++;
+            }
+        }
+    }
     if (!r->bare) {
         Index_Load(r);
         for (u64 i = 0; i < r->index.count; i++) {
@@ -252,6 +297,9 @@ internal u64 parse_expire(String8 s, u64 now) {
 internal void gc_full(Arena *arena, Repo *r, u64 expire, b32 quiet) {
     u64 now = OS_TimeUnixNs();
     Pack_RemoveStale(r, now - DAY_NS);
+    String8 rexp = Config_GetOr(arena, r, Str8Lit("gc.reflogexpire"), Str8Lit("90.days.ago"));
+    u64 rcut = parse_expire(rexp, now);
+    if (rcut) reflogs_expire(arena, r, rcut / 1000000000ull);
     u64 roots = 0;
     HashSet keep = reachable(arena, r, &roots);
     u64 reachable_count = keep.count;
@@ -402,5 +450,31 @@ i32 Cmd_Gc(Arena *arena, String8 *args, u32 count) {
         gc_full(arena, r, parse_expire(prune, OS_TimeUnixNs()), quiet);
     }
     gc_unlock(r);
+    return 0;
+}
+
+/* reflog expire [--expire=<when>] [--all | <ref>...]: what gc does to old
+ * entries, now (--expire=now empties them, so gc can prune) */
+i32 Reflog_ExpireCmd(Arena *arena, Repo *r, String8 *args, u32 count) {
+    String8 when = Config_GetOr(arena, r, Str8Lit("gc.reflogexpire"), Str8Lit("90.days.ago"));
+    b32 all = b_false;
+    String8List refs = {0};
+    for (u32 i = 0; i < count; i++) {
+        if (Str8HasPrefix(args[i], Str8Lit("--expire="))) when = Str8Skip(args[i], 9);
+        else if (Arg_Is(args[i], "--all")) all = b_true;
+        else if (args[i].size && args[i].str[0] == '-') OS_DieF("unknown option '%.*s'", Str8Expand(args[i]));
+        else Str8ListPush(arena, &refs, args[i]);
+    }
+    u64 cut = parse_expire(when, OS_TimeUnixNs());
+    if (!cut) return 0;
+    if (all) { reflogs_expire(arena, r, cut / 1000000000ull); return 0; }
+    for (String8Node *n = refs.first; n; n = n->next) {
+        String8 full = Repo_FullRefName(arena, r, n->string);
+        if (!full.size) OS_DieF("'%.*s' is not a ref", Str8Expand(n->string));
+        ReflogEntry *v = 0;
+        u64 cnt = Repo_ReadReflog(arena, r, full, &v), keep = 0;
+        for (u64 k = 0; k < cnt; k++) if ((u64)v[k].who.time > cut / 1000000000ull) v[keep++] = v[k];
+        if (keep != cnt) Repo_WriteReflog(r, full, v, keep);
+    }
     return 0;
 }

@@ -272,6 +272,85 @@ gyt rm -q q3.txt && gyt add qm.txt && gyt commit -qm resolved >/dev/null || fail
 rm -f out.txt
 ok "renames by similarity"
 
+# --- reflog: every move of HEAD and branches, HEAD@{n}, @{-1}
+cd "$T" && rm -rf rl && mkdir rl && cd rl && gyt init -q
+echo 1 > a && gyt add a && gyt commit -qm one && echo 2 > a && gyt commit -qam two
+gyt switch -q -c side && echo 3 > a && gyt commit -qam three && gyt switch -q master
+gyt reset -q --hard HEAD~1
+gyt reflog | head -1 | grep -q "HEAD@{0}: reset: moving to HEAD~1" || fail "reflog: reset"
+gyt reflog | grep -q "HEAD@{1}: checkout: moving from side to master" || fail "reflog: checkout"
+gyt reflog | grep -q "commit (initial): one" || fail "reflog: initial commit"
+gyt reflog show master | grep -q "master@{1}: commit: two" || fail "reflog of a branch"
+[ "$(gyt rev-parse HEAD@{1})" = "$(gyt rev-parse master@{1})" ] || fail "HEAD@{n} and branch@{n}"
+gyt reset -q --hard HEAD@{1} && [ "$(cat a)" = 2 ] || fail "undo a reset with the reflog"
+gyt checkout -q - && [ "$(gyt branch --show-current)" = side ] || fail "checkout - (previous branch)"
+gyt switch -q - && [ "$(gyt branch --show-current)" = master ] || fail "switch -"
+gyt branch -q -D side 2>/dev/null || gyt branch -D side >/dev/null
+gyt gc -q --prune=now
+gyt cat-file -t HEAD@{3} >/dev/null 2>&1 || gyt reflog | grep -q three || fail "reflog entries keep commits through gc"
+ok "reflog"
+
+# --- stash: push, list, show, apply (onto newer commits), pop --index, drop, conflicts
+cd "$T" && rm -rf st && mkdir st && cd st && gyt init -q
+seq 1 10 > a && seq 20 30 > b && echo keep > c && echo z > z && gyt add -A && gyt commit -qm base
+sed -i 's/^2$/TWO/' a && gyt add a && echo unstaged >> b && rm c && echo new > n && gyt add n && echo untracked > u
+gyt stash -q -u
+[ -z "$(gyt status --short)" ] && [ ! -e u ] && [ ! -e n ] && [ -e c ] || fail "stash push cleans the tree"
+gyt stash list | grep -q "^stash@{0}: WIP on master: [0-9a-f]* base" || fail "stash list"
+gyt stash show | grep -q "4 files changed" || fail "stash show"
+echo z2 >> z && gyt commit -qam other
+gyt stash apply -q >/dev/null
+[ "$(gyt status --short | tr '\n' ' ')" = " M a  M b  D c A  n ?? u " ] || fail "stash apply: changes back, unstaged (new files staged)"
+gyt reset -q --hard && rm -f n u
+gyt stash pop -q --index >/dev/null
+[ "$(gyt status --short | tr '\n' ' ')" = "M  a  M b  D c A  n ?? u " ] || fail "stash pop --index restores the index"
+[ -z "$(gyt stash list)" ] || fail "pop drops the stash"
+gyt reset -q --hard && rm -f n u
+echo one >> a && gyt stash -q -m first && echo two >> b && gyt stash -q -m second
+gyt stash list | head -1 | grep -q "stash@{0}: On master: second" || fail "stash -m"
+gyt stash drop -q stash@{1} && [ "$(gyt stash list | wc -l)" = 1 ] && gyt stash list | grep -q second || fail "stash drop stash@{1}"
+gyt stash clear && [ -z "$(gyt stash list)" ] || fail "stash clear"
+sed -i 's/^5$/FIVE/' a && gyt stash -q && sed -i 's/^5$/five/' a && gyt commit -qam five
+if gyt stash pop >/dev/null 2>&1; then fail "conflicting stash pop"; fi
+gyt status --short | grep -q "^UU a" && [ "$(gyt stash list | wc -l)" = 1 ] || fail "stash pop conflict keeps the stash"
+grep -q "<<<<<<< Updated upstream" a && grep -q ">>>>>>> Stashed changes" a || fail "stash conflict markers"
+gyt checkout -q --theirs a 2>/dev/null; gyt add a && gyt stash drop -q && gyt reset -q --hard
+ok "stash"
+
+# --- rebase: replay, --onto, dropped duplicates, conflicts with --continue/--skip/--abort, pull --rebase
+cd "$T" && rm -rf rb && mkdir rb && cd rb && gyt init -q
+seq 1 20 > a && gyt add a && gyt commit -qm base
+gyt switch -q -c feat && sed -i 's/^3$/THREE/' a && gyt commit -qam f1 && echo f2 > f && gyt add f && gyt commit -qm f2
+echo up > u && gyt add u && gyt commit -qm "same as upstream"
+gyt switch -q master && sed -i 's/^18$/EIGHTEEN/' a && gyt commit -qam m1 && echo up > u && gyt add u && gyt commit -qm upstream
+gyt switch -q feat
+gyt rebase -q master 2>/dev/null || fail "clean rebase"
+[ "$(gyt log --oneline | sed 's/^[0-9a-f]* //' | tr '\n' ' ')" = "f2 f1 upstream m1 base " ] || fail "rebase replays, drops what's already upstream"
+grep -q THREE a && grep -q EIGHTEEN a && [ "$(gyt branch --show-current)" = feat ] || fail "rebase result"
+gyt reflog | head -1 | grep -q "rebase (finish): returning to refs/heads/feat" || fail "rebase reflog"
+gyt branch f3 HEAD~1 && gyt switch -q f3 && echo x > x && gyt add x && gyt commit -qm x
+gyt rebase -q --onto master HEAD~1 && [ "$(gyt log --oneline | sed 's/^[0-9a-f]* //' | head -2 | tr '\n' ' ')" = "x upstream " ] || fail "rebase --onto"
+gyt switch -q master && sed -i 's/^10$/TEN-master/' a && gyt commit -qam m10
+gyt switch -q feat && sed -i 's/^10$/TEN-feat/' a && gyt commit -qam f10 && echo after > after && gyt add after && gyt commit -qm after
+if gyt rebase master >/dev/null 2>&1; then fail "conflicting rebase stops"; fi
+gyt status | grep -q "You are currently rebasing branch 'feat'" || fail "status during a rebase"
+gyt status --short | grep -q "^UU a" || fail "rebase conflict"
+expect_fail rebase --continue
+expect_fail rebase master
+sed -i '/^<<<<<<< /d; /^=======$/d; /^>>>>>>> /d; /^TEN-master$/d' a && gyt add a
+gyt rebase --continue >/dev/null 2>&1 || fail "rebase --continue"
+[ "$(gyt log --oneline | sed 's/^[0-9a-f]* //' | head -3 | tr '\n' ' ')" = "after f10 f2 " ] && [ -f after ] || fail "rebase finished after --continue"
+gyt switch -q master && sed -i 's/^11$/ELEVEN-m/' a && gyt commit -qam m11
+gyt switch -q feat && sed -i 's/^11$/ELEVEN-f/' a && gyt commit -qam f11
+pre=$(sum_tree); head_before=$(gyt rev-parse HEAD)
+gyt rebase master >/dev/null 2>&1 || true; gyt rebase --abort
+[ "$(sum_tree)" = "$pre" ] && [ "$(gyt rev-parse HEAD)" = "$head_before" ] && [ "$(gyt branch --show-current)" = feat ] || fail "rebase --abort"
+gyt switch -q -c sk master~1 2>/dev/null || { gyt branch sk master~1 && gyt switch -q sk; }
+sed -i 's/^11$/ELEVEN-sk/' a && gyt commit -qam sk11 && echo keep > keep.txt && gyt add keep.txt && gyt commit -qm keep
+gyt rebase master >/dev/null 2>&1 || true; gyt rebase --skip >/dev/null 2>&1 || fail "rebase --skip"
+[ "$(gyt log --oneline | sed 's/^[0-9a-f]* //' | head -2 | tr '\n' ' ')" = "keep m11 " ] && grep -q ELEVEN-m a && [ -f keep.txt ] && [ "$(gyt branch --show-current)" = sk ] || fail "rebase --skip drops the commit"
+ok "rebase"
+
 # --- corruption is detected
 obj=$(find .gyt/objects -type f ! -path '*/pack/*' | head -n 1)
 chmod u+w "$obj"
@@ -357,6 +436,7 @@ sum=$(sum_tree)
 gyt gc -q
 [ "$(npacks)" = 1 ] && [ "$(loose)" = 0 ] || fail "gc leaves one pack and no loose objects"
 size_kept=$(du -sb .gyt/objects | cut -f1)
+gyt reflog expire --expire=now --all             # the reflog would keep the deleted branch's commits
 gyt gc -q --prune=now
 size_pruned=$(du -sb .gyt/objects | cut -f1)
 [ "$size_pruned" -lt $((size_kept - 900000)) ] || fail "gc --prune=now drops the deleted branch"

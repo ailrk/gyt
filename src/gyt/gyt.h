@@ -41,6 +41,8 @@
  *                 or plain HTTP with --http), http-backend (CGI)
  *   gyt_out       buffered/colored output, formatting helpers, pager
  *   gyt_merge     merge: three-way per path, line merges, conflict state
+ *   gyt_stash     stash (commits of the index and working tree; refs/stash's reflog)
+ *   gyt_rebase    rebase (replaying commits with the tree merge)
  *   commands      gyt_stage (add rm mv commit restore reset), gyt_branch
  *                 (checkout switch branch tag), gyt_inspect (init config
  *                 log show and plumbing), gyt_diff (diff), gyt_extras (stats
@@ -195,6 +197,7 @@ typedef struct {
     b32        dry_store;     /* Store_Put computes ids but writes nothing (hash-object) */
     i32        pack_mode;     /* GYT_PACK: -1 never, 0 by size, 1 always */
     PackState  packs;
+    String8    reflog_msg;    /* why refs are moving, for the reflog (Repo_SetReflogMsg) */
     b32        no_stat_cache; /* GYT_NO_CACHE: re-hash tracked files instead of trusting stat info */
     SnapStats  stats;         /* updated atomically */
 } Repo;
@@ -247,6 +250,10 @@ void      Pack_RemoveStale(Repo *r, u64 older_than_ns);      /* dead writers' tm
 
 /* gc (gyt_gc.c) */
 void      Gc_Auto(Repo *r, b32 quiet);          /* cheap repack when there are many loose objects or packs */
+i32       Reflog_ExpireCmd(Arena *arena, Repo *r, String8 *args, u32 count);   /* reflog expire */
+
+/* rebase in progress (gyt_rebase.c): its branch, short onto, stopped on a conflict */
+b32       Rebase_Status(Arena *arena, Repo *r, String8 *branch, String8 *onto, b32 *stopped);
 
 String8  Manifest_Encode(Arena *arena, Manifest *m);
 Manifest Manifest_Decode(Arena *arena, String8 s);
@@ -296,6 +303,19 @@ void     Repo_WriteSymref(Repo *r, String8 full, String8 target);
  * the ref currently has `old` (zero = must not exist); zero `neu` deletes */
 b32      Repo_UpdateRef(Repo *r, String8 full, Hash old, Hash neu, String8 *why);
 b32      Repo_ReadBranch(Repo *r, String8 name, Hash *out);  /* refs/heads/<name> */
+
+/* reflogs (.gyt/logs/<ref>), like git's: every move of HEAD, a branch, a
+ * remote-tracking ref or refs/stash, with who, when and why. The ref
+ * writers above append to them; commands say why first. */
+typedef struct { Hash old, neu; Ident who; String8 msg; } ReflogEntry;
+void     Repo_SetReflogMsg(Repo *r, String8 msg);            /* first line; until changed */
+void     Repo_SetReflogDefault(String8 cmd);                 /* when a command sets none (main) */
+u64      Repo_ReadReflog(Arena *arena, Repo *r, String8 full, ReflogEntry **out);   /* oldest first */
+void     Repo_WriteReflog(Repo *r, String8 full, ReflogEntry *v, u64 n);           /* replace it (stash drop) */
+void     Repo_AppendReflog(Repo *r, String8 full, Hash old, Hash neu);
+String8  Repo_ReflogPath(Arena *arena, Repo *r, String8 full);
+String8  Repo_PreviousBranch(Arena *arena, Repo *r, u64 n);    /* @{-n}: from HEAD's reflog, empty if none */
+String8  Repo_FullRefName(Arena *arena, Repo *r, String8 name);  /* "master" -> "refs/heads/master", like revision lookup; empty if none */
 void     Repo_WriteBranch(Repo *r, String8 name, Hash id);
 
 b32      Repo_TryResolve(Repo *r, String8 rev, Hash *out);   /* HEAD, @, refs, hex prefix, ~N, ^N */
@@ -321,6 +341,7 @@ b32      Config_Bool(Arena *arena, Repo *r, String8 key, b32 def);
 b32      Config_Set(Arena *arena, String8 path, String8 key, String8 value); /* value.str == 0: unset */
 String8List Config_List(Arena *arena, Repo *r, b32 global_only, b32 local_only);
 Ident    Config_Ident(Arena *arena, Repo *r, b32 committer); /* dies like git if unknown */
+Ident    Config_IdentSoft(Arena *arena, Repo *r);             /* never dies (reflogs) */
 
 /* ------------------------------------------------------------------ */
 /* paths, pathspecs, ignore and attribute rules, index, scan (gyt_index.c) */
@@ -559,6 +580,21 @@ void       Merge_Resolve(Repo *r, Pathspec *ps);   /* add/rm: matching conflicts
 void       Merge_Clear(Repo *r);                   /* the merge is committed or abandoned */
 i32        Merge_CheckoutSide(Repo *r, Pathspec *ps, b32 theirs);   /* checkout --ours/--theirs */
 
+/* the three-way merge of trees (merge, stash apply, rebase's picks): per
+ * path, line merges for text, renames followed, conflicts collected */
+typedef struct { String8 ours_label, base_label, theirs_label; b32 diff3; } MergeLabels;
+typedef struct { String8 path; String8 text; b32 exec; } MarkerFile;
+typedef struct {
+    FileList       merged;         /* the index after the merge (ours at conflicts) */
+    MergeConflict *conf;    u64 nconf;
+    MarkerFile    *markers; u64 nmark;       /* conflicted text, with markers */
+    FileRef      **left_theirs; u64 nleft;   /* deleted by us: their version goes in the tree */
+    String8List    report;         /* "Auto-merging x", "CONFLICT (...)" lines */
+} TreeMerge;
+MergeLabels Merge_Labels(Arena *arena, Repo *r, String8 ours, String8 base, String8 theirs);   /* + merge.conflictStyle */
+TreeMerge   Merge_Trees(Arena *arena, Repo *r, FileList base, b32 has_base, FileList ours, FileList theirs, MergeLabels *lb);
+b32         Merge_ApplyToWorktree(Arena *arena, Repo *r, WorkState *ws, TreeMerge *tm);    /* records conflicts too */
+
 /* ------------------------------------------------------------------ */
 /* commands */
 
@@ -570,6 +606,6 @@ CmdFn Cmd_Init, Cmd_Add, Cmd_Rm, Cmd_Mv, Cmd_Commit, Cmd_Status, Cmd_Restore, Cm
       Cmd_Config, Cmd_RevParse, Cmd_CatFile, Cmd_LsFiles, Cmd_LsTree, Cmd_HashObject,
       Cmd_CheckIgnore, Cmd_CheckAttr,
       Cmd_Clone, Cmd_Fetch, Cmd_Pull, Cmd_Push, Cmd_Remote, Cmd_LsRemote, Cmd_Serve, Cmd_Daemon, Cmd_HttpBackend,
-      Cmd_Stats, Cmd_Chunk, Cmd_Sysinfo, Cmd_Gc;
+      Cmd_Stats, Cmd_Chunk, Cmd_Sysinfo, Cmd_Gc, Cmd_Reflog, Cmd_Stash, Cmd_Rebase;
 
 #endif /* GYT_H */

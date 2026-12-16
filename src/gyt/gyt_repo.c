@@ -142,6 +142,103 @@ b32 Repo_ValidRefName(String8 n) {
     return b_true;
 }
 
+/* ------------------------------------------------------------------ */
+/* reflogs */
+
+global String8 g_reflog_default;
+
+void Repo_SetReflogDefault(String8 cmd) { g_reflog_default = cmd; }
+
+void Repo_SetReflogMsg(Repo *r, String8 msg) {
+    usize nl = Str8FindByte(msg, '\n');
+    r->reflog_msg = Str8Copy(r->arena, Str8Trim(nl == STR8_NOT_FOUND ? msg : Str8Prefix(msg, nl)));
+}
+
+String8 Repo_ReflogPath(Arena *arena, Repo *r, String8 full) {
+    return Str8F(arena, "%.*s/logs/%.*s", Str8Expand(r->dir), Str8Expand(full));
+}
+
+/* git logs HEAD, branches and remote-tracking refs (core.logAllRefUpdates,
+ * on in repositories with a working tree), and refs/stash always */
+internal b32 reflog_wanted(Repo *r, String8 full) {
+    if (Str8Match(full, Str8Lit("refs/stash"))) return b_true;
+    if (r->bare) return b_false;
+    return Str8Match(full, Str8Lit("HEAD")) || Str8HasPrefix(full, Str8Lit("refs/heads/")) || Str8HasPrefix(full, Str8Lit("refs/remotes/"));
+}
+
+internal String8 reflog_line(Arena *arena, ReflogEntry *e) {
+    return Str8F(arena, "%.*s %.*s %.*s\t%.*s\n", Str8Expand(HashToHex(arena, e->old)), Str8Expand(HashToHex(arena, e->neu)),
+                 Str8Expand(Ident_Format(arena, e->who)), Str8Expand(e->msg));
+}
+
+void Repo_AppendReflog(Repo *r, String8 full, Hash old, Hash neu) {
+    if (!reflog_wanted(r, full)) return;
+    ArenaTemp t = ScratchGet(0, 0);
+    ReflogEntry e = { old, neu, Config_IdentSoft(t.arena, r), r->reflog_msg.size ? r->reflog_msg : g_reflog_default };
+    String8 path = Repo_ReflogPath(t.arena, r, full);
+    OS_MkDirP(Str8PathDir(path));
+    OS_FileAppend(path, reflog_line(t.arena, &e));
+    ScratchRelease(t);
+}
+
+u64 Repo_ReadReflog(Arena *arena, Repo *r, String8 full, ReflogEntry **out) {
+    String8 text = OS_FileRead(arena, Repo_ReflogPath(arena, r, full));
+    u64 lines = 0;
+    for (usize i = 0; i < text.size; i++) lines += text.str[i] == '\n';
+    ReflogEntry *v = PushArray(arena, ReflogEntry, lines + 1);
+    u64 n = 0;
+    while (text.size) {
+        String8 line = Str8Eat(&text, '\n');
+        usize tab = Str8FindByte(line, '\t');
+        String8 head = tab == STR8_NOT_FOUND ? line : Str8Prefix(line, tab);
+        ReflogEntry *e = &v[n];
+        if (!HashFromHex(Str8Eat(&head, ' '), &e->old) || !HashFromHex(Str8Eat(&head, ' '), &e->neu)) continue;
+        usize gt = Str8FindByteRev(head, '>');
+        if (gt != STR8_NOT_FOUND) {
+            usize lt = Str8FindByte(head, '<');
+            e->who.name  = lt == STR8_NOT_FOUND ? head : Str8Trim(Str8Prefix(head, lt));
+            e->who.email = lt == STR8_NOT_FOUND ? Str8Lit("") : Str8Substr(head, lt + 1, gt);
+            String8 when = Str8Trim(Str8Skip(head, gt + 1));
+            e->who.time = Str8ToI64(Str8Eat(&when, ' '));
+            if (when.size) {
+                i32 sign = when.str[0] == '-' ? -1 : 1;
+                u64 hhmm = Str8ToU64(Str8Skip(when, 1), 10);
+                e->who.tz = sign * (i32)((hhmm / 100) * 60 + hhmm % 100);
+            }
+        }
+        e->msg = tab == STR8_NOT_FOUND ? Str8Lit("") : Str8Skip(line, tab + 1);
+        n++;
+    }
+    *out = v;
+    return n;
+}
+
+void Repo_WriteReflog(Repo *r, String8 full, ReflogEntry *v, u64 n) {
+    ArenaTemp t = ScratchGet(0, 0);
+    String8 path = Repo_ReflogPath(t.arena, r, full);
+    if (!n) { OS_FileDelete(path); ScratchRelease(t); return; }
+    String8List l = {0};
+    for (u64 i = 0; i < n; i++) Str8ListPush(t.arena, &l, reflog_line(t.arena, &v[i]));
+    OS_MkDirP(Str8PathDir(path));
+    if (!OS_FileWriteAtomic(path, Str8ListJoin(t.arena, &l, Str8Lit("")), 0644)) OS_DieF("cannot write %.*s", Str8Expand(path));
+    ScratchRelease(t);
+}
+
+/* the ref HEAD points at ("refs/heads/x"), or empty when detached */
+internal String8 head_target(Arena *arena, Repo *r) {
+    String8 s = Str8Trim(OS_FileRead(arena, Str8PathJoin(arena, r->dir, Str8Lit("HEAD"))));
+    return Str8HasPrefix(s, Str8Lit("ref: ")) ? Str8Skip(s, 5) : Str8(0, 0);
+}
+
+/* log a move of `full`, and of HEAD too when HEAD points at it */
+internal void reflog_ref_moved(Repo *r, String8 full, Hash old, Hash neu) {
+    if (HashMatch(old, neu)) return;
+    Repo_AppendReflog(r, full, old, neu);
+    ArenaTemp t = ScratchGet(0, 0);
+    if (Str8Match(head_target(t.arena, r), full)) Repo_AppendReflog(r, Str8Lit("HEAD"), old, neu);
+    ScratchRelease(t);
+}
+
 b32 Repo_ReadRef(Repo *r, String8 full, Hash *out) {
     ArenaTemp scratch = ScratchGet(0, 0);
     String8 s = Str8Trim(OS_FileRead(scratch.arena, Str8PathJoin(scratch.arena, r->dir, full)));
@@ -181,12 +278,14 @@ b32 Repo_UpdateRef(Repo *r, String8 full, Hash old, Hash neu, String8 *why) {
             OS_Close(fd);
             OS_FileDelete(path);
             OS_FileDelete(lock);
+            OS_FileDelete(Repo_ReflogPath(scratch.arena, r, full));
             ok = b_true;
         } else {
             OS_WriteAll(fd, Str8Cat2(scratch.arena, HashToHex(scratch.arena, neu), Str8Lit("\n")));
             OS_Close(fd);
             ok = OS_Rename(lock, path);
             if (!ok) { *why = Str8Lit("failed to write"); OS_FileDelete(lock); }
+            else reflog_ref_moved(r, full, cur, neu);
         }
     }
     ScratchRelease(scratch);
@@ -197,8 +296,12 @@ void Repo_WriteRef(Repo *r, String8 full, Hash id) {
     ArenaTemp scratch = ScratchGet(0, 0);
     String8 path = Str8PathJoin(scratch.arena, r->dir, full);
     OS_MkDirP(Str8PathDir(path));
+    Hash old = {0};
+    String8 cur = Str8Trim(OS_FileRead(scratch.arena, path));
+    if (!HashFromHex(cur, &old)) MemZero(&old, sizeof(old));
     String8 body = Str8Cat2(scratch.arena, HashToHex(scratch.arena, id), Str8Lit("\n"));
     if (!OS_FileWriteAtomic(path, body, 0644)) OS_DieF("cannot write ref %.*s", Str8Expand(full));
+    reflog_ref_moved(r, full, old, id);
     ScratchRelease(scratch);
 }
 
@@ -207,6 +310,7 @@ b32 Repo_DeleteRef(Repo *r, String8 full) {
     String8 path = Str8PathJoin(scratch.arena, r->dir, full);
     b32 had = OS_StatPath(path).kind == OS_Kind_File;
     OS_FileDelete(path);
+    OS_FileDelete(Repo_ReflogPath(scratch.arena, r, full));      /* git drops a deleted branch's log */
     /* prune empty parent dirs below refs/<kind> */
     for (String8 d = Str8PathDir(full); Str8FindByte(Str8Skip(d, 5), '/') != STR8_NOT_FOUND; d = Str8PathDir(d)) {
         if (!OS_RmDir(Str8PathJoin(scratch.arena, r->dir, d))) break;
@@ -243,17 +347,33 @@ Head Repo_Head(Repo *r) {
     return h;
 }
 
+/* HEAD's commit before a change to HEAD itself (zero if unborn) */
+internal Hash head_commit_now(Repo *r) {
+    Hash id = {0};
+    ArenaTemp t = ScratchGet(0, 0);
+    String8 s = Str8Trim(OS_FileRead(t.arena, Str8PathJoin(t.arena, r->dir, Str8Lit("HEAD"))));
+    if (Str8HasPrefix(s, Str8Lit("ref: "))) { if (!Repo_ReadRef(r, Str8Skip(s, 5), &id)) MemZero(&id, sizeof(id)); }
+    else if (!HashFromHex(s, &id)) MemZero(&id, sizeof(id));
+    ScratchRelease(t);
+    return id;
+}
+
 void Repo_SetHeadBranch(Repo *r, String8 name) {
     ArenaTemp scratch = ScratchGet(0, 0);
+    Hash old = head_commit_now(r), neu = {0};
+    b32 same = Str8Match(head_target(scratch.arena, r), Str8F(scratch.arena, "refs/heads/%.*s", Str8Expand(name)));
     String8 body = Str8F(scratch.arena, "ref: refs/heads/%.*s\n", Str8Expand(name));
     OS_FileWriteAtomic(Str8PathJoin(scratch.arena, r->dir, Str8Lit("HEAD")), body, 0644);
+    if (!same && Repo_ReadBranch(r, name, &neu)) Repo_AppendReflog(r, Str8Lit("HEAD"), old, neu);   /* even between branches at one commit */
     ScratchRelease(scratch);
 }
 
 void Repo_SetHeadDetached(Repo *r, Hash id) {
     ArenaTemp scratch = ScratchGet(0, 0);
+    Hash old = head_commit_now(r);
     String8 body = Str8Cat2(scratch.arena, HashToHex(scratch.arena, id), Str8Lit("\n"));
     OS_FileWriteAtomic(Str8PathJoin(scratch.arena, r->dir, Str8Lit("HEAD")), body, 0644);
+    Repo_AppendReflog(r, Str8Lit("HEAD"), old, id);
     ScratchRelease(scratch);
 }
 
@@ -315,14 +435,82 @@ internal b32 resolve_prefix(Repo *r, String8 prefix, Hash *out) {
     return b_false;
 }
 
+String8 Repo_FullRefName(Arena *arena, Repo *r, String8 name) {
+    Hash id;
+    if (Str8Match(name, Str8Lit("HEAD"))) return Str8Lit("HEAD");
+    if (Str8Match(name, Str8Lit("stash"))) return Str8Lit("refs/stash");
+    if (Str8HasPrefix(name, Str8Lit("refs/")) && Repo_ReadRef(r, name, &id)) return name;
+    if (!Repo_ValidRefName(name)) return Str8(0, 0);
+    char const *pre[] = { "refs/", "refs/tags/", "refs/heads/", "refs/remotes/" };
+    for (u32 i = 0; i < 4; i++) {
+        String8 full = Str8F(arena, "%s%.*s", pre[i], Str8Expand(name));
+        if (Repo_ReadRef(r, full, &id)) return full;
+    }
+    return Str8(0, 0);
+}
+
+/* the n-th branch checked out before the current one, from HEAD's reflog */
+internal String8 previous_branch(Arena *arena, Repo *r, u64 n) {
+    ReflogEntry *v = 0;
+    u64 count = Repo_ReadReflog(arena, r, Str8Lit("HEAD"), &v);
+    for (u64 i = count; i-- > 0;) {
+        String8 m = v[i].msg;
+        if (!Str8HasPrefix(m, Str8Lit("checkout: moving from "))) continue;
+        if (--n) continue;
+        String8 rest = Str8Skip(m, 22);
+        usize to = Str8FindSubstr(rest, Str8Lit(" to "));
+        return to == STR8_NOT_FOUND ? Str8(0, 0) : Str8Prefix(rest, to);
+    }
+    return Str8(0, 0);
+}
+
+String8 Repo_PreviousBranch(Arena *arena, Repo *r, u64 n) { return previous_branch(arena, r, n); }
+
+/* <ref>@{n}: where that ref was n moves ago; @{n}: the current branch;
+ * @{-n}: the n-th previously checked-out branch */
+internal b32 resolve_reflog(Repo *r, String8 base, Hash *out) {
+    usize at = Str8FindSubstr(base, Str8Lit("@{"));
+    if (at == STR8_NOT_FOUND || base.str[base.size - 1] != '}') return b_false;
+    String8 name = Str8Prefix(base, at), sel = Str8Substr(base, at + 2, base.size - 1);
+    ArenaTemp t = ScratchGet(0, 0);
+    b32 ok = b_false;
+    if (sel.size > 1 && sel.str[0] == '-') {
+        String8 prev = previous_branch(t.arena, r, Str8ToU64(Str8Skip(sel, 1), 10));
+        ok = !name.size && prev.size && Repo_TryResolve(r, prev, out);
+        ScratchRelease(t);
+        return ok;
+    }
+    for (usize i = 0; i < sel.size; i++) if (sel.str[i] < '0' || sel.str[i] > '9') { ScratchRelease(t); return b_false; }
+    if (!sel.size) { ScratchRelease(t); return b_false; }
+    String8 full;
+    if (!name.size || Str8Match(name, Str8Lit("@"))) {
+        Head h = Repo_Head(r);
+        full = h.detached ? Str8Lit("HEAD") : Str8F(t.arena, "refs/heads/%.*s", Str8Expand(h.branch));
+    } else {
+        full = Repo_FullRefName(t.arena, r, name);
+    }
+    if (full.size) {
+        ReflogEntry *v = 0;
+        u64 n = Repo_ReadReflog(t.arena, r, full, &v), k = Str8ToU64(sel, 10);
+        if (k < n) { *out = v[n - 1 - k].neu; ok = b_true; }
+        else if (n) OS_DieF("log for '%.*s' only has %llu entries", Str8Expand(name.size ? name : Str8Lit("HEAD")), (unsigned long long)n);
+    }
+    ScratchRelease(t);
+    return ok;
+}
+
 internal b32 resolve_base(Repo *r, String8 base, Hash *out) {
     ArenaTemp scratch = ScratchGet(0, 0);
     b32 ok = b_false;
-    if (Str8Match(base, Str8Lit("HEAD")) || Str8Match(base, Str8Lit("@"))) {
+    if (Str8FindSubstr(base, Str8Lit("@{")) != STR8_NOT_FOUND) {
+        ok = resolve_reflog(r, base, out);
+    } else if (Str8Match(base, Str8Lit("HEAD")) || Str8Match(base, Str8Lit("@"))) {
         Head h = Repo_Head(r);
         ok = h.has_commit;
         *out = h.commit;
     } else if (Str8HasPrefix(base, Str8Lit("refs/")) && Repo_ReadRef(r, base, out)) {
+        ok = b_true;
+    } else if (Str8Match(base, Str8Lit("stash")) && Repo_ReadRef(r, Str8Lit("refs/stash"), out)) {
         ok = b_true;
     } else if (Repo_ValidRefName(base) &&
                (Repo_ReadRef(r, Str8Cat2(scratch.arena, Str8Lit("refs/"), base), out) ||

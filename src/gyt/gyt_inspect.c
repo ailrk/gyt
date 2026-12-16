@@ -614,3 +614,36 @@ i32 Cmd_CheckAttr(Arena *arena, String8 *args, u32 count) {
     }
     return 0;
 }
+
+/* ------------------------------------------------------------------ */
+/* reflog [show] [<ref>]: where a ref has been, newest first, like git's
+ * "<short> <ref>@{n}: <why>" */
+
+i32 Cmd_Reflog(Arena *arena, String8 *args, u32 count) {
+    u32 i = 0;
+    if (i < count && Arg_Is(args[i], "show")) i++;
+    else if (i < count && Arg_Is(args[i], "expire")) return Reflog_ExpireCmd(arena, Repo_Open(arena), args + 1, count - 1);
+    if (i < count && Arg_Is(args[i], "exists")) {
+        Repo *r = Repo_Open(arena);
+        if (i + 1 >= count) OS_Die(Str8Lit("usage: gyt reflog exists <ref>"));
+        String8 full = Repo_FullRefName(arena, r, args[i + 1]);
+        return full.size && OS_StatPath(Repo_ReflogPath(arena, r, full)).kind == OS_Kind_File ? 0 : 1;
+    }
+    String8 name = i < count ? args[i] : Str8Lit("HEAD");
+    if (i + 1 < count) OS_DieF("unknown argument '%.*s'", Str8Expand(args[i + 1]));
+    Repo *r = Repo_Open(arena);
+    String8 full = Repo_FullRefName(arena, r, name);
+    if (!full.size) OS_DieF("ambiguous argument '%.*s': unknown revision or path not in the working tree.", Str8Expand(name));
+    ReflogEntry *v = 0;
+    u64 n = Repo_ReadReflog(arena, r, full, &v);
+    String8 shown = Str8Match(full, Str8Lit("refs/stash")) ? Str8Lit("stash") : name;
+    Out o = Out_Make(arena, r);
+    Out_StartPager(arena, r);
+    for (u64 k = 0; k < n; k++) {
+        ReflogEntry *e = &v[n - 1 - k];
+        OutF(&o, "%s%.*s%s %.*s@{%llu}: %.*s\n", Out_Col(&o, C_YELLOW), Str8Expand(Hash_Short(arena, e->neu)), Out_Col(&o, C_RESET),
+             Str8Expand(shown), (unsigned long long)k, Str8Expand(e->msg));
+    }
+    Out_Flush(&o);
+    return 0;
+}

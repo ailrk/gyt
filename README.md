@@ -61,8 +61,10 @@ What is different:
   their chunks without being read, and merges follow renames.
 - `merge` merges text files line by line like git, with conflict markers
   where both sides changed the same lines; binary files changed on both
-  sides are conflicts to resolve with `checkout --ours/--theirs`. No
-  rebase, stash or reflog yet.
+  sides are conflicts to resolve with `checkout --ours/--theirs`.
+- `rebase` (with `--onto`, `--continue`, `--skip`, `--abort`, and
+  `pull --rebase`), `stash` and `reflog` work like git's; interactive
+  rebase isn't there yet.
 
 ## Run a server
 
@@ -126,4 +128,4 @@ to the machine. `gyt sysinfo` shows what it detected.
 ## Status
 
 Usable for single users and small teams over ssh or HTTPS. Not yet done:
-rebase/stash/reflog, Windows.
+interactive rebase, annotated tags, Windows.

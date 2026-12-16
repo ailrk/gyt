@@ -20,6 +20,7 @@ global CmdEntry const g_cmds[] = {
     { "mv",           Cmd_Mv,          "work on the current change",        "Move or rename a file, a directory, or a symlink", "" },
     { "restore",      Cmd_Restore,     "work on the current change",        "Restore working tree files", "s" },
     { "rm",           Cmd_Rm,          "work on the current change",        "Remove files from the working tree and from the index", "" },
+    { "stash",        Cmd_Stash,       "work on the current change",        "Stash the changes in a dirty working directory away", "m" },
     { "diff",         Cmd_Diff,        "examine the history and state",     "Show changes between commits, commit and working tree, etc", "" },
     { "log",          Cmd_Log,         "examine the history and state",     "Show commit logs", 0 },
     { "show",         Cmd_Show,        "examine the history and state",     "Show various types of objects", "" },
@@ -27,6 +28,7 @@ global CmdEntry const g_cmds[] = {
     { "branch",       Cmd_Branch,      "grow, mark and tweak your common history", "List, create, or delete branches", "" },
     { "commit",       Cmd_Commit,      "grow, mark and tweak your common history", "Record changes to the repository", "mFC" },
     { "merge",        Cmd_Merge,       "grow, mark and tweak your common history", "Join two development histories together", "m" },
+    { "rebase",       Cmd_Rebase,      "grow, mark and tweak your common history", "Reapply commits on top of another base tip", "" },
     { "reset",        Cmd_Reset,       "grow, mark and tweak your common history", "Reset current HEAD to the specified state", "" },
     { "switch",       Cmd_Switch,      "grow, mark and tweak your common history", "Switch branches", "cC" },
     { "checkout",     Cmd_Checkout,    "grow, mark and tweak your common history", "Switch branches or restore working tree files", "bB" },
@@ -42,6 +44,7 @@ global CmdEntry const g_cmds[] = {
     { "daemon",       Cmd_Daemon,      "collaborate",                       "A really simple server for gyt repositories", 0 },
     { "config",       Cmd_Config,      "low-level commands",                "Get and set repository or global options", "" },
     { "rev-parse",    Cmd_RevParse,    "low-level commands",                "Pick out and massage parameters", 0 },
+    { "reflog",       Cmd_Reflog,      "low-level commands",                "Show where HEAD and branches have been", 0 },
     { "cat-file",     Cmd_CatFile,     "low-level commands",                "Provide contents or details of repository objects", "" },
     { "ls-files",     Cmd_LsFiles,     "low-level commands",                "Show information about files in the index and the working tree", "" },
     { "ls-tree",      Cmd_LsTree,      "low-level commands",                "List the contents of a tree object", "" },
@@ -140,6 +143,7 @@ int main(int argc, char **argv) {
             }
         }
     }
+    Repo_SetReflogDefault(Str8C(cmd->name));
     i32 rc = cmd->fn(arena, args, count);
     OS_PagerFinish();
     return rc;
