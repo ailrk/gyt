@@ -750,7 +750,34 @@ the original branch and commit. When all picks are done the branch is
 moved to the result and checked out again. The state is in
 `.gyt/rebase-merge/` (head-name, onto, orig-head, todo, stopped).
 `pull --rebase` (or `pull.rebase=true`) fetches and rebases onto the
-upstream. Interactive rebase (`-i`) is not implemented.
+upstream.
+
+**Interactive rebase.** Underneath, a rebase runs a todo list of commands
+(`.gyt/rebase-merge/todo`); without `-i` it is all `pick`s. `gyt rebase -i`
+hands the list to the sequence editor first (`GYT_SEQUENCE_EDITOR`,
+`sequence.editor`, then the usual editor), in git's current format
+(`pick 1a2b3c4 # subject`, with git's help text below), and runs what
+comes back:
+
+- `pick`, `reword` (then the message editor), `edit` (stop after it;
+  what is staged at `--continue` is amended into it, as is anything done
+  with `commit --amend`), `drop`;
+- `squash` and `fixup` meld a commit into the one before: the tree is
+  applied, the commit replaced; a run of them opens the editor once at its
+  end with git's "This is a combination of N commits" template (fixup
+  messages commented out), or not at all if they were all fixups;
+- `exec <command>` runs it with `/bin/sh`, stopping if it fails; `break`
+  stops; `--edit-todo` edits what is left, `--autosquash` places
+  `fixup! x` / `squash! x` commits after x.
+
+A conflict stops any of them; `--continue` then finishes the command that
+stopped (a resolved squash is still melded). A command whose changes are
+already there is dropped, as git does. A bad line in the edited list
+changes nothing: the rebase doesn't start. Run side by side with git on
+the same histories and scripted editors (reword, squash, fixup, drop,
+reordering, edit and amend, exec with a failure, break with --edit-todo,
+--autosquash, a squash that conflicts, an emptied list), gyt leaves the
+same history, messages, files and status.
 
 Run side by side with git on the same scenarios (rebase with a dropped
 duplicate, `--onto`, conflicts with `--continue`/`--skip`/`--abort`; stash
@@ -1202,6 +1229,6 @@ What is missing, roughly in order:
 2. **Chunking:** a rule for long zero runs (FastCDC's weak spot, see the
    benchmark), and format-aware chunkers as plugins (tensor boundaries in
    model files, entries in archives).
-3. **Interactive rebase, annotated tags.**
+3. **Annotated tags**, `cherry-pick` and `revert` (small, on top of the rebase engine).
 4. **Windows** (`os_win32.c`) and the CRDT
    mode (syncing application state between peers, local-first style).

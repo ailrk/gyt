@@ -247,25 +247,37 @@ String8 Message_Clean(Arena *arena, String8 msg, b32 strip_comments) {
         if (strip_comments && line.size && line.str[0] == '#') continue;
         /* trailing whitespace off each line */
         while (line.size && (line.str[line.size - 1] == ' ' || line.str[line.size - 1] == '\t' || line.str[line.size - 1] == '\r')) line = Str8Chop(line, 1);
+        if (!line.size && lines.last && !lines.last->string.size) continue;   /* runs of blank lines become one, like git */
         Str8ListPush(arena, &lines, line);
     }
     String8 out = Str8Trim(Str8ListJoin(arena, &lines, Str8Lit("\n")));
     return out.size ? Str8Cat2(arena, out, Str8Lit("\n")) : out;
 }
 
-internal String8 editor_message(Arena *arena, Repo *r, String8 template_text) {
-    String8 path = Str8PathJoin(arena, r->dir, Str8Lit("COMMIT_EDITMSG"));
-    OS_FileWriteAtomic(path, template_text, 0644);
-    String8 ed = OS_GetEnv(Str8Lit("GYT_EDITOR"));
+/* write text to path, let the user edit it, read it back. The editor:
+ * for todo lists GYT_SEQUENCE_EDITOR or sequence.editor first, then
+ * GYT_EDITOR, core.editor, VISUAL, EDITOR, vi (on a terminal) */
+String8 Editor_Edit(Arena *arena, Repo *r, String8 path, String8 text, b32 sequence) {
+    OS_FileWriteAtomic(path, text, 0644);
+    String8 ed = {0};
+    if (sequence) {
+        ed = OS_GetEnv(Str8Lit("GYT_SEQUENCE_EDITOR"));
+        if (!ed.size) ed = Config_GetOr(arena, r, Str8Lit("sequence.editor"), Str8Lit(""));
+    }
+    if (!ed.size) ed = OS_GetEnv(Str8Lit("GYT_EDITOR"));
     if (!ed.size) ed = Config_GetOr(arena, r, Str8Lit("core.editor"), Str8Lit(""));
     if (!ed.size) ed = OS_GetEnv(Str8Lit("VISUAL"));
     if (!ed.size) ed = OS_GetEnv(Str8Lit("EDITOR"));
     if (!ed.size) {
-        if (!OS_IsTerminal(OS_STDIN)) OS_Die(Str8Lit("no commit message given and no terminal for an editor; use -m <msg>"));
+        if (!OS_IsTerminal(OS_STDIN)) OS_Die(Str8Lit("no editor (and no terminal to run vi in); set GYT_EDITOR or core.editor, or use -m <msg>"));
         ed = Str8Lit("vi");
     }
     if (OS_RunShell(ed, path) != 0) OS_DieF("there was a problem with the editor '%.*s'", Str8Expand(ed));
     return OS_FileRead(arena, path);
+}
+
+internal String8 editor_message(Arena *arena, Repo *r, String8 template_text) {
+    return Editor_Edit(arena, r, Str8PathJoin(arena, r->dir, Str8Lit("COMMIT_EDITMSG")), template_text, b_false);
 }
 
 /* the summary after a commit: " 2 files changed, ..." plus create/delete lines */

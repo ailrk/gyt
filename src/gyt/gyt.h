@@ -282,6 +282,8 @@ i32       Reflog_ExpireCmd(Arena *arena, Repo *r, String8 *args, u32 count);   /
 
 /* rebase in progress (gyt_rebase.c): its branch, short onto, stopped on a conflict */
 b32       Rebase_Status(Arena *arena, Repo *r, String8 *branch, String8 *onto, b32 *stopped);
+b32       Rebase_Editing(Arena *arena, Repo *r);       /* stopped by an `edit` command */
+u64       Rebase_Remaining(Arena *arena, Repo *r);     /* commands left in the todo list */
 
 String8  Manifest_Encode(Arena *arena, Manifest *m);
 Manifest Manifest_Decode(Arena *arena, String8 s);
@@ -652,6 +654,7 @@ b32         Merge_ApplyToWorktree(Arena *arena, Repo *r, WorkState *ws, TreeMerg
 /* commands */
 
 String8  Message_Clean(Arena *arena, String8 msg, b32 strip_comments);   /* gyt_stage.c */
+String8  Editor_Edit(Arena *arena, Repo *r, String8 path, String8 text, b32 sequence);   /* the user edits it */
 
 typedef i32 CmdFn(Arena *arena, String8 *args, u32 count);
 CmdFn Cmd_Init, Cmd_Add, Cmd_Rm, Cmd_Mv, Cmd_Commit, Cmd_Status, Cmd_Restore, Cmd_Reset,

@@ -164,11 +164,21 @@ void Status_PrintLong(Out *o, Repo *r, Head h, Status *st, b32 for_commit) {
     String8 rb_branch, rb_onto;
     b32 rb_stopped;
     if (Rebase_Status(arena, r, &rb_branch, &rb_onto, &rb_stopped)) {
-        OutF(o, "You are currently rebasing branch '%.*s' on '%.*s'.\n", Str8Expand(rb_branch), Str8Expand(rb_onto));
-        if (!for_commit) {
-            if (st->unmerged_count) OutF(o, "  (fix conflicts and then run \"gyt rebase --continue\")\n  (use \"gyt rebase --skip\" to skip this patch)\n");
-            else OutF(o, "  (all conflicts fixed: run \"gyt rebase --continue\")\n");
-            OutF(o, "  (use \"gyt rebase --abort\" to check out the original branch)\n");
+        u64 left = Rebase_Remaining(arena, r);
+        if (left) OutF(o, "Rebase in progress; %llu command%s left (use \"gyt rebase --edit-todo\" to view and edit them).\n",
+                       (unsigned long long)left, left == 1 ? "" : "s");
+        if (Rebase_Editing(arena, r)) {
+            OutF(o, "You are currently editing a commit while rebasing branch '%.*s' on '%.*s'.\n", Str8Expand(rb_branch), Str8Expand(rb_onto));
+            if (!for_commit) OutF(o, "  (use \"gyt commit --amend\" to amend the current commit)\n"
+                                     "  (use \"gyt rebase --continue\" once you are satisfied with your changes)\n");
+        } else {
+            OutF(o, "You are currently rebasing branch '%.*s' on '%.*s'.\n", Str8Expand(rb_branch), Str8Expand(rb_onto));
+            if (!for_commit) {
+                if (st->unmerged_count) OutF(o, "  (fix conflicts and then run \"gyt rebase --continue\")\n  (use \"gyt rebase --skip\" to skip this patch)\n");
+                else if (rb_stopped) OutF(o, "  (all conflicts fixed: run \"gyt rebase --continue\")\n");
+                else OutF(o, "  (use \"gyt rebase --continue\" to go on)\n");
+                OutF(o, "  (use \"gyt rebase --abort\" to check out the original branch)\n");
+            }
         }
         OutF(o, "\n");
     }

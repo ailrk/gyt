@@ -351,6 +351,61 @@ gyt rebase master >/dev/null 2>&1 || true; gyt rebase --skip >/dev/null 2>&1 || 
 [ "$(gyt log --oneline | sed 's/^[0-9a-f]* //' | head -2 | tr '\n' ' ')" = "keep m11 " ] && grep -q ELEVEN-m a && [ -f keep.txt ] && [ "$(gyt branch --show-current)" = sk ] || fail "rebase --skip drops the commit"
 ok "rebase"
 
+# --- interactive rebase: reword, squash, fixup, drop, reorder, edit, exec, break, --edit-todo, --autosquash
+cd "$T" && rm -rf ri && mkdir ri && cd ri && gyt init -q
+mkdir -p "$T/ed"
+seq 1 30 > f && gyt add f && gyt commit -qm base
+for c in A B C D; do echo "$c" >> f && echo "$c" > $c.txt && gyt add -A && gyt commit -qm "$c"; done
+echo E > E.txt && gyt add E.txt && gyt commit -qm E
+cat > "$T/ed/todo1" <<'EOS'
+#!/bin/sh
+grep -q "^# r, reword" "$1" || exit 1
+sed -i -e 's/^pick \([0-9a-f]*\) # B$/reword \1 # B/' -e 's/^pick \([0-9a-f]*\) # C$/squash \1 # C/' -e 's/^pick \([0-9a-f]*\) # D$/drop \1 # D/' "$1"
+e=$(grep ' # E$' "$1" | sed 's/^pick/fixup/'); sed -i '/ # E$/d' "$1"
+awk -v e="$e" '{print} / # A$/ {print e}' "$1" > "$1.n" && mv "$1.n" "$1"
+EOS
+cat > "$T/ed/msg" <<'EOS'
+#!/bin/sh
+grep -q "combination of 2 commits" "$1" && exit 0
+sed -i '1s/^B$/B (reworded)/' "$1"
+EOS
+chmod +x "$T/ed/todo1" "$T/ed/msg"
+GYT_SEQUENCE_EDITOR="$T/ed/todo1" GYT_EDITOR="$T/ed/msg" gyt rebase -qi HEAD~5 2>/dev/null || fail "rebase -i"
+[ "$(gyt log --oneline | sed 's/^[0-9a-f]* //' | tr '\n' ' ')" = "B (reworded) A base " ] || fail "rebase -i: reword, squash, drop, fixup"
+[ "$(gyt cat-file -p HEAD | sed '1,/^$/d' | tr '\n' '|')" = "B (reworded)||C|" ] || fail "squash combines the messages"
+[ -f E.txt ] && [ ! -f D.txt ] && [ "$(gyt branch --show-current)" = master ] || fail "rebase -i result"
+gyt reflog | head -1 | grep -q "rebase (finish): returning to refs/heads/master" || fail "rebase -i reflog"
+# edit: stop, amend, continue
+echo X > X.txt && gyt add X.txt && gyt commit -qm X && echo Y > Y.txt && gyt add Y.txt && gyt commit -qm Y
+printf '#!/bin/sh\nsed -i "s/^pick \\([0-9a-f]*\\) # X$/edit \\1 # X/" "$1"\n' > "$T/ed/edit" && chmod +x "$T/ed/edit"
+GYT_SEQUENCE_EDITOR="$T/ed/edit" gyt rebase -qi HEAD~2 2>/dev/null || fail "rebase -i with edit stops cleanly"
+gyt status | grep -q "You are currently editing a commit" || fail "status during an edit stop"
+echo amended >> X.txt && gyt add X.txt && GYT_EDITOR=true gyt rebase --continue >/dev/null 2>&1 || fail "continue after edit"
+[ "$(gyt log --oneline | sed 's/^[0-9a-f]* //' | head -2 | tr '\n' ' ')" = "Y X " ] && grep -q amended X.txt || fail "edit: staged changes go into the commit"
+gyt show --stat HEAD~1 | grep -q "X.txt" || fail "edit amended the right commit"
+# exec (a failing one stops), break, --edit-todo
+printf '#!/bin/sh\nawk %s{print} / # X$/ {print "exec echo ran > exec.out"} / # X$/ {print "exec false"} / # X$/ {print "break"}%s "$1" > "$1.n" && mv "$1.n" "$1"\n' "'" "'" > "$T/ed/exec" && chmod +x "$T/ed/exec"
+if GYT_SEQUENCE_EDITOR="$T/ed/exec" gyt rebase -qi HEAD~2 >/dev/null 2>&1; then fail "a failing exec stops the rebase"; fi
+[ "$(cat exec.out)" = ran ] || fail "exec runs the command"
+gyt rebase --continue >/dev/null 2>&1 || fail "continue after a failed exec"
+gyt status | grep -q "1 command left" || fail "break stops with the rest of the list"
+printf '#!/bin/sh\nsed -i "/ # Y$/d" "$1"\n' > "$T/ed/dropy" && chmod +x "$T/ed/dropy"
+GYT_SEQUENCE_EDITOR="$T/ed/dropy" gyt rebase --edit-todo && gyt rebase --continue >/dev/null 2>&1 || fail "--edit-todo, then continue"
+[ "$(gyt log --oneline | sed 's/^[0-9a-f]* //' | head -1)" = X ] && [ ! -f Y.txt ] || fail "--edit-todo dropped a commit"
+rm -f exec.out
+# --autosquash, and an emptied list aborts
+echo fix >> X.txt && gyt commit -qam "fixup! X" && echo Z > Z.txt && gyt add Z.txt && gyt commit -qm Z
+GYT_SEQUENCE_EDITOR=true gyt rebase -qi --autosquash HEAD~3 2>/dev/null || fail "rebase --autosquash"
+[ "$(gyt log --oneline | sed 's/^[0-9a-f]* //' | head -2 | tr '\n' ' ')" = "Z X " ] && grep -q fix X.txt || fail "--autosquash melds fixup! commits"
+head_before=$(gyt rev-parse HEAD)
+printf '#!/bin/sh\nsed -i "/^pick/d" "$1"\n' > "$T/ed/none" && chmod +x "$T/ed/none"
+if GYT_SEQUENCE_EDITOR="$T/ed/none" gyt rebase -qi HEAD~2 2>/dev/null; then fail "an empty todo list"; fi
+[ "$(gyt rev-parse HEAD)" = "$head_before" ] && [ ! -d .gyt/rebase-merge ] || fail "an empty todo list aborts"
+printf '#!/bin/sh\necho "pick deadbeef nothing" > "$1"\n' > "$T/ed/bad" && chmod +x "$T/ed/bad"
+if GYT_SEQUENCE_EDITOR="$T/ed/bad" gyt rebase -qi HEAD~1 2>/dev/null; then fail "a bad todo line"; fi
+[ "$(gyt rev-parse HEAD)" = "$head_before" ] && [ ! -d .gyt/rebase-merge ] || fail "a bad todo line changes nothing"
+ok "interactive rebase"
+
 # --- compression: text is stored compressed, random data as is, both read back
 cd "$T" && rm -rf cz && mkdir cz && cd cz && gyt init -q
 i=0; while [ $i -lt 3000 ]; do echo "line $i of a fairly repetitive text file"; i=$((i + 1)); done > text.txt
