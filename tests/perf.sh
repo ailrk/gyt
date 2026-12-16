@@ -22,6 +22,7 @@
 # PERF_ONLY      run only these sections, e.g. "binary text"
 #                (binary files history text remote)
 # PERF_MD        also write the results as markdown to this file
+# PERF_NOSYNC=1  don't run `sync` before each measured command
 # PERF_KEEP=1    keep the temp dir (repos, log.gyt, log.git, results.tsv) for debugging
 set -eu
 
@@ -34,6 +35,7 @@ NFILES=${PERF_FILES:-20000}
 NCOMMITS=${PERF_COMMITS:-1000}
 TEXT_MB=${PERF_TEXT_MB:-64}
 TO=${PERF_TIMEOUT:-600}
+NOSYNC=${PERF_NOSYNC:-0}
 MEM=${PERF_MEM:-4G}
 ONLY=${PERF_ONLY:-binary files history text remote}
 USE_GIT=1
@@ -116,6 +118,9 @@ SECTION=
 run1() {
     _tool=$1 _dir=$2 _cmd=$3
     rm -f "$W/t"
+    # start from a clean page cache state: otherwise a step pays for the
+    # write-back of the previous step's data (often the other tool's)
+    [ "$NOSYNC" = 1 ] || sync
     if [ "$_tool" = gyt ]; then _vcs=$GYT; _src=$W/g; else _vcs=git; _src=file://$W/G; fi
     ( cd "$_dir" && VCS=$_vcs TAG=$_tool SRC=$_src W=$W \
         $CAP "$PR" time "$W/t" timeout "$TO" sh -c "$_cmd" >/dev/null 2>>"$W/log.$_tool" ) || true
