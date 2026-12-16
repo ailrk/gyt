@@ -1,0 +1,136 @@
+#!/bin/sh
+# Remotes end to end: clone/fetch/pull/push over a local path, over "ssh"
+# (a fake ssh that runs the command locally), and over `gyt daemon`.
+# usage: sh tests/remote.sh path/to/gyt
+set -eu
+
+GYT=$(cd "$(dirname "$1")" && pwd)/$(basename "$1")
+T=$(mktemp -d "${TMPDIR:-/tmp}/gyt-remote.XXXXXX")
+DAEMON_PID=
+trap '[ -n "$DAEMON_PID" ] && kill $DAEMON_PID 2>/dev/null; rm -rf "$T"' EXIT
+export GYT_CONFIG_GLOBAL=/dev/null GYT_PAGER=cat NO_COLOR=1
+export GYT_AUTHOR_NAME=T GYT_AUTHOR_EMAIL=t@x GYT_COMMITTER_NAME=T GYT_COMMITTER_EMAIL=t@x
+pass=0
+ok()   { pass=$((pass + 1)); printf '  ok   %s\n' "$1"; }
+fail() { printf '  FAIL %s\n' "$1"; exit 1; }
+gyt()  { "$GYT" "$@"; }
+sum_tree() { find . -path ./.gyt -prune -o -type f -print | LC_ALL=C sort | xargs -d '\n' sha256sum; }
+cd "$T"
+
+# --- push to a bare server, clone, status tracking
+gyt init -q --bare server.gyt
+gyt init -q alice && cd alice
+head -c 3000000 /dev/urandom > big.bin; mkdir -p art; printf 'hello\n' > art/readme.txt
+gyt add -A && gyt commit -qm one
+gyt remote add origin ../server.gyt
+gyt remote -v | grep -q "origin	../server.gyt (fetch)" || fail "remote -v"
+gyt push -u origin master 2>&1 | grep -q "\* \[new branch\] *master -> master" || fail "first push"
+gyt status | grep -q "Your branch is up to date with 'origin/master'" || fail "tracking after push -u"
+cd .. && gyt clone -q server.gyt bob && cd bob
+[ "$(sum_tree)" = "$(cd ../alice && sum_tree)" ] || fail "clone has the same files"
+gyt branch -a 2>/dev/null | grep -q master || fail "branch after clone"
+[ "$(gyt rev-parse origin/master)" = "$(gyt rev-parse HEAD)" ] || fail "origin/master"
+gyt ls-remote origin | grep -q "refs/heads/master" || fail "ls-remote"
+ok "push / clone / tracking"
+
+# --- fetch and pull (fast-forward), ahead/behind
+cd ../alice
+printf 'two\n' > art/two.txt && gyt add -A && gyt commit -qm two
+gyt status | grep -q "ahead of 'origin/master' by 1 commit" || fail "ahead"
+gyt push -q
+cd ../bob
+gyt fetch 2>&1 | grep -q "master *-> origin/master" || fail "fetch reports the update"
+gyt status | grep -q "behind 'origin/master' by 1 commit, and can be fast-forwarded" || fail "behind"
+gyt pull -q | grep -q "Fast-forward" || fail "pull fast-forwards"
+[ -f art/two.txt ] || fail "pull brought the file"
+ok "fetch / pull / ahead-behind"
+
+# --- rejected non-fast-forward, then pull (merge) and push
+printf 'bob\n' > bob.txt && gyt add bob.txt && gyt commit -qm bob
+cd ../alice
+printf 'alice\n' > alice.txt && gyt add alice.txt && gyt commit -qm alice && gyt push -q
+cd ../bob
+if gyt push 2>"$T/err"; then fail "non-fast-forward push should be rejected"; fi
+grep -q "rejected.*non-fast-forward\|rejected.*fetch first" "$T/err" || fail "rejection message"
+gyt pull -q >/dev/null
+[ -f alice.txt ] && [ -f bob.txt ] || fail "pull merged"
+gyt push -q || fail "push after merge"
+ok "non-fast-forward rejected, merge, push"
+
+# --- big file: a small edit sends a small amount of data
+cd ../alice && gyt pull -q >/dev/null
+head -c 50000000 /dev/urandom > huge.bin && gyt add huge.bin && gyt commit -qm huge && gyt push -q
+before=$(du -sb ../server.gyt/objects | cut -f1)
+printf 'X' | dd of=huge.bin bs=1 seek=25000000 conv=notrunc 2>/dev/null
+gyt commit -qam "edit huge" && gyt push 2>"$T/push.out"
+grew=$(( $(du -sb ../server.gyt/objects | cut -f1) - before ))
+[ "$grew" -lt 2000000 ] || fail "a 1-byte edit to a 50 MB file grew the server by $grew bytes"
+ok "1-byte edit to a 50 MB file: server grew $grew bytes"
+
+# --- branches, tags, force, delete
+gyt switch -q -c feature && printf 'f\n' > f.txt && gyt add f.txt && gyt commit -qm f
+gyt push -q -u origin feature
+gyt tag v1 && gyt push -q origin v1
+gyt ls-remote --tags origin | grep -q "refs/tags/v1" || fail "tag pushed"
+gyt reset -q --hard HEAD~1
+if gyt push -q 2>/dev/null; then fail "rewind needs --force"; fi
+gyt push -q -f || fail "force push"
+gyt push -q origin --delete feature
+gyt ls-remote origin | grep -q feature && fail "remote branch deleted"
+gyt switch -q master
+ok "branches / tags / force / delete"
+
+# --- over "ssh": a fake ssh that runs the remote command here
+cat > "$T/fakessh" <<SSH
+#!/bin/sh
+host=\$1; shift
+exec sh -c "\$*"
+SSH
+chmod +x "$T/fakessh"
+cd "$T"
+GYT_SSH="$T/fakessh" GYT_REMOTE_GYT="$GYT" gyt clone -q "somehost:$T/server.gyt" carol
+cd carol && [ "$(gyt rev-parse HEAD)" = "$(cd ../alice && gyt rev-parse master)" ] || fail "clone over ssh"
+printf 'c\n' > c.txt && gyt add c.txt && gyt commit -qm c
+GYT_SSH="$T/fakessh" GYT_REMOTE_GYT="$GYT" gyt push -q || fail "push over ssh"
+ok "ssh transport"
+
+# --- over the daemon (TCP)
+cd "$T"
+port=$((20000 + $$ % 20000))
+"$GYT" daemon --port=$port --base-path="$T" --export-all &
+DAEMON_PID=$!
+sleep 0.5
+gyt clone -q "gyt://127.0.0.1:$port/server.gyt" dave || fail "clone from daemon"
+cd dave && [ -f c.txt ] || fail "daemon clone content"
+printf 'd\n' > d.txt && gyt add d.txt && gyt commit -qm d
+if gyt push -q 2>"$T/err"; then fail "daemon push is off by default"; fi
+grep -q "not allowed" "$T/err" || fail "daemon refusal message"
+kill $DAEMON_PID; wait $DAEMON_PID 2>/dev/null || true
+"$GYT" daemon --port=$port --base-path="$T" --export-all --enable=receive-pack &
+DAEMON_PID=$!
+sleep 0.5
+gyt push -q || fail "daemon push when enabled"
+cd "$T" && ( cd ../ 2>/dev/null; true )
+gyt clone -q "gyt://127.0.0.1:$port/../etc" evil 2>/dev/null && fail "daemon path escape"
+ok "daemon transport"
+
+# --- an interrupted clone resumes with fetch
+cd "$T"
+# cut the connection after 2 MB (dd passes data straight through; head -c
+# would hold small protocol messages in its stdio buffer and deadlock)
+cat > "$T/flakyssh" <<SSH
+#!/bin/sh
+host=\$1; shift
+sh -c "\$*" | dd bs=65536 iflag=count_bytes count=2000000 2>/dev/null
+SSH
+chmod +x "$T/flakyssh"
+if GYT_SSH="$T/flakyssh" GYT_REMOTE_GYT="$GYT" gyt clone -q "h:$T/server.gyt" erin 2>/dev/null; then fail "flaky clone should fail"; fi
+cd erin
+partial=$(find .gyt/objects -type f | wc -l)
+[ "$partial" -gt 0 ] || fail "partial clone kept objects"
+GYT_SSH="$T/fakessh" GYT_REMOTE_GYT="$GYT" gyt fetch -q || fail "resume with fetch"
+gyt checkout -q master 2>/dev/null || gyt switch -q -c master origin/master
+[ "$(gyt rev-parse HEAD)" = "$(cd ../server.gyt && gyt rev-parse master)" ] || fail "resumed clone is complete"
+ok "interrupted clone resumes ($partial objects kept)"
+
+printf '%d passed\n' "$pass"

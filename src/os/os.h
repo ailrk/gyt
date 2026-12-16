@@ -50,6 +50,7 @@ OS_Map  OS_FileMap(String8 path);
 void    OS_FileUnmap(OS_Map m);
 b32     OS_FileWriteAtomic(String8 path, String8 data, u32 mode); /* tmp + rename */
 i32     OS_FileCreate(String8 path, u32 mode);     /* O_TRUNC; -1 on error */
+i32     OS_FileCreateExclusive(String8 path, u32 mode); /* fails if it exists (lock files); -1 on error */
 void    OS_Close(i32 fd);
 b32     OS_FileWriteAt(i32 fd, String8 data, u64 offset);   /* pwrite, safe across threads */
 b32     OS_FileResize(i32 fd, u64 size);
@@ -101,6 +102,22 @@ u32     OS_ThreadId(void);
 
 /* processes */
 i32     OS_RunShell(String8 cmd, String8 arg);    /* sh -c 'cmd "$@"' arg; waits; exit code */
+typedef struct { i64 pid; i32 to_child; i32 from_child; } OS_Child;   /* fds; pid 0 = failed */
+OS_Child OS_SpawnPiped(String8 *argv, u32 argc);  /* argv[0] looked up in PATH; stderr inherited */
+i64     OS_SpawnWithStdio(String8 *argv, u32 argc, i32 stdin_fd, i32 stdout_fd); /* returns pid, 0 = failed */
+i32     OS_ChildWait(i64 pid);                    /* exit code */
+void    OS_ReapChildren(void);                    /* don't keep zombies of children nobody waits for */
+String8 OS_SelfExe(Arena *arena);                 /* path of the running binary */
+void    OS_IgnoreSigpipe(void);                   /* a closed peer should be an error, not death */
+
+/* streams (pipes and sockets) */
+isize   OS_ReadSome(i32 fd, void *buf, usize size);   /* <= 0 on EOF / error */
+b32     OS_WriteFull(i32 fd, String8 s);
+
+/* tcp */
+i32     OS_TcpListen(String8 host, u16 port);     /* listening fd or -1 */
+i32     OS_TcpAccept(i32 listen_fd, String8 *peer_out, Arena *arena);
+i32     OS_TcpConnect(String8 host, u16 port);    /* fd or -1 */
 void    OS_PagerStart(String8 cmd);               /* stdout -> pager until OS_PagerFinish */
 void    OS_PagerFinish(void);
 

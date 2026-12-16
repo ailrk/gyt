@@ -31,6 +31,14 @@ global CmdEntry const g_cmds[] = {
     { "switch",       Cmd_Switch,      "grow, mark and tweak your common history", "Switch branches", "cC" },
     { "checkout",     Cmd_Checkout,    "grow, mark and tweak your common history", "Switch branches or restore working tree files", "bB" },
     { "tag",          Cmd_Tag,         "grow, mark and tweak your common history", "Create, list, delete tags", "" },
+    { "clone",        Cmd_Clone,       "collaborate",                       "Clone a repository into a new directory", "b" },
+    { "fetch",        Cmd_Fetch,       "collaborate",                       "Download objects and refs from another repository", "" },
+    { "pull",         Cmd_Pull,        "collaborate",                       "Fetch from and integrate with another repository", "" },
+    { "push",         Cmd_Push,        "collaborate",                       "Update remote refs along with associated objects", "" },
+    { "remote",       Cmd_Remote,      "collaborate",                       "Manage set of tracked repositories", 0 },
+    { "ls-remote",    Cmd_LsRemote,    "collaborate",                       "List references in a remote repository", "" },
+    { "serve",        Cmd_Serve,       "collaborate",                       "Serve a repository on stdin/stdout (for ssh)", 0 },
+    { "daemon",       Cmd_Daemon,      "collaborate",                       "A really simple server for gyt repositories", 0 },
     { "config",       Cmd_Config,      "low-level commands",                "Get and set repository or global options", "" },
     { "rev-parse",    Cmd_RevParse,    "low-level commands",                "Pick out and massage parameters", 0 },
     { "cat-file",     Cmd_CatFile,     "low-level commands",                "Provide contents or details of repository objects", "" },
@@ -67,6 +75,7 @@ internal CmdEntry const *find_cmd(String8 name) {
 
 int main(int argc, char **argv) {
     Arena *arena = ArenaAlloc(GB(16));  /* virtual; the whole run lives here */
+    OS_IgnoreSigpipe();
     String8 sha = OS_GetEnv(Str8Lit("GYT_SHA"));
     if (!HashUse(sha)) OS_DieF("GYT_SHA=%.*s: no such SHA-256 backend on this CPU (see gyt sysinfo)", Str8Expand(sha));
     String8 simd = OS_GetEnv(Str8Lit("GYT_CDC_SIMD"));

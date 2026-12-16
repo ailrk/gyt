@@ -27,7 +27,7 @@ i32 Cmd_Add(Arena *arena, String8 *args, u32 count) {
         OS_EPrintF("Nothing specified, nothing added.\nhint: Maybe you wanted to say 'gyt add .'?\n");
         return 0;
     }
-    Repo *r = Repo_Open(arena);
+    Repo *r = Repo_OpenWork(arena);
     Pathspec ps = Pathspec_Make(arena, r, args + first_path, nps);
     ScanOpts so = { .untracked = !update, .include_ignored = force, .ps = &ps };
     FileList work = Repo_ScanWorktree(r, so);
@@ -121,7 +121,7 @@ i32 Cmd_Rm(Arena *arena, String8 *args, u32 count) {
         else { first_path = i; break; }
     }
     if (first_path >= count) OS_Die(Str8Lit("No pathspec was given. Which files should I remove?"));
-    Repo *r = Repo_Open(arena);
+    Repo *r = Repo_OpenWork(arena);
     Pathspec ps = Pathspec_Make(arena, r, args + first_path, count - first_path);
     ScanOpts so = { .untracked = b_false, .ps = &ps };
     WorkState ws = Repo_State(r, so);
@@ -177,7 +177,7 @@ i32 Cmd_Mv(Arena *arena, String8 *args, u32 count) {
         else paths[n++] = args[i];
     }
     if (n < 2) OS_Die(Str8Lit("usage: gyt mv [<options>] <source>... <destination>"));
-    Repo *r = Repo_Open(arena);
+    Repo *r = Repo_OpenWork(arena);
     Index_Load(r);
     String8 dst = Repo_UserPath(arena, r, paths[n - 1]);
     OS_Stat dst_st = OS_StatPath(Str8PathJoin(arena, r->root, dst));
@@ -285,7 +285,7 @@ i32 Cmd_Commit(Arena *arena, String8 *args, u32 count) {
         else if (Arg_Is(a, "-q") || Arg_Is(a, "--quiet")) quiet = b_true;
         else OS_DieF("unknown option '%.*s'", Str8Expand(a));
     }
-    Repo *r = Repo_Open(arena);
+    Repo *r = Repo_OpenWork(arena);
     Head h = Repo_Head(r);
     if (amend && !h.has_commit) OS_Die(Str8Lit("You have nothing to amend."));
 
@@ -383,7 +383,7 @@ i32 Cmd_Restore(Arena *arena, String8 *args, u32 count) {
     }
     if (first_path >= count) OS_Die(Str8Lit("you must specify path(s) to restore"));
     if (!staged) worktree = b_true;
-    Repo *r = Repo_Open(arena);
+    Repo *r = Repo_OpenWork(arena);
     Pathspec ps = Pathspec_Make(arena, r, args + first_path, count - first_path);
     FileList src = {0};
     b32 have_src = source.size || staged;
@@ -426,7 +426,7 @@ i32 Cmd_Reset(Arena *arena, String8 *args, u32 count) {
         else if (!rev.size) rev = a;
         else { first_path = i; break; }
     }
-    Repo *r = Repo_Open(arena);
+    Repo *r = Repo_OpenWork(arena);
     Head h = Repo_Head(r);
     Hash target = {0};
     b32 have_target = b_false;

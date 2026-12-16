@@ -10,6 +10,11 @@
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
+#include <sys/socket.h>
+#include <netdb.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <arpa/inet.h>
 #include <pthread.h>
 #include <sched.h>
 #include <sys/sysinfo.h>
@@ -190,6 +195,12 @@ void OS_FileUnmap(OS_Map m) {
 i32 OS_FileCreate(String8 path, u32 mode) {
     i32 fd;
     WithCPath(p, path, fd = open(p, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, mode));
+    return fd;
+}
+
+i32 OS_FileCreateExclusive(String8 path, u32 mode) {
+    i32 fd;
+    WithCPath(p, path, fd = open(p, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, mode));
     return fd;
 }
 
@@ -489,4 +500,140 @@ b32 OS_CpuHas(OS_CpuFeature f) {
     Unused(f);
     return b_false;
 #endif
+}
+
+/* ------------------------------------------------------------------ */
+/* child processes with pipes, and the daemon's per-connection children */
+
+internal char **argv_cstr(Arena *arena, String8 *argv, u32 argc) {
+    char **v = PushArray(arena, char*, argc + 1);
+    for (u32 i = 0; i < argc; i++) v[i] = Str8CStr(arena, argv[i]);
+    return v;
+}
+
+OS_Child OS_SpawnPiped(String8 *argv, u32 argc) {
+    OS_Child c = {0};
+    int in[2], out[2];
+    if (pipe(in) != 0) return c;
+    if (pipe(out) != 0) { close(in[0]); close(in[1]); return c; }
+    ArenaTemp scratch = ScratchGet(0, 0);
+    char **v = argv_cstr(scratch.arena, argv, argc);
+    pid_t pid = fork();
+    if (pid == 0) {
+        dup2(in[0], 0); dup2(out[1], 1);
+        close(in[0]); close(in[1]); close(out[0]); close(out[1]);
+        execvp(v[0], v);
+        _exit(127);
+    }
+    ScratchRelease(scratch);
+    close(in[0]); close(out[1]);
+    if (pid < 0) { close(in[1]); close(out[0]); return c; }
+    c.pid = pid; c.to_child = in[1]; c.from_child = out[0];
+    return c;
+}
+
+i64 OS_SpawnWithStdio(String8 *argv, u32 argc, i32 stdin_fd, i32 stdout_fd) {
+    ArenaTemp scratch = ScratchGet(0, 0);
+    char **v = argv_cstr(scratch.arena, argv, argc);
+    pid_t pid = fork();
+    if (pid == 0) {
+        dup2(stdin_fd, 0); dup2(stdout_fd, 1);
+        execv(v[0], v);
+        _exit(127);
+    }
+    ScratchRelease(scratch);
+    return pid > 0 ? pid : 0;
+}
+
+i32 OS_ChildWait(i64 pid) {
+    int st = 0;
+    while (waitpid((pid_t)pid, &st, 0) < 0 && errno == EINTR) {}
+    return WIFEXITED(st) ? WEXITSTATUS(st) : 128;
+}
+
+void OS_ReapChildren(void) { signal(SIGCHLD, SIG_IGN); }
+void OS_IgnoreSigpipe(void) { signal(SIGPIPE, SIG_IGN); }
+
+String8 OS_SelfExe(Arena *arena) {
+    char buf[4096];
+    isize n = readlink("/proc/self/exe", buf, sizeof(buf) - 1);
+    if (n <= 0) OS_Die(Str8Lit("cannot find the gyt executable"));
+    return Str8Copy(arena, Str8(buf, (usize)n));
+}
+
+isize OS_ReadSome(i32 fd, void *buf, usize size) {
+    for (;;) {
+        isize n = read(fd, buf, size);
+        if (n < 0 && errno == EINTR) continue;
+        return n;
+    }
+}
+
+b32 OS_WriteFull(i32 fd, String8 s) {
+    usize done = 0;
+    while (done < s.size) {
+        isize n = write(fd, s.str + done, s.size - done);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) return b_false;
+        done += (usize)n;
+    }
+    return b_true;
+}
+
+/* ------------------------------------------------------------------ */
+/* tcp */
+
+i32 OS_TcpListen(String8 host, u16 port) {
+    ArenaTemp scratch = ScratchGet(0, 0);
+    struct addrinfo hints = {0}, *res = 0;
+    hints.ai_family = AF_UNSPEC; hints.ai_socktype = SOCK_STREAM; hints.ai_flags = AI_PASSIVE;
+    char portstr[16];
+    snprintf(portstr, sizeof(portstr), "%u", port);
+    i32 fd = -1;
+    if (getaddrinfo(host.size ? Str8CStr(scratch.arena, host) : 0, portstr, &hints, &res) == 0) {
+        for (struct addrinfo *a = res; a && fd < 0; a = a->ai_next) {
+            fd = socket(a->ai_family, a->ai_socktype | SOCK_CLOEXEC, a->ai_protocol);
+            if (fd < 0) continue;
+            int one = 1;
+            setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+            if (bind(fd, a->ai_addr, a->ai_addrlen) != 0 || listen(fd, 64) != 0) { close(fd); fd = -1; }
+        }
+        freeaddrinfo(res);
+    }
+    ScratchRelease(scratch);
+    return fd;
+}
+
+i32 OS_TcpAccept(i32 listen_fd, String8 *peer_out, Arena *arena) {
+    struct sockaddr_storage sa;
+    socklen_t len = sizeof(sa);
+    i32 fd;
+    do { fd = accept(listen_fd, (struct sockaddr*)&sa, &len); } while (fd < 0 && errno == EINTR);
+    if (fd >= 0 && peer_out) {
+        char host[256] = "?";
+        getnameinfo((struct sockaddr*)&sa, len, host, sizeof(host), 0, 0, NI_NUMERICHOST);
+        *peer_out = Str8Copy(arena, Str8C(host));
+    }
+    if (fd >= 0) { int one = 1; setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one)); }
+    return fd;
+}
+
+i32 OS_TcpConnect(String8 host, u16 port) {
+    ArenaTemp scratch = ScratchGet(0, 0);
+    struct addrinfo hints = {0}, *res = 0;
+    hints.ai_family = AF_UNSPEC; hints.ai_socktype = SOCK_STREAM;
+    char portstr[16];
+    snprintf(portstr, sizeof(portstr), "%u", port);
+    i32 fd = -1;
+    if (getaddrinfo(Str8CStr(scratch.arena, host), portstr, &hints, &res) == 0) {
+        for (struct addrinfo *a = res; a && fd < 0; a = a->ai_next) {
+            fd = socket(a->ai_family, a->ai_socktype | SOCK_CLOEXEC, a->ai_protocol);
+            if (fd < 0) continue;
+            if (connect(fd, a->ai_addr, a->ai_addrlen) != 0) { close(fd); fd = -1; }
+        }
+        freeaddrinfo(res);
+    }
+    ScratchRelease(scratch);
+    if (fd >= 0) { int one = 1; setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one)); }
+    return fd;
 }

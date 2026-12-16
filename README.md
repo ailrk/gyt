@@ -54,7 +54,43 @@ Differences from git, on purpose or not yet:
 - `merge` refuses files changed on both sides instead of writing conflict
   markers (it changes nothing in that case); no rebase, stash, cherry-pick
 - tags are lightweight only; no reflog (`switch -` and `@{-1}` don't work)
-- no remotes yet (next: a git-style server, see the roadmap)
+- no http transport yet (ssh, a local path, or `gyt daemon`)
+
+## Remotes and running a server
+
+```sh
+gyt init --bare /srv/repos/game.gyt                 # on the server
+gyt clone you@server:/srv/repos/game.gyt            # over ssh (runs `gyt serve` there)
+gyt clone gyt://server/game.gyt                     # from `gyt daemon`
+gyt clone /mnt/share/game.gyt                       # a local or mounted path
+gyt push -u origin main; gyt pull; gyt fetch --all; gyt remote -v; gyt ls-remote
+```
+
+- **ssh** needs only `gyt` on the server's PATH (or `GYT_REMOTE_GYT=/path/gyt`;
+  `GYT_SSH` replaces the ssh command, e.g. `GYT_SSH="ssh -i key"`). Access is
+  whatever ssh allows, like git over ssh. `gyt serve --read-only <path>`
+  is available for forced commands in `authorized_keys`.
+- **`gyt daemon --base-path=/srv/repos [--export-all] [--enable=receive-pack]`**
+  serves `gyt://host[:9419]/<path>` over plain TCP, like `git daemon`: no
+  authentication, so pushing is off unless enabled, paths can't leave
+  `--base-path`, and a repo needs a `gyt-daemon-export-ok` file unless
+  `--export-all`. Each connection runs in its own `gyt serve` process.
+- **Only missing chunks travel.** The sender offers the ids of everything
+  the receiver might lack (skipping history and trees it already has); the
+  receiver answers with the ones it doesn't store; then just those stream.
+  A 1-byte edit to a 50 MB file pushes one ~75 KiB chunk plus a few KB of
+  metadata.
+- **Interrupted transfers resume.** Objects arrive bottom-up (chunks, then
+  manifests and trees, commits last) and are kept, so running `fetch` again
+  only fetches the rest. A failed `clone` keeps its directory and says so
+  (git deletes it; for a 20 GB repo that would be painful).
+- **Safety:** every received object is hash-checked; refs move only after a
+  connectivity check shows everything they point to is present; server-side
+  ref updates take a lock and compare-and-swap, so concurrent pushes can't
+  lose each other's work; pushing to the checked-out branch of a non-bare
+  repository is refused (git's `receive.denyCurrentBranch`).
+- Remote-tracking branches (`origin/main`) work in revisions, `log`
+  decorations and `branch -r`; `status` shows ahead/behind like git.
 
 ## Ignore and attribute files
 
@@ -223,6 +259,8 @@ Ryzen 5900X, 24 threads, tmpfs, 1 GB:
 | 1 GB file: add an identical copy | store +504 B |
 | diff of two versions of a 1 GB file | 56 ms |
 | checkout: restore a 1 GB file / switch versions | 0.46 s / 0.63 s |
+| push / clone (local path) / clone (daemon), 256 MB, same machine | 490 / 400 / 580 MB/s |
+| push after a 1-byte edit to a 256 MB file | 13 ms, server +115 KiB |
 
 What the numbers say:
 - With two-phase chunking, a single big file commits at ~5 GB/s on tmpfs; the
@@ -238,6 +276,10 @@ What the numbers say:
   identity, add/commit, staging, switching with local changes, revisions,
   ignore and attribute files, merge, corruption detection, diff.
 - `tests/git_compat.sh`: differential test against real git, see above.
+- `tests/remote.sh`: push/clone/fetch/pull over a local path, over ssh (a
+  fake ssh that runs the command locally) and over `gyt daemon`;
+  non-fast-forward rejection, force and delete, tags, a 1-byte edit to a
+  50 MB file, and an interrupted clone that resumes.
 - `tests/prop.h`, `tests/prop.c`: a small property-testing framework. Each
   property runs N cases with a seeded RNG and a `size` that grows from 1 to
   100. A failure is shrunk to the smallest size that still fails and printed
@@ -282,6 +324,9 @@ What the numbers say:
 | `gyt_diff.c` | changes between file lists, text diff, binary change report, `gyt diff` |
 | `gyt_status.c` | status computation and git's long/short/porcelain formats |
 | `gyt_out.c` | buffered colored output, formatting, pager |
+| `gyt_proto.c` | wire protocol: frames, what a peer needs, sending and receiving objects |
+| `gyt_remote.c` | remotes, URLs and transports; clone, fetch, pull, push, remote, ls-remote |
+| `gyt_serve.c` | the server: `serve` (stdin/stdout, for ssh) and `daemon` (TCP) |
 | `gyt_stage.c` | add, rm, mv, commit, restore, reset |
 | `gyt_branch.c` | checkout, switch, branch, tag, merge |
 | `gyt_inspect.c` | init, config, log, show, plumbing |
@@ -331,8 +376,7 @@ a 1 MB chunk list.
 
 ## Not done yet (rough order)
 
-1. A git-style server: clone/fetch/pull/push over ssh and http, transferring
-   only missing chunks, for big repositories (in progress)
+1. http(s) transport; parallel object receive (clone runs ~500 MB/s today)
 2. Similarity-based rename detection; content merges with conflict markers
 3. Packfiles (one file per chunk costs inodes and syscalls)
 4. Compression (self-made LZ-family) and the delta layer from NOTE.md

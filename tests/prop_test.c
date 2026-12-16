@@ -484,7 +484,7 @@ PROP(arena_temp_restores_and_aligns) {
 /* chunk-tree manifests (needs a store: uses a repo in ctx->tmp) */
 
 internal Repo *tmp_repo(PropCtx *ctx) {
-    Repo_Init(ctx->arena, ctx->tmp, Str8Lit("master"));
+    Repo_Init(ctx->arena, ctx->tmp, Str8Lit("master"), b_false);
     Repo *r = PushStruct(ctx->arena, Repo);
     r->arena = ctx->arena;
     r->root  = ctx->tmp;

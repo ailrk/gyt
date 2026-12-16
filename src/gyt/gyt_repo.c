@@ -38,12 +38,12 @@ void Repo_SetupParams(Repo *r) {
     r->no_stat_cache = OS_GetEnv(Str8Lit("GYT_NO_CACHE")).size > 0;
 }
 
-/* like git init: safe to run again on an existing repository */
-void Repo_Init(Arena *arena, String8 path, String8 branch) {
-    String8 dir = Str8PathJoin(arena, path, Str8Lit(GYT_DIR));
-    b32 existed = OS_StatPath(dir).kind == OS_Kind_Dir;
-    OS_MkDirP(path);
-    OS_MkDir(dir);
+/* like git init: safe to run again on an existing repository. A bare
+ * repository is the .gyt directory itself, with no working tree. */
+void Repo_Init(Arena *arena, String8 path, String8 branch, b32 bare) {
+    String8 dir = bare ? path : Str8PathJoin(arena, path, Str8Lit(GYT_DIR));
+    b32 existed = OS_StatPath(Str8PathJoin(arena, dir, Str8Lit("HEAD"))).kind == OS_Kind_File;
+    OS_MkDirP(dir);
     String8 objects = Str8PathJoin(arena, dir, Str8Lit("objects"));
     OS_MkDir(objects);
     for (u32 i = 0; i < 256; i++) OS_MkDir(Str8F(arena, "%.*s/%02x", Str8Expand(objects), i));
@@ -58,11 +58,36 @@ void Repo_Init(Arena *arena, String8 path, String8 branch) {
                               "# *.[oa]\n# *~\n");
     OS_FileWriteAtomic(Str8PathJoin(arena, dir, Str8Lit("info/exclude")), exclude, 0644);
     OS_FileWriteAtomic(Str8PathJoin(arena, dir, Str8Lit("config")),
-                       Str8Lit("[core]\n\trepositoryformatversion = 0\n\tbare = false\n"), 0644);
+                       Str8F(arena, "[core]\n\trepositoryformatversion = 0\n\tbare = %s\n", bare ? "true" : "false"), 0644);
     String8 head = Str8F(arena, "ref: refs/heads/%.*s\n", Str8Expand(branch));
     if (!OS_FileWriteAtomic(Str8PathJoin(arena, dir, Str8Lit("HEAD")), head, 0644)) {
         OS_DieF("cannot write HEAD in %.*s", Str8Expand(dir));
     }
+}
+
+internal Repo *repo_make(Arena *arena, String8 root, String8 dir, b32 bare, String8 prefix) {
+    Repo *r   = PushStruct(arena, Repo);
+    r->arena  = arena;
+    r->root   = root;
+    r->dir    = dir;
+    r->bare   = bare;
+    r->prefix = prefix;
+    Repo_SetupParams(r);
+    return r;
+}
+
+/* a directory holding HEAD, objects/ and refs/ */
+internal b32 looks_like_gyt_dir(Arena *arena, String8 dir) {
+    return OS_StatPath(Str8PathJoin(arena, dir, Str8Lit("HEAD"))).kind == OS_Kind_File &&
+           OS_StatPath(Str8PathJoin(arena, dir, Str8Lit("objects"))).kind == OS_Kind_Dir &&
+           OS_StatPath(Str8PathJoin(arena, dir, Str8Lit("refs"))).kind == OS_Kind_Dir;
+}
+
+Repo *Repo_OpenAt(Arena *arena, String8 path) {
+    String8 dot = Str8PathJoin(arena, path, Str8Lit(GYT_DIR));
+    if (looks_like_gyt_dir(arena, dot)) return repo_make(arena, path, dot, b_false, Str8Lit(""));
+    if (looks_like_gyt_dir(arena, path)) return repo_make(arena, path, path, b_true, Str8Lit(""));
+    return 0;
 }
 
 Repo *Repo_TryOpen(Arena *arena) {
@@ -71,15 +96,11 @@ Repo *Repo_TryOpen(Arena *arena) {
     for (;;) {
         String8 dir = Str8PathJoin(arena, cur, Str8Lit(GYT_DIR));
         if (OS_StatPath(dir).kind == OS_Kind_Dir) {
-            Repo *r  = PushStruct(arena, Repo);
-            r->arena = arena;
-            r->root  = cur;
-            r->dir   = dir;
-            r->prefix = Str8Lit("");
-            if (cwd.size > cur.size) r->prefix = Str8Skip(cwd, cur.size + (cur.size > 1 ? 1 : 0));
-            Repo_SetupParams(r);
-            return r;
+            String8 prefix = Str8Lit("");
+            if (cwd.size > cur.size) prefix = Str8Skip(cwd, cur.size + (cur.size > 1 ? 1 : 0));
+            return repo_make(arena, cur, dir, b_false, prefix);
         }
+        if (looks_like_gyt_dir(arena, cur)) return repo_make(arena, cur, cur, b_true, Str8Lit(""));
         if (cur.size <= 1) break;
         cur = Str8PathDir(cur);
         if (cur.size == 0) cur = Str8Lit("/");
@@ -90,6 +111,12 @@ Repo *Repo_TryOpen(Arena *arena) {
 Repo *Repo_Open(Arena *arena) {
     Repo *r = Repo_TryOpen(arena);
     if (!r) OS_Die(Str8Lit("not a gyt repository (or any of the parent directories): .gyt"));
+    return r;
+}
+
+Repo *Repo_OpenWork(Arena *arena) {
+    Repo *r = Repo_Open(arena);
+    if (r->bare) OS_Die(Str8Lit("this operation must be run in a work tree"));
     return r;
 }
 
@@ -115,7 +142,50 @@ b32 Repo_ValidRefName(String8 n) {
 b32 Repo_ReadRef(Repo *r, String8 full, Hash *out) {
     ArenaTemp scratch = ScratchGet(0, 0);
     String8 s = Str8Trim(OS_FileRead(scratch.arena, Str8PathJoin(scratch.arena, r->dir, full)));
+    for (u32 depth = 0; depth < 5 && Str8HasPrefix(s, Str8Lit("ref: ")); depth++) {     /* symbolic ref */
+        s = Str8Trim(OS_FileRead(scratch.arena, Str8PathJoin(scratch.arena, r->dir, Str8Skip(s, 5))));
+    }
     b32 ok = HashFromHex(s, out);
+    ScratchRelease(scratch);
+    return ok;
+}
+
+void Repo_WriteSymref(Repo *r, String8 full, String8 target) {
+    ArenaTemp scratch = ScratchGet(0, 0);
+    String8 path = Str8PathJoin(scratch.arena, r->dir, full);
+    OS_MkDirP(Str8PathDir(path));
+    OS_FileWriteAtomic(path, Str8F(scratch.arena, "ref: %.*s\n", Str8Expand(target)), 0644);
+    ScratchRelease(scratch);
+}
+
+b32 Repo_UpdateRef(Repo *r, String8 full, Hash old, Hash neu, String8 *why) {
+    ArenaTemp scratch = ScratchGet(0, 0);
+    String8 path = Str8PathJoin(scratch.arena, r->dir, full);
+    String8 lock = Str8Cat2(scratch.arena, path, Str8Lit(".lock"));
+    OS_MkDirP(Str8PathDir(path));
+    b32 ok = b_false;
+    i32 fd = OS_FileCreateExclusive(lock, 0644);
+    if (fd < 0) {
+        *why = Str8Lit("failed to lock");
+    } else {
+        Hash cur = {0};
+        b32 exists = Repo_ReadRef(r, full, &cur);
+        if (exists ? !HashMatch(cur, old) : !HashIsZero(old)) {
+            *why = Str8Lit("stale info");          /* someone else moved it first */
+            OS_Close(fd);
+            OS_FileDelete(lock);
+        } else if (HashIsZero(neu)) {
+            OS_Close(fd);
+            OS_FileDelete(path);
+            OS_FileDelete(lock);
+            ok = b_true;
+        } else {
+            OS_WriteAll(fd, Str8Cat2(scratch.arena, HashToHex(scratch.arena, neu), Str8Lit("\n")));
+            OS_Close(fd);
+            ok = OS_Rename(lock, path);
+            if (!ok) { *why = Str8Lit("failed to write"); OS_FileDelete(lock); }
+        }
+    }
     ScratchRelease(scratch);
     return ok;
 }
@@ -188,8 +258,9 @@ internal void refs_walk(Arena *arena, String8 base, String8 rel, String8List *ou
     ArenaTemp scratch = ScratchGet(&arena, 1);
     OS_NameList names = OS_DirList(scratch.arena, Str8PathJoin(scratch.arena, base, rel));
     for (u32 i = 0; i < names.count; i++) {
-        if (Str8FindSubstr(names.names[i], Str8Lit(".tmp")) != STR8_NOT_FOUND) continue;
-        String8 child = Str8PathJoin(arena, rel, names.names[i]);
+        String8 nm = names.names[i];
+        if (Str8FindSubstr(nm, Str8Lit(".tmp")) != STR8_NOT_FOUND || Str8FindSubstr(nm, Str8Lit(".lock")) != STR8_NOT_FOUND) continue;
+        String8 child = Str8PathJoin(arena, rel, nm);
         OS_Kind k = OS_StatPath(Str8PathJoin(scratch.arena, base, child)).kind;
         if      (k == OS_Kind_Dir)  refs_walk(arena, base, child, out);
         else if (k == OS_Kind_File) Str8ListPush(arena, out, child);
@@ -218,7 +289,8 @@ String8List Repo_Refs(Arena *arena, Repo *r, String8 kind) {
 /* revisions, like git's:
  *   <base>   HEAD | @ | refs/<path> | <tag> | <branch> | <hex prefix (>= 4)>
  *   then any of: ~N (Nth first-parent ancestor), ~, ^N (Nth parent), ^
- * Refs are tried in git's order: refs/<name>, refs/tags/<name>, refs/heads/<name>. */
+ * Refs are tried in git's order: refs/<name>, refs/tags/<name>, refs/heads/<name>,
+ * refs/remotes/<name>, refs/remotes/<name>/HEAD. */
 
 internal ObjKind object_kind(Repo *r, Hash id) {
     ArenaTemp scratch = ScratchGet(0, 0);
@@ -265,7 +337,9 @@ internal b32 resolve_base(Repo *r, String8 base, Hash *out) {
     } else if (Repo_ValidRefName(base) &&
                (Repo_ReadRef(r, Str8Cat2(scratch.arena, Str8Lit("refs/"), base), out) ||
                 Repo_ReadRef(r, Str8Cat2(scratch.arena, Str8Lit("refs/tags/"), base), out) ||
-                Repo_ReadRef(r, Str8Cat2(scratch.arena, Str8Lit("refs/heads/"), base), out))) {
+                Repo_ReadRef(r, Str8Cat2(scratch.arena, Str8Lit("refs/heads/"), base), out) ||
+                Repo_ReadRef(r, Str8Cat2(scratch.arena, Str8Lit("refs/remotes/"), base), out) ||
+                Repo_ReadRef(r, Str8F(scratch.arena, "refs/remotes/%.*s/HEAD", Str8Expand(base)), out))) {
         ok = b_true;
     } else {
         ok = resolve_prefix(r, base, out);

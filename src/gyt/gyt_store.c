@@ -276,25 +276,36 @@ Hash Repo_PutManifest(Repo *r, Manifest *m) {
     return id;
 }
 
+Node Node_Decode(Arena *arena, String8 payload) {
+    Node n = {0};
+    if (payload.size < 1) OS_Die(Str8Lit("malformed chunk-tree node"));
+    n.level = payload.str[0];
+    u32 esize = n.level == 1 ? 36 : 48;
+    if (!n.level || (payload.size - 1) % esize) OS_Die(Str8Lit("malformed chunk-tree node"));
+    n.v = PushArrayNoZero(arena, NodeRef, (payload.size - 1) / esize + 1);
+    for (u8 *p = payload.str + 1; p < payload.str + payload.size; p += esize) {
+        NodeRef *e = &n.v[n.count++];
+        MemCopy(e->id.b, p, 32);
+        if (n.level == 1) { e->bytes = get_le(p + 32, 4); e->chunks = 1; }
+        else { e->bytes = get_le(p + 32, 8); e->chunks = get_le(p + 40, 8); }
+    }
+    return n;
+}
+
 /* append the chunks under `ref` (a level-`level` node) to out */
 internal void expand_node(Repo *r, NodeRef ref, u32 level, ChunkRef *out, u64 *count, u64 cap) {
     ArenaTemp scratch = ScratchGet(0, 0);
-    String8 node = Store_GetKind(scratch.arena, r, ref.id, Obj_Node);
-    u32 esize = level == 1 ? 36 : 48;
-    if (node.size < 1 || node.str[0] != level || (node.size - 1) % esize) OS_Die(Str8Lit("malformed chunk-tree node"));
+    Node node = Node_Decode(scratch.arena, Store_GetKind(scratch.arena, r, ref.id, Obj_Node));
+    if (node.level != level) OS_Die(Str8Lit("malformed chunk-tree node"));
     u64 before = *count;
-    for (u8 *p = node.str + 1; p < node.str + node.size; p += esize) {
+    for (u64 i = 0; i < node.count; i++) {
         if (level == 1) {
             if (*count == cap) OS_Die(Str8Lit("chunk-tree has more chunks than its manifest says"));
-            MemCopy(out[*count].id.b, p, 32);
-            out[*count].len = (u32)get_le(p + 32, 4);
+            out[*count].id  = node.v[i].id;
+            out[*count].len = (u32)node.v[i].bytes;
             (*count)++;
         } else {
-            NodeRef child;
-            MemCopy(child.id.b, p, 32);
-            child.bytes  = get_le(p + 32, 8);
-            child.chunks = get_le(p + 40, 8);
-            expand_node(r, child, level - 1, out, count, cap);
+            expand_node(r, node.v[i], level - 1, out, count, cap);
         }
     }
     if (*count - before != ref.chunks) OS_Die(Str8Lit("chunk-tree node count mismatch"));

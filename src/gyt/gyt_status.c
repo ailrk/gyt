@@ -31,6 +31,66 @@ Status Status_Compute(Arena *arena, WorkState *ws, Pathspec *ps, b32 all_untrack
     return st;
 }
 
+typedef struct { Hash *v; u64 count, cap; } HashStack;
+
+internal void hs_push(Arena *arena, HashStack *s, Hash h) {
+    if (s->count == s->cap) {
+        u64 cap = s->cap ? s->cap * 2 : 256;
+        Hash *n = PushArrayNoZero(arena, Hash, cap);
+        if (s->count) MemCopy(n, s->v, sizeof(Hash) * s->count);
+        s->v = n; s->cap = cap;
+    }
+    s->v[s->count++] = h;
+}
+
+/* commits reachable from a but not from b */
+internal u64 count_only_in(Repo *r, Hash a, Hash b) {
+    ArenaTemp t = ScratchGet(0, 0);
+    HashSet in_b = HashSetMake(t.arena, 1024), seen = HashSetMake(t.arena, 1024);
+    HashStack st = {0};
+    u64 n = 0;
+    hs_push(t.arena, &st, b);
+    while (st.count) {
+        Hash id = st.v[--st.count];
+        if (!HashSetInsert(t.arena, &in_b, id)) continue;
+        Commit c = Repo_ReadCommit(t.arena, r, id);
+        for (u32 k = 0; k < c.parent_count; k++) hs_push(t.arena, &st, c.parents[k]);
+    }
+    hs_push(t.arena, &st, a);
+    while (st.count) {
+        Hash id = st.v[--st.count];
+        if (HashSetHas(&in_b, id) || !HashSetInsert(t.arena, &seen, id)) continue;
+        n++;
+        Commit c = Repo_ReadCommit(t.arena, r, id);
+        for (u32 k = 0; k < c.parent_count; k++) hs_push(t.arena, &st, c.parents[k]);
+    }
+    ScratchRelease(t);
+    return n;
+}
+
+/* "Your branch is ahead of 'origin/main' by 2 commits." and friends, like git */
+internal void print_tracking(Out *o, Repo *r, Head h) {
+    Arena *arena = o->arena;
+    String8 remote, merge;
+    if (!Config_Get(arena, r, Str8F(arena, "branch.%.*s.remote", Str8Expand(h.branch)), &remote)) return;
+    if (!Config_Get(arena, r, Str8F(arena, "branch.%.*s.merge", Str8Expand(h.branch)), &merge) || !Str8HasPrefix(merge, Str8Lit("refs/heads/"))) return;
+    String8 up = Str8F(arena, "%.*s/%.*s", Str8Expand(remote), Str8Expand(Str8Skip(merge, 11)));
+    Hash tip;
+    if (!Repo_ReadRef(r, Str8F(arena, "refs/remotes/%.*s", Str8Expand(up)), &tip)) {
+        OutF(o, "Your branch is based on '%.*s', but the upstream is gone.\n  (use \"gyt branch --unset-upstream\" to fixup)\n\n", Str8Expand(up));
+        return;
+    }
+    u64 ahead = count_only_in(r, h.commit, tip), behind = count_only_in(r, tip, h.commit);
+    if (!ahead && !behind) OutF(o, "Your branch is up to date with '%.*s'.\n\n", Str8Expand(up));
+    else if (!behind) OutF(o, "Your branch is ahead of '%.*s' by %llu commit%s.\n  (use \"gyt push\" to publish your local commits)\n\n",
+                           Str8Expand(up), (unsigned long long)ahead, ahead == 1 ? "" : "s");
+    else if (!ahead) OutF(o, "Your branch is behind '%.*s' by %llu commit%s, and can be fast-forwarded.\n  (use \"gyt pull\" to update your local branch)\n\n",
+                          Str8Expand(up), (unsigned long long)behind, behind == 1 ? "" : "s");
+    else OutF(o, "Your branch and '%.*s' have diverged,\nand have %llu and %llu different commits each, respectively.\n"
+                 "  (use \"gyt pull\" if you want to integrate the remote branch with yours)\n\n",
+              Str8Expand(up), (unsigned long long)ahead, (unsigned long long)behind);
+}
+
 internal char const *staged_label(ChKind k) {
     switch (k) {
         case Ch_Add: return "new file:   ";
@@ -50,6 +110,7 @@ void Status_PrintLong(Out *o, Repo *r, Head h, Status *st, b32 for_commit) {
     Arena *arena = o->arena;
     if (h.detached) OutF(o, "%sHEAD detached at %.*s%s\n", Out_Col(o, C_RED), Str8Expand(Hash_Short(arena, h.commit)), Out_Col(o, C_RESET));
     else OutF(o, "On branch %.*s\n", Str8Expand(h.branch));
+    if (!h.detached && h.has_commit) print_tracking(o, r, h);
     if (!h.has_commit) OutF(o, "\nNo commits yet\n\n");
 
     if (st->staged.count) {
@@ -152,7 +213,7 @@ i32 Cmd_Status(Arena *arena, String8 *args, u32 count) {
         else if (a.size && a.str[0] == '-') OS_DieF("unknown option `%.*s'", Str8Expand(Str8Skip(a, a.size > 1 && a.str[1] == '-' ? 2 : 1)));
         else { first_path = i; break; }
     }
-    Repo *r = Repo_Open(arena);
+    Repo *r = Repo_OpenWork(arena);
     Pathspec ps = Pathspec_Make(arena, r, args + first_path, count - first_path);
     ScanOpts so = { .untracked = !no_untracked, .ps = &ps };
     WorkState ws = Repo_State(r, so);

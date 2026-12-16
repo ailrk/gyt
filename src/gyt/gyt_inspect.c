@@ -11,12 +11,13 @@
 
 i32 Cmd_Init(Arena *arena, String8 *args, u32 count) {
     String8 dir = Str8Lit("."), branch = {0};
-    b32 quiet = b_false;
+    b32 quiet = b_false, bare = b_false;
     for (u32 i = 0; i < count; i++) {
         String8 a = args[i];
         if ((Arg_Is(a, "-b") || Arg_Is(a, "--initial-branch")) && i + 1 < count) branch = args[++i];
         else if (Str8HasPrefix(a, Str8Lit("--initial-branch="))) branch = Str8Skip(a, 17);
         else if (Arg_Is(a, "-q") || Arg_Is(a, "--quiet")) quiet = b_true;
+        else if (Arg_Is(a, "--bare")) bare = b_true;
         else if (a.size && a.str[0] == '-') OS_DieF("unknown option '%.*s'", Str8Expand(a));
         else dir = a;
     }
@@ -25,9 +26,10 @@ i32 Cmd_Init(Arena *arena, String8 *args, u32 count) {
     String8 abs = dir.size && dir.str[0] == '/' ? dir : Str8PathJoin(arena, OS_GetCwd(arena), dir);
     OS_MkDirP(abs);
     if (OS_ChDir(abs)) abs = OS_GetCwd(arena);          /* normalized, like git prints it */
-    b32 existed = OS_StatPath(Str8PathJoin(arena, abs, Str8Lit(".gyt"))).kind == OS_Kind_Dir;
-    Repo_Init(arena, abs, branch);
-    if (!quiet) OS_PrintF("%s Gyt repository in %.*s/.gyt/\n", existed ? "Reinitialized existing" : "Initialized empty", Str8Expand(abs));
+    String8 gdir = bare ? abs : Str8PathJoin(arena, abs, Str8Lit(".gyt"));
+    b32 existed = OS_StatPath(Str8PathJoin(arena, gdir, Str8Lit("HEAD"))).kind == OS_Kind_File;
+    Repo_Init(arena, abs, branch, bare);
+    if (!quiet) OS_PrintF("%s Gyt repository in %.*s/\n", existed ? "Reinitialized existing" : "Initialized empty", Str8Expand(gdir));
     return 0;
 }
 
@@ -421,17 +423,12 @@ internal char const *kind_name(ObjKind k) {
 }
 
 internal void print_node(Arena *arena, String8 payload) {
-    if (!payload.size) return;
-    u32 level = payload.str[0], esize = level == 1 ? 36 : 48;
-    OS_PrintF("node level %u\n", level);
-    for (u8 *p = payload.str + 1; p + esize <= payload.str + payload.size; p += esize) {
-        Hash h;
-        MemCopy(h.b, p, 32);
-        u64 a = 0, b = 0;
-        for (u32 k = 0; k < (level == 1 ? 4u : 8u); k++) a |= (u64)p[32 + k] << (8*k);
-        if (level > 1) for (u32 k = 0; k < 8; k++) b |= (u64)p[40 + k] << (8*k);
-        if (level == 1) OS_PrintF("%.*s %llu\n", Str8Expand(HashToHex(arena, h)), (unsigned long long)a);
-        else OS_PrintF("%.*s %llu %llu\n", Str8Expand(HashToHex(arena, h)), (unsigned long long)a, (unsigned long long)b);
+    Node n = Node_Decode(arena, payload);
+    OS_PrintF("node level %u\n", n.level);
+    for (u64 i = 0; i < n.count; i++) {
+        String8 hex = HashToHex(arena, n.v[i].id);
+        if (n.level == 1) OS_PrintF("%.*s %llu\n", Str8Expand(hex), (unsigned long long)n.v[i].bytes);
+        else OS_PrintF("%.*s %llu %llu\n", Str8Expand(hex), (unsigned long long)n.v[i].bytes, (unsigned long long)n.v[i].chunks);
     }
 }
 
@@ -481,7 +478,7 @@ i32 Cmd_LsFiles(Arena *arena, String8 *args, u32 count) {
     }
     Unused(exclude_std);
     if (!modified && !deleted && !others) cached = b_true;
-    Repo *r = Repo_Open(arena);
+    Repo *r = Repo_OpenWork(arena);
     String8 here = Str8Lit(".");
     Pathspec ps = first_path < count ? Pathspec_Make(arena, r, args + first_path, count - first_path) : Pathspec_Make(arena, r, &here, 1);
     ScanOpts so = { .untracked = others, .include_ignored = ignored, .ps = &ps };
@@ -583,7 +580,7 @@ i32 Cmd_HashObject(Arena *arena, String8 *args, u32 count) {
 
 i32 Cmd_CheckIgnore(Arena *arena, String8 *args, u32 count) {
     b32 no_index = b_false, any = b_false;
-    Repo *r = Repo_Open(arena);
+    Repo *r = Repo_OpenWork(arena);
     Index_Load(r);
     for (u32 i = 0; i < count; i++) {
         String8 a = args[i];

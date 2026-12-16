@@ -80,7 +80,7 @@ i32 Cmd_Switch(Arena *arena, String8 *args, u32 count) {
         else if (a.size && a.str[0] == '-') OS_DieF("unknown option '%.*s'", Str8Expand(a));
         else target = a;
     }
-    Repo *r = Repo_Open(arena);
+    Repo *r = Repo_OpenWork(arena);
     if (create) return do_switch(arena, r, newb, b_true, reset_b, target, b_false, force, quiet);
     if (!target.size && !detach) OS_Die(Str8Lit("missing branch or commit argument"));
     if (detach) return do_switch(arena, r, Str8(0, 0), b_false, b_false, target.size ? target : Str8Lit("HEAD"), b_true, force, quiet);
@@ -108,7 +108,7 @@ i32 Cmd_Checkout(Arena *arena, String8 *args, u32 count) {
         else if (a.size && a.str[0] == '-') OS_DieF("unknown option '%.*s'", Str8Expand(a));
         else pos[npos++] = a;
     }
-    Repo *r = Repo_Open(arena);
+    Repo *r = Repo_OpenWork(arena);
     if (dashes < count) {                                   /* checkout [<tree-ish>] -- <paths> */
         Pathspec ps = Pathspec_Make(arena, r, args + dashes + 1, count - dashes - 1);
         if (npos == 0) return Worktree_RestorePaths(r, &ps, 0, b_false, b_true);
@@ -288,7 +288,7 @@ i32 Cmd_Merge(Arena *arena, String8 *args, u32 count) {
         else other = a;
     }
     if (!other.size) OS_Die(Str8Lit("No remote for the current branch."));
-    Repo *r = Repo_Open(arena);
+    Repo *r = Repo_OpenWork(arena);
     Head h = Repo_Head(r);
     Hash theirs = Repo_Resolve(r, other);
     if (!h.has_commit) OS_Die(Str8Lit("merging into an unborn branch is not supported"));

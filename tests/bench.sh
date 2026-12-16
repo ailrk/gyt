@@ -121,7 +121,26 @@ rm big.bin
 t ms "$GYT" checkout -qf other;               row "restore deleted ${MB} MB file" "${ms} ms" "$(mbps "$MB" "$ms")"
 
 # ---------------------------------------------------------------------------
-section "7. storage overhead" "bytes"
+section "7. remotes (same machine: measures gyt, not the network)" "MB/s"
+rm -rf "$W/srv.gyt" "$W/c1" "$W/c2"
+"$GYT" init -q --bare "$W/srv.gyt"
+fresh; cp "$W/big.bin" .; commit_all -m x
+"$GYT" remote add origin "$W/srv.gyt"
+t ms "$GYT" push -q origin master;                         row "push ${MB} MB to a bare repo (new)" "${ms} ms" "$(mbps "$MB" "$ms")"
+cd "$W"; t ms "$GYT" clone -q srv.gyt c1;                  row "clone over a local path" "${ms} ms" "$(mbps "$MB" "$ms")"
+port=$((20000 + $$ % 20000))
+"$GYT" daemon --port=$port --base-path="$W" --export-all --enable=receive-pack & dpid=$!
+sleep 0.5
+t ms "$GYT" clone -q "gyt://127.0.0.1:$port/srv.gyt" c2;    row "clone over the daemon (TCP)" "${ms} ms" "$(mbps "$MB" "$ms")"
+cd "$W/r"; printf 'X' | dd of=big.bin bs=1 seek=$((MB * 512 * 1024)) conv=notrunc 2>/dev/null; commit_all -m y
+before=$(du -sb "$W/srv.gyt/objects" | cut -f1)
+t ms "$GYT" push -q origin master
+row "push after a 1-byte edit" "${ms} ms" "+$(human $(( $(du -sb "$W/srv.gyt/objects" | cut -f1) - before )))"
+cd "$W/c2"; t ms "$GYT" pull -q;                           row "pull that edit over the daemon" "${ms} ms" "-"
+kill $dpid 2>/dev/null; wait $dpid 2>/dev/null || true
+
+# ---------------------------------------------------------------------------
+section "8. storage overhead" "bytes"
 fresh; cp "$W/big.bin" .; commit_all -m x
 row "logical" "" "$(human $((MB * 1024 * 1024)))"
 row "objects on disk (du)" "" "$(human $(store))"

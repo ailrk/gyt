@@ -768,6 +768,7 @@ i32 Cmd_Diff(Arena *arena, String8 *args, u32 count) {
     FileList a = {0}, b = {0};
     if (cached) {
         if (nrevs > 1) OS_Die(Str8Lit("--cached takes at most one revision"));
+        if (r->bare) OS_Die(Str8Lit("this operation must be run in a work tree"));
         Head h = Repo_Head(r);
         if (nrevs == 1) a = Repo_CommitFiles(r, Repo_Resolve(r, revs[0]));
         else if (h.has_commit) a = Repo_CommitFiles(r, h.commit);
@@ -777,6 +778,7 @@ i32 Cmd_Diff(Arena *arena, String8 *args, u32 count) {
         a = Repo_CommitFiles(r, Repo_Resolve(r, revs[0]));
         b = Repo_CommitFiles(r, Repo_Resolve(r, revs[1]));
     } else {
+        if (r->bare) OS_Die(Str8Lit("this operation must be run in a work tree"));
         ScanOpts so = { .untracked = b_false };
         WorkState ws = Repo_State(r, so);
         a = nrevs == 1 ? Repo_CommitFiles(r, Repo_Resolve(r, revs[0])) : ws.index;

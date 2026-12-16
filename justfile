@@ -19,6 +19,9 @@ srcs   := "src/base/base_arena.c \
            src/gyt/gyt_stage.c \
            src/gyt/gyt_branch.c \
            src/gyt/gyt_inspect.c \
+           src/gyt/gyt_proto.c \
+           src/gyt/gyt_remote.c \
+           src/gyt/gyt_serve.c \
            src/main.c"
 lib    := replace(srcs, "src/main.c", "")
 libs   := "-lm"
@@ -59,8 +62,10 @@ compat steps="300" seeds="1 2 3 4 5": build
 # everything: property tests, CLI tests on the sanitizer and optimized builds, git compatibility
 test: prop debug
     sh tests/run.sh dist/gyt
+    sh tests/remote.sh dist/gyt
     just build
     sh tests/run.sh dist/gyt
+    sh tests/remote.sh dist/gyt
     just compat 200 "1 2 3"
 
 # property tests on aarch64 under qemu (exercises the ARMv8 SHA backend);

@@ -30,6 +30,9 @@
  *   gyt_worktree  writing files, moving to another tree, restoring paths
  *   gyt_diff      changes between file lists, text diff, binary change report
  *   gyt_status    status computation and printing
+ *   gyt_proto     wire protocol: frames, what a peer needs, sending/receiving objects
+ *   gyt_remote    remotes and URLs: clone, fetch, pull, push, remote, ls-remote
+ *   gyt_serve     the server side: serve (stdio, for ssh and local) and daemon (TCP)
  *   gyt_out       buffered/colored output, formatting helpers, pager
  *   commands      gyt_stage (add rm mv commit restore reset), gyt_branch
  *                 (checkout switch branch tag merge), gyt_inspect (init config
@@ -55,8 +58,10 @@ typedef enum {
 
 typedef struct { Hash id; u32 len; } ChunkRef;
 
-/* reference to a chunk-tree node: what's under it */
+/* reference to a chunk-tree node: what's under it (in a level-1 node, the
+ * entries are chunks: bytes = chunk length, chunks = 1) */
 typedef struct { Hash id; u64 bytes; u64 chunks; } NodeRef;
+typedef struct { u32 level; NodeRef *v; u64 count; } Node;
 
 /*
  * A file's chunk list. Big lists are stored as a content-defined tree
@@ -145,8 +150,9 @@ typedef struct {
 
 typedef struct {
     Arena     *arena;
-    String8    root;       /* working tree */
-    String8    dir;        /* root/.gyt */
+    String8    root;       /* working tree (bare: same as dir) */
+    String8    dir;        /* root/.gyt, or the repository itself when bare */
+    b32        bare;       /* no working tree (servers) */
     String8    prefix;     /* cwd relative to root ("" at the root) */
 
     Chunker    chunker;    /* default for new manifests (GYT_CHUNKER) */
@@ -202,6 +208,7 @@ String8  Commit_Encode(Arena *arena, Commit *c);
 Commit   Commit_Decode(Arena *arena, String8 s);
 String8  Ident_Format(Arena *arena, Ident id);                   /* "Name <email> 123 +0100" */
 
+Node     Node_Decode(Arena *arena, String8 payload);           /* dies if malformed */
 Manifest Repo_ReadManifest(Arena *arena, Repo *r, Hash id);   /* expands the tree */
 Hash     Repo_PutManifest(Repo *r, Manifest *m);               /* builds the tree; uses chunks */
 Tree     Repo_ReadTree(Arena *arena, Repo *r, Hash id);
@@ -221,19 +228,25 @@ ChunkLens ChunkBuffer(Arena *arena, Chunker const *c, String8 data, u32 threads)
 /* ------------------------------------------------------------------ */
 /* repository: init/open, refs, revisions, ancestry, trees (gyt_repo.c) */
 
-void     Repo_Init(Arena *arena, String8 path, String8 branch);   /* safe to rerun, like git init */
-Repo    *Repo_Open(Arena *arena);            /* discovers .gyt upward from cwd; dies if none */
+void     Repo_Init(Arena *arena, String8 path, String8 branch, b32 bare);   /* safe to rerun, like git init */
+Repo    *Repo_Open(Arena *arena);            /* discovers .gyt (or a bare repo) upward from cwd; dies if none */
+Repo    *Repo_OpenWork(Arena *arena);        /* same, but needs a working tree */
 Repo    *Repo_TryOpen(Arena *arena);         /* 0 if not in a repository */
+Repo    *Repo_OpenAt(Arena *arena, String8 path);   /* exactly this repository (bare or not), 0 if none */
 void     Repo_SetupParams(Repo *r);          /* chunker and machine profile; for tests */
 
 Head     Repo_Head(Repo *r);
 void     Repo_SetHeadBranch(Repo *r, String8 name);
 void     Repo_SetHeadDetached(Repo *r, Hash id);
 b32      Repo_ValidRefName(String8 name);
-String8List Repo_Refs(Arena *arena, Repo *r, String8 kind);   /* "heads" or "tags": short names, sorted */
-b32      Repo_ReadRef(Repo *r, String8 full, Hash *out);     /* e.g. "refs/tags/v1" */
+String8List Repo_Refs(Arena *arena, Repo *r, String8 kind);   /* "heads", "tags", "remotes/origin": short names, sorted */
+b32      Repo_ReadRef(Repo *r, String8 full, Hash *out);     /* e.g. "refs/tags/v1"; follows "ref: " */
 void     Repo_WriteRef(Repo *r, String8 full, Hash id);
 b32      Repo_DeleteRef(Repo *r, String8 full);
+void     Repo_WriteSymref(Repo *r, String8 full, String8 target);
+/* compare-and-swap with a lock file, for concurrent pushes: succeeds only if
+ * the ref currently has `old` (zero = must not exist); zero `neu` deletes */
+b32      Repo_UpdateRef(Repo *r, String8 full, Hash old, Hash neu, String8 *why);
 b32      Repo_ReadBranch(Repo *r, String8 name, Hash *out);  /* refs/heads/<name> */
 void     Repo_WriteBranch(Repo *r, String8 name, Hash id);
 
@@ -311,6 +324,47 @@ void     Worktree_Remove(Repo *r, String8 path);              /* delete file, pr
 b32      Worktree_MoveTo(Repo *r, WorkState *ws, FileList target, b32 force, MoveVerb verb);
 i32      Worktree_RestorePaths(Repo *r, Pathspec *ps, FileList *source, b32 to_index, b32 to_work);
 String8 *FileList_UnionPaths(Arena *arena, FileList a, FileList b, FileList c, u64 *out_n);
+
+/* ------------------------------------------------------------------ */
+/* wire protocol (gyt_proto.c) */
+
+enum { F_MSG = 'M', F_IDS = 'I', F_BITS = 'B', F_OBJ = 'O', F_DONE = 'D', F_ERR = 'E' };
+typedef struct { u8 type; String8 payload; } Frame;
+typedef struct {
+    i32 rfd, wfd;
+    u8 *rbuf; usize rpos, rlen;
+    u8 *wbuf; usize wlen;
+    u64 bytes_in, bytes_out;
+} Conn;
+Conn  *Conn_Open(Arena *arena, i32 rfd, i32 wfd);
+void   Conn_Send(Conn *c, u8 type, String8 a, String8 b, String8 d);   /* payload = a ++ b ++ d */
+void   Conn_SendMsg(Conn *c, String8 text);
+void   Conn_SendDone(Conn *c);
+void   Conn_SendError(Conn *c, String8 msg);
+void   Conn_Flush(Conn *c);
+Frame  Conn_Recv(Arena *arena, Conn *c);        /* flushes first; dies on EOF or an 'E' frame */
+Frame  Conn_Expect(Arena *arena, Conn *c, u8 type);
+b32    Conn_AtEOF(Conn *c);                     /* peer closed (nothing buffered either) */
+
+typedef struct { Hash id; ObjKind kind; } ObjRef;
+typedef struct { ObjRef *v; u64 count; } ObjList;
+typedef struct { u64 objects, bytes; } TransferStats;
+/* objects reachable from tips but not from haves, bottom-up (chunks first,
+ * commits last, oldest first): what a peer that has `haves` may lack */
+ObjList Proto_Needed(Arena *arena, Repo *r, Hash *tips, u64 ntips, Hash *haves, u64 nhaves);
+/* everything reachable from tips is present (haves: known-complete commits) */
+b32     Proto_Connected(Repo *r, Hash *tips, u64 ntips, Hash *haves, u64 nhaves);
+TransferStats Proto_SendObjects(Conn *c, Repo *r, ObjList objs, char const *progress_label);
+TransferStats Proto_RecvObjects(Conn *c, Repo *r, char const *progress_label);
+
+typedef struct {
+    String8 *names; Hash *ids; u64 count;   /* "refs/heads/main" etc */
+    String8  head_target;                    /* "refs/heads/main" unless detached */
+    Hash     head_detached;
+} RefAd;
+String8 Proto_Advertise(Arena *arena, Repo *r);
+RefAd   Proto_ParseAdvert(Arena *arena, String8 text);
+b32     RefAd_Find(RefAd *ad, String8 name, Hash *out);
 
 /* ------------------------------------------------------------------ */
 /* output (gyt_out.c) */
@@ -410,6 +464,7 @@ CmdFn Cmd_Init, Cmd_Add, Cmd_Rm, Cmd_Mv, Cmd_Commit, Cmd_Status, Cmd_Restore, Cm
       Cmd_Checkout, Cmd_Switch, Cmd_Branch, Cmd_Tag, Cmd_Log, Cmd_Show, Cmd_Diff, Cmd_Merge,
       Cmd_Config, Cmd_RevParse, Cmd_CatFile, Cmd_LsFiles, Cmd_LsTree, Cmd_HashObject,
       Cmd_CheckIgnore, Cmd_CheckAttr,
+      Cmd_Clone, Cmd_Fetch, Cmd_Pull, Cmd_Push, Cmd_Remote, Cmd_LsRemote, Cmd_Serve, Cmd_Daemon,
       Cmd_Stats, Cmd_Chunk, Cmd_Sysinfo;
 
 #endif /* GYT_H */
