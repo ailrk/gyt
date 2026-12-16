@@ -965,7 +965,7 @@ Hash Repo_BuildTree(Repo *r, FileList files) {
 }
 
 internal void flatten_into(Repo *r, Hash tree, String8 prefix, WalkList *out) {
-    Tree t = Repo_ReadTree(r->arena, r, tree);
+    Tree t = Repo_TreeCached(r, tree)->tree;
     for (u64 i = 0; i < t.count; i++) {
         TreeEntry *e = &t.entries[i];
         String8 path = Str8PathJoin(r->arena, prefix, e->name);
@@ -984,14 +984,24 @@ internal void flatten_into(Repo *r, Hash tree, String8 prefix, WalkList *out) {
     }
 }
 
+/* the whole tree as a sorted file list. Computed once per tree id; each
+ * call gets its own copy of the array (callers may change it), the path
+ * strings are shared */
 FileList Repo_FlattenTree(Repo *r, Hash tree) {
-    WalkList walk = {0};
-    flatten_into(r, tree, Str8(0, 0), &walk);
-    FileList l = {0};
-    l.v = PushArrayNoZero(r->arena, FileRef, walk.count);
-    for (WalkNode *n = walk.first; n; n = n->next) l.v[l.count++] = n->f;
-    filelist_ensure_sorted(l);   /* trees are written in path order; no-op normally */
-    return l;
+    TreeCacheNode *c = Repo_TreeCached(r, tree);
+    if (!c->has_flat) {
+        WalkList walk = {0};
+        flatten_into(r, tree, Str8(0, 0), &walk);
+        FileList l = {0};
+        l.v = PushArrayNoZero(r->arena, FileRef, walk.count + 1);
+        for (WalkNode *n = walk.first; n; n = n->next) l.v[l.count++] = n->f;
+        filelist_ensure_sorted(l);   /* trees are written in path order; no-op normally */
+        c->flat = l;
+        c->has_flat = b_true;
+    }
+    FileList out = { PushArrayNoZero(r->arena, FileRef, c->flat.count + 1), c->flat.count };
+    if (out.count) MemCopy(out.v, c->flat.v, sizeof(FileRef) * out.count);
+    return out;
 }
 
 FileList Repo_CommitFiles(Repo *r, Hash commit) {

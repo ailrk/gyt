@@ -114,6 +114,8 @@ typedef struct {
 } TreeEntry;
 
 typedef struct { TreeEntry *entries; u64 count; } Tree;
+typedef struct TreeCache TreeCache;
+typedef struct TreeCacheNode TreeCacheNode;
 
 /* who and when, as in git: "Name <email> <unix-time> <+hhmm>" */
 typedef struct {
@@ -156,6 +158,7 @@ typedef struct {
 } FileRef;
 
 typedef struct { FileRef *v; u64 count; } FileList;   /* sorted by path */
+struct TreeCacheNode { TreeCacheNode *next; Hash id; Tree tree; FileList flat; b32 has_flat; };
 
 typedef struct {
     u64 chunks_new;        /* chunk objects written */
@@ -204,6 +207,7 @@ typedef struct {
     u32        compress;      /* level for new objects, 0 = off (core.compression, GYT_COMPRESS) */
     String8    partial_remote;/* a partial clone: the remote that has what's left out (extensions.partialclone) */
     struct SparseSet *sparse; /* sparse checkout, loaded on demand (gyt_sparse.c) */
+    struct TreeCache *tree_cache; /* decoded trees and flattened file lists by tree id (main thread) */
     b32        no_lazy_fetch; /* don't fetch missing objects on demand (fsck, gc) */
     u32        lazy_lock;
     PackState  packs;
@@ -300,6 +304,7 @@ Node     Node_Decode(Arena *arena, String8 payload);           /* dies if malfor
 Manifest Repo_ReadManifest(Arena *arena, Repo *r, Hash id);   /* expands the tree */
 Hash     Repo_PutManifest(Repo *r, Manifest *m);               /* builds the tree; uses chunks */
 Tree     Repo_ReadTree(Arena *arena, Repo *r, Hash id);
+TreeCacheNode *Repo_TreeCached(Repo *r, Hash id);   /* decoded once per process; read-only */
 Commit   Repo_ReadCommit(Arena *arena, Repo *r, Hash id);
 
 void     ContentBegin(ContentCtx *c, u64 size);

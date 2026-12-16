@@ -152,6 +152,7 @@ int main(int argc, char **argv) {
     }
     Repo_SetReflogDefault(Str8C(cmd->name));
     i32 rc = cmd->fn(arena, args, count);
+    OS_SyncBatchEnd();
     OS_PagerFinish();
     return rc;
 }

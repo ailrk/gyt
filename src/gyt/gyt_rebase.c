@@ -529,6 +529,7 @@ i32 Cmd_Rebase(Arena *arena, String8 *args, u32 count) {
         else OS_Die(Str8Lit("too many arguments"));
     }
     Repo *r = Repo_OpenWork(arena);
+    OS_SyncBatchBegin(r->dir);                    /* one flush for all the commits (main ends it) */
     b32 active = rb_active(arena, r);
 
     if (abort) {

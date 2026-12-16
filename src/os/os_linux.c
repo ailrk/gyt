@@ -59,6 +59,7 @@ void OS_SetDieHook(OS_DieHook *hook) { g_die_hook = hook; }
 /* like git: "fatal: ..." on stderr, exit 128 */
 void OS_Die(String8 msg) {
     if (g_die_hook) g_die_hook(msg);
+    OS_SyncBatchEnd();
     OS_WriteAll(OS_STDERR, Str8Lit("fatal: "));
     OS_WriteAll(OS_STDERR, msg);
     OS_WriteAll(OS_STDERR, Str8Lit("\n"));
@@ -258,6 +259,29 @@ global b32 g_fsync;
 void OS_SetFsync(b32 on) { g_fsync = on; }
 b32  OS_FsyncOn(void)    { return g_fsync; }
 
+/* a sync batch: atomic writes skip their own flushes, and one syncfs at
+ * the end covers everything (also when the process dies meanwhile) */
+global b32  g_sync_batch, g_sync_pending;
+global char g_sync_path[4096];
+
+void OS_SyncBatchBegin(String8 path) {
+    if (!g_fsync || g_sync_batch || path.size >= sizeof(g_sync_path)) return;
+    MemCopy(g_sync_path, path.str, path.size);
+    g_sync_path[path.size] = 0;
+    g_sync_batch = b_true;
+}
+b32  OS_SyncBatchActive(void) { return g_sync_batch; }
+void OS_SyncBatchNote(void)   { g_sync_pending = b_true; }
+void OS_SyncBatchEnd(void) {
+    if (!g_sync_batch) return;
+    g_sync_batch = b_false;
+    if (g_sync_pending) {
+        g_sync_pending = b_false;
+        i32 fd = open(g_sync_path, O_RDONLY | O_CLOEXEC);
+        if (fd >= 0) { syncfs(fd); close(fd); }
+    }
+}
+
 b32 OS_FileSync(i32 fd) {
     while (fdatasync(fd) != 0) { if (errno != EINTR) return b_false; }
     return b_true;
@@ -288,11 +312,13 @@ b32 OS_FileWriteAtomic(String8 path, String8 data, u32 mode) {
     i32 fd = OS_FileCreate(tmp, mode);
     if (fd >= 0) {
         ok = OS_WriteFull(fd, data);
-        if (ok && g_fsync) ok = OS_FileSync(fd);
+        b32 sync = g_fsync && !g_sync_batch;
+        if (g_sync_batch) g_sync_pending = b_true;
+        if (ok && sync) ok = OS_FileSync(fd);
         close(fd);
         ok = ok && OS_Rename(tmp, path);
         if (!ok) OS_FileDelete(tmp);
-        else if (g_fsync) {
+        else if (sync) {
             String8 dir = Str8PathDir(path);
             OS_PathSync(dir.size ? dir : Str8Lit("."));
         }

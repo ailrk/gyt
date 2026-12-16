@@ -125,8 +125,18 @@ Rules the store follows:
   which an `add` may write by the hundred, are not flushed one by one but
   remembered and flushed together (with their fan-out directories) right
   before a ref or the index is written, the moment something starts
-  pointing at them; past 256 of them the whole filesystem is flushed in
-  one call (`syncfs`). On an NVMe disk that costs about 1 ms per command.
+  pointing at them; past 16 of them the whole filesystem is flushed in
+  one call (`syncfs`), which is cheaper than flushing them one by one
+  (a fetch of 50 commits used to spend seconds there). On an NVMe disk
+  that costs about 1 ms per command.
+- **One flush per multi-step command.** `rebase`, `cherry-pick` and
+  `revert` write a commit, the index, a ref and the todo file for every
+  step: 8-10 flushes each, which made a 100-commit rebase take 4-16 s on
+  a disk instead of 1 s. They run as a *sync batch*: nothing is flushed
+  per step, and one `syncfs` at the end (also when the command stops on a
+  conflict or dies) makes it all durable. A crash in the middle can lose
+  the steps since the start, which `--continue`/`--abort` then see as not
+  done; it can't lose anything from before the command.
   Reflog appends and working-tree files are not flushed, as in git.
 - **Verified reads.** Every read recomputes the hash and compares it with the
   id. Corruption is detected the moment the object is used, and

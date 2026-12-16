@@ -260,6 +260,7 @@ internal i32 seq_command(Arena *arena, String8 *args, u32 count, SeqCmd cmd) {
         else Str8ListPush(arena, &revs, a);
     }
     Repo *r = Repo_OpenWork(arena);
+    OS_SyncBatchBegin(r->dir);                    /* one flush for all the commits (main ends it) */
     char const *name = seq_cmd_name(cmd);
     b32 active = sq_active(arena, r);
 

@@ -120,8 +120,9 @@ internal void write_loose(String8 path, String8 rec) {
 /* crash safety, the cheap way: loose objects aren't flushed one by one as
  * they're written (an add may write hundreds); they're remembered, and
  * flushed together, with their directories, right before something that
- * points at them (a ref, the index) is written. Past 256 of them the whole
- * filesystem is flushed in one call instead. */
+ * points at them (a ref, the index) is written. Past DURABLE_EACH_MAX of
+ * them the whole filesystem is flushed in one call instead. */
+#define DURABLE_EACH_MAX 16
 internal void durable_note(Repo *r, Hash id) {
     if (!OS_FsyncOn()) return;
     while (__atomic_exchange_n(&r->dur_lock, 1, __ATOMIC_ACQUIRE)) {}
@@ -132,8 +133,17 @@ internal void durable_note(Repo *r, Hash id) {
 
 void Store_Durable(Repo *r) {
     if (!OS_FsyncOn() || (!r->dur_count && !r->dur_overflow)) return;
+    if (OS_SyncBatchActive()) {                   /* the batch's final syncfs covers them */
+        OS_SyncBatchNote();
+        r->dur_count = 0;
+        r->dur_overflow = b_false;
+        return;
+    }
     ArenaTemp t = ScratchGet(0, 0);
-    if (r->dur_overflow) {
+    /* a few objects: flush each (and its directory); more: one syncfs is
+     * cheaper than a serial flush per object (a fetch of 50 commits wrote
+     * ~250 objects and spent seconds in fsync) */
+    if (r->dur_overflow || r->dur_count > DURABLE_EACH_MAX) {
         OS_SyncFS(Str8PathJoin(t.arena, r->dir, Str8Lit("objects")));
     } else {
         b32 dirs[256] = {0};
@@ -664,10 +674,55 @@ Manifest Repo_ReadManifest(Arena *arena, Repo *r, Hash id) {
     return m;
 }
 
-Tree Repo_ReadTree(Arena *arena, Repo *r, Hash id) {
-    ArenaTemp scratch = ScratchGet(&arena, 1);
-    Tree t = Tree_Decode(arena, Store_GetKind(scratch.arena, r, id, Obj_Tree));
+/* Trees are read over and over (a rebase flattened every commit's whole
+ * tree about five times per step), and each read is a decompress, a
+ * SHA-256 check and a decode. Decoded trees are kept by id for the rest of
+ * the process, in r->arena, up to TREE_CACHE_MAX_ENTRIES entries in all. */
+#define TREE_CACHE_SLOTS        4096
+#define TREE_CACHE_MAX_ENTRIES  (1u << 20)
+
+struct TreeCache { TreeCacheNode *slots[TREE_CACHE_SLOTS]; u64 entries, flat_entries; };
+
+internal TreeCacheNode **tree_slot(Repo *r, Hash id) {
+    if (!r->tree_cache) r->tree_cache = PushStruct(r->arena, TreeCache);
+    u32 h;
+    MemCopy(&h, id.b, sizeof(h));
+    return &r->tree_cache->slots[h % TREE_CACHE_SLOTS];
+}
+
+TreeCacheNode *Repo_TreeCached(Repo *r, Hash id) {
+    TreeCacheNode **slot = tree_slot(r, id);
+    for (TreeCacheNode *n = *slot; n; n = n->next) if (HashMatch(n->id, id)) return n;
+    ArenaTemp scratch = ScratchGet(&r->arena, 1);
+    TreeCacheNode tmp = { .id = id };
+    TreeCache *c = r->tree_cache;
+    b32 keep = c->entries < TREE_CACHE_MAX_ENTRIES;
+    TreeCacheNode *n = keep ? PushStruct(r->arena, TreeCacheNode) : &tmp;
+    *n = tmp;
+    n->tree = Tree_Decode(keep ? r->arena : scratch.arena, Store_GetKind(scratch.arena, r, id, Obj_Tree));
+    if (keep) {
+        c->entries += n->tree.count;
+        n->next = *slot;
+        *slot = n;
+        ScratchRelease(scratch);
+        return n;
+    }
+    /* cache full: hand back a copy that lives in r->arena */
+    TreeCacheNode *out = PushStruct(r->arena, TreeCacheNode);
+    *out = *n;
+    out->tree.entries = PushArrayNoZero(r->arena, TreeEntry, n->tree.count + 1);
+    for (u64 i = 0; i < n->tree.count; i++) {
+        out->tree.entries[i] = n->tree.entries[i];
+        out->tree.entries[i].name = Str8Copy(r->arena, n->tree.entries[i].name);
+    }
     ScratchRelease(scratch);
+    return out;
+}
+
+Tree Repo_ReadTree(Arena *arena, Repo *r, Hash id) {
+    Tree src = Repo_TreeCached(r, id)->tree;
+    Tree t = { PushArrayNoZero(arena, TreeEntry, src.count + 1), src.count };
+    if (src.count) MemCopy(t.entries, src.entries, sizeof(TreeEntry) * src.count);   /* names stay shared */
     return t;
 }
 
