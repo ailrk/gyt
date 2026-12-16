@@ -263,6 +263,7 @@ u64      Store_FindPrefix(Arena *arena, Repo *r, String8 hex, Hash **out);  /* l
  * writes with Pack_Begin/Pack_End; Store_Put then appends to one pack file
  * instead of creating a file per object. Everything else is loose, as before. */
 #define PACK_MIN_OBJECTS 1024     /* fewer new objects than this: loose files */
+#define RECV_PACK_MIN_OBJECTS 16  /* but received objects are packed from this many */
 typedef struct { u64 packs, objects, bytes; } PackStats;
 b32       Pack_Wanted(Repo *r, u64 objects);    /* by GYT_PACK and size */
 b32       Pack_Begin(Repo *r);                  /* false if one is already open */

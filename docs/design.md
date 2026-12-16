@@ -202,7 +202,10 @@ objects/pack/pack-<hex>.idx    "gyidx1\n\0", u64 count, u32 fanout[256],
 
 `<hex>` is the hash of the sorted ids. Two places pack: the hashing
 pipeline (`add`, `commit -a`) when its estimate of new objects is over the
-threshold, and receiving objects (`clone`, `fetch`, `push` to a server).
+threshold, and receiving objects (`clone`, `fetch`, `push` to a server),
+from 16 objects on: a pack is two files to flush, where loose objects need
+a flush each or a `syncfs` whose cost depends on whatever else the machine
+is writing.
 Small operations keep writing loose objects, so a pack is never a handful
 of objects. `GYT_PACK=always` / `never` overrides the choice.
 
