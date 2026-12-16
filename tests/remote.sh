@@ -114,6 +114,14 @@ cd "$T" && ( cd ../ 2>/dev/null; true )
 gyt clone -q "gyt://127.0.0.1:$port/../etc" evil 2>/dev/null && fail "daemon path escape"
 ok "daemon transport"
 
+# --- a gc'd server still serves clones, and takes pushes
+cd "$T/server.gyt" && gyt gc -q --prune=now
+[ "$(find objects -type f ! -path '*/pack/*' | wc -l)" = 0 ] || fail "server gc packs everything"
+cd "$T" && rm -rf gcc && gyt clone -q server.gyt gcc && cd gcc
+[ "$(gyt rev-parse HEAD)" = "$(cd ../server.gyt && gyt rev-parse master)" ] || fail "clone after server gc"
+printf 'after gc\n' > gc.txt && gyt add gc.txt && gyt commit -qm "after gc" && gyt push -q origin master || fail "push after server gc"
+ok "gc on a server"
+
 # --- an interrupted clone resumes with fetch
 cd "$T"
 # cut the connection after 2 MB (dd passes data straight through; head -c

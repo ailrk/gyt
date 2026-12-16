@@ -36,6 +36,8 @@ struct PackFile {
     OS_Map  idx;
     OS_Map  pack;
     u64     count;
+    u64     mtime_ns;      /* of the .pack: when it was sealed */
+    b32     deleted;       /* removed by gc; the mapping stays valid for readers holding it */
 };
 
 typedef struct {
@@ -110,6 +112,7 @@ internal b32 pack_open(Arena *arena, String8 dir, String8 name, PackFile *out) {
     if (ok) {
         p.pack = OS_FileMap(Str8F(t.arena, "%.*s/%.*s.pack", Str8Expand(dir), Str8Expand(name)));
         ok = p.pack.ok && p.pack.data.size >= 8 && MemMatch(p.pack.data.str, PACK_MAGIC, 8);
+        p.mtime_ns = OS_StatPath(Str8F(t.arena, "%.*s/%.*s.pack", Str8Expand(dir), Str8Expand(name))).mtime_ns;
     }
     ScratchRelease(t);
     if (!ok) {
@@ -300,9 +303,10 @@ i32 Pack_Put(Repo *r, Hash id, ObjKind kind, String8 payload) {
 
 internal int idx_entry_cmp(void const *a, void const *b) { return MemCmp(a, b, 32); }
 
-void Pack_End(Repo *r) {
+String8 Pack_End(Repo *r) {
     PackWriter *w = r->packs.w;
-    if (!w) return;
+    if (!w) return Str8(0, 0);
+    String8 sealed = {0};
     r->packs.w = 0;                                 /* no writers are running: callers end after joining */
     OS_Close(w->fd);
     if (w->read_fd >= 0) OS_Close(w->read_fd);
@@ -331,6 +335,7 @@ void Pack_End(Repo *r) {
             put_le(idx + 16 + b * 4, at, 4);
         }
         String8 hex  = HashToHex(t.arena, HashEnd(&ctx));
+        sealed       = Str8F(r->arena, "pack-%.*s", Str8Expand(hex));
         String8 dir  = pack_dir(t.arena, r);
         String8 pack = Str8F(t.arena, "%.*s/pack-%.*s.pack", Str8Expand(dir), Str8Expand(hex));
         String8 idxp = Str8F(t.arena, "%.*s/pack-%.*s.idx", Str8Expand(dir), Str8Expand(hex));
@@ -348,6 +353,7 @@ void Pack_End(Repo *r) {
     ArenaRelease(w->arena);
     ArenaRelease(w->wa_self);
     Pack_Reload(r);                                 /* visible to Store_Exists/Get from here on */
+    return sealed;
 }
 
 /* ------------------------------------------------------------------ */
@@ -435,9 +441,80 @@ PackStats Pack_Stats(Repo *r) {
     u32 count = __atomic_load_n(&r->packs.count, __ATOMIC_ACQUIRE);
     PackFile *list = __atomic_load_n(&r->packs.list, __ATOMIC_ACQUIRE);
     for (u32 i = 0; i < count; i++) {
+        if (list[i].deleted) continue;
         st.packs++;
         st.objects += list[i].count;
         st.bytes   += list[i].pack.data.size + list[i].idx.data.size;
     }
     return st;
+}
+
+/* ------------------------------------------------------------------ */
+/* for gc */
+
+u32 Pack_List(Arena *arena, Repo *r, PackInfo **out) {
+    Pack_Reload(r);
+    u32 count = __atomic_load_n(&r->packs.count, __ATOMIC_ACQUIRE);
+    PackFile *list = __atomic_load_n(&r->packs.list, __ATOMIC_ACQUIRE);
+    PackInfo *v = PushArray(arena, PackInfo, count + 1);
+    u32 n = 0;
+    for (u32 i = 0; i < count; i++) {
+        if (list[i].deleted) continue;
+        v[n].name     = Str8Copy(arena, list[i].name);
+        v[n].objects  = list[i].count;
+        v[n].bytes    = list[i].pack.data.size + list[i].idx.data.size;
+        v[n].mtime_ns = list[i].mtime_ns;
+        n++;
+    }
+    *out = v;
+    return n;
+}
+
+internal PackFile *pack_by_name(Repo *r, String8 name) {
+    packs_ensure(r);
+    u32 count = __atomic_load_n(&r->packs.count, __ATOMIC_ACQUIRE);
+    PackFile *list = __atomic_load_n(&r->packs.list, __ATOMIC_ACQUIRE);
+    for (u32 i = 0; i < count; i++) if (!list[i].deleted && Str8Match(list[i].name, name)) return &list[i];
+    return 0;
+}
+
+u64 Pack_Ids(Arena *arena, Repo *r, String8 name, Hash **out) {
+    PackFile *p = pack_by_name(r, name);
+    u64 n = p ? p->count : 0;
+    Hash *v = PushArrayNoZero(arena, Hash, n + 1);
+    for (u64 i = 0; i < n; i++) MemCopy(v[i].b, p->idx.data.str + IDX_HEADER + i * IDX_ENTRY, 32);
+    *out = v;
+    return n;
+}
+
+/* the .idx goes first: from then on no reader picks the pack up. Readers
+ * that already mapped it keep a valid mapping, so the entry stays in the
+ * list, marked deleted. */
+void Pack_Delete(Repo *r, String8 name) {
+    ArenaTemp t = ScratchGet(0, 0);
+    String8 dir = pack_dir(t.arena, r);
+    OS_FileDelete(Str8F(t.arena, "%.*s/%.*s.idx", Str8Expand(dir), Str8Expand(name)));
+    OS_FileDelete(Str8F(t.arena, "%.*s/%.*s.pack", Str8Expand(dir), Str8Expand(name)));
+    ScratchRelease(t);
+    spin_lock(&r->packs.lock);
+    PackFile *p = 0;
+    for (u32 i = 0; i < r->packs.count && !p; i++) if (Str8Match(r->packs.list[i].name, name)) p = &r->packs.list[i];
+    if (p) p->deleted = b_true;
+    spin_unlock(&r->packs.lock);
+}
+
+/* leftovers of writers that died: tmp packs and half-written indexes */
+void Pack_RemoveStale(Repo *r, u64 older_than_ns) {
+    remove_stale_tmp(r);
+    ArenaTemp t = ScratchGet(0, 0);
+    String8 dir = pack_dir(t.arena, r);
+    OS_NameList names = OS_DirList(t.arena, dir);
+    for (u32 i = 0; i < names.count; i++) {
+        String8 n = names.names[i];
+        if (Str8FindByte(n, '.') == STR8_NOT_FOUND) continue;
+        b32 tmp_idx = Str8HasPrefix(n, Str8Lit("pack-")) && !has_suffix(n, Str8Lit(".idx")) && !has_suffix(n, Str8Lit(".pack"));
+        String8 path = Str8PathJoin(t.arena, dir, n);
+        if (tmp_idx && OS_StatPath(path).mtime_ns < older_than_ns) OS_FileDelete(path);
+    }
+    ScratchRelease(t);
 }

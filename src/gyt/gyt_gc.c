@@ -1,0 +1,406 @@
+#include "gyt.h"
+
+#include <stdlib.h>  /* qsort */
+
+/*
+ * gc: keep the object store compact.
+ *
+ *   gyt gc          everything reachable (refs, HEAD, the index) goes into
+ *                   one new pack; old packs and loose objects are removed.
+ *                   Unreachable objects younger than the grace period
+ *                   (gc.pruneExpire, default 2 weeks; --prune=<when>) are
+ *                   kept, packed too: an `add` running at the same moment
+ *                   has written objects that no ref or index names yet.
+ *
+ *   gyt gc --auto   run after commit, fetch and push. Does nothing unless
+ *                   there are more than gc.auto (6700) loose objects or
+ *                   gc.autoPackLimit (50) packs. Then it merges the loose
+ *                   objects and the small packs into one, geometrically:
+ *                   a pack at least twice the size of everything smaller
+ *                   stays, so a big repository is not rewritten for every
+ *                   few commits. It copies, never prunes, so it needs no
+ *                   reachability walk and can't lose anything.
+ *
+ * Order is what makes it safe to interrupt: the new pack is sealed (and
+ * every object in it verified by hash on the way) before anything is
+ * deleted. Only packs and loose objects listed at the start are deleted;
+ * whatever other processes write meanwhile is left alone.
+ */
+
+#define GC_AUTO_LOOSE   6700
+#define GC_AUTO_PACKS   50
+#define DAY_NS          (86400ull * 1000000000ull)
+
+internal b32 all_digits(String8 s) {
+    if (!s.size) return b_false;
+    for (usize i = 0; i < s.size; i++) if (s.str[i] < '0' || s.str[i] > '9') return b_false;
+    return b_true;
+}
+
+/* hash set slots for about n entries: a power of two, chains of ~1 */
+internal u64 set_slots(u64 n) {
+    u64 s = 1 << 12;
+    while (s < n && s < (1ull << 26)) s <<= 1;
+    return s;
+}
+
+/* ------------------------------------------------------------------ */
+/* lock: one gc at a time */
+
+internal b32 gc_lock(Repo *r) {
+    ArenaTemp t = ScratchGet(0, 0);
+    String8 path = Str8PathJoin(t.arena, r->dir, Str8Lit("gc.pid"));
+    b32 ok = b_false;
+    for (u32 attempt = 0; attempt < 2 && !ok; attempt++) {
+        i32 fd = OS_FileCreateExclusive(path, 0644);
+        if (fd >= 0) {
+            OS_WriteAll(fd, Str8F(t.arena, "%d\n", OS_GetPid()));
+            OS_Close(fd);
+            ok = b_true;
+            break;
+        }
+        i32 pid = (i32)Str8ToU64(Str8Trim(OS_FileRead(t.arena, path)), 10);
+        if (pid && OS_ProcessAlive(pid)) break;
+        OS_FileDelete(path);                        /* left by a gc that died */
+    }
+    ScratchRelease(t);
+    return ok;
+}
+
+internal void gc_unlock(Repo *r) {
+    ArenaTemp t = ScratchGet(0, 0);
+    OS_FileDelete(Str8PathJoin(t.arena, r->dir, Str8Lit("gc.pid")));
+    ScratchRelease(t);
+}
+
+/* ------------------------------------------------------------------ */
+/* loose objects */
+
+typedef struct { Hash id; u64 mtime_ns; u64 size; } LooseObj;
+typedef struct { LooseObj *v; u64 count; } LooseList;
+
+/* every loose object; leftover tmp files of dead writers older than
+ * `stale_before` are deleted on the way */
+internal LooseList loose_list(Arena *arena, Repo *r, u64 stale_before) {
+    LooseList l = {0};
+    u64 cap = 1024;
+    l.v = PushArrayNoZero(arena, LooseObj, cap);
+    String8 objdir = Str8PathJoin(arena, r->dir, Str8Lit("objects"));
+    for (u32 b = 0; b < 256; b++) {
+        ArenaTemp t = ScratchGet(&arena, 1);
+        char sub2[3] = { "0123456789abcdef"[b >> 4], "0123456789abcdef"[b & 15], 0 };
+        String8 sub = Str8PathJoin(t.arena, objdir, Str8C(sub2));
+        OS_NameList names = OS_DirList(t.arena, sub);
+        for (u32 i = 0; i < names.count; i++) {
+            String8 n = names.names[i];
+            String8 path = Str8PathJoin(t.arena, sub, n);
+            OS_Stat st = OS_StatPath(path);
+            Hash id;
+            if (n.size != HASH_HEX_LEN - 2 || !HashFromHex(Str8Cat2(t.arena, Str8C(sub2), n), &id)) {
+                if (Str8FindSubstr(n, Str8Lit(".tmp")) != STR8_NOT_FOUND && st.mtime_ns < stale_before) OS_FileDelete(path);
+                continue;
+            }
+            if (st.kind != OS_Kind_File) continue;
+            if (l.count == cap) {
+                LooseObj *bigger = PushArrayNoZero(arena, LooseObj, cap * 2);
+                MemCopy(bigger, l.v, sizeof(LooseObj) * l.count);
+                l.v = bigger; cap *= 2;
+            }
+            l.v[l.count++] = (LooseObj){ id, st.mtime_ns, st.size };
+        }
+        ScratchRelease(t);
+    }
+    return l;
+}
+
+/* like git: count one fan-out directory and scale */
+internal u64 loose_estimate(Repo *r) {
+    ArenaTemp t = ScratchGet(0, 0);
+    OS_NameList names = OS_DirList(t.arena, Str8PathJoin(t.arena, r->dir, Str8Lit("objects/17")));
+    u64 n = 0;
+    for (u32 i = 0; i < names.count; i++) n += names.names[i].size == HASH_HEX_LEN - 2;
+    ScratchRelease(t);
+    return n * 256;
+}
+
+internal void loose_delete(Repo *r, Hash id) {
+    ArenaTemp t = ScratchGet(0, 0);
+    OS_FileDelete(Store_ObjPath(t.arena, r, id));
+    ScratchRelease(t);
+}
+
+/* ------------------------------------------------------------------ */
+/* reachability */
+
+internal void walk_push(Arena *arena, Hash **stack, u64 *top, u64 *cap, Hash h) {
+    if (*top == *cap) {
+        Hash *bigger = PushArrayNoZero(arena, Hash, *cap * 2);
+        MemCopy(bigger, *stack, sizeof(Hash) * *top);
+        *stack = bigger; *cap *= 2;
+    }
+    (*stack)[(*top)++] = h;
+}
+
+/* every object reachable from refs, HEAD and the index. Commits, trees,
+ * manifests and nodes are read; chunks are leaves and only marked. Dies
+ * if something reachable is missing, before gc has deleted anything. */
+internal HashSet reachable(Arena *arena, Repo *r, u64 *roots_out) {
+    HashSet seen = HashSetMake(arena, set_slots(Pack_Stats(r).objects + loose_estimate(r)));
+    u64 cap = 4096, top = 0, roots = 0;
+    Hash *stack = PushArrayNoZero(arena, Hash, cap);
+
+    String8List refs = Repo_Refs(arena, r, Str8Lit(""));
+    for (String8Node *n = refs.first; n; n = n->next) {
+        Hash id;
+        if (Repo_ReadRef(r, Str8Cat2(arena, Str8Lit("refs/"), n->string), &id)) { walk_push(arena, &stack, &top, &cap, id); roots++; }
+    }
+    Head h = Repo_Head(r);
+    if (h.has_commit) { walk_push(arena, &stack, &top, &cap, h.commit); roots++; }
+    if (!r->bare) {
+        Index_Load(r);
+        for (u64 i = 0; i < r->index.count; i++) {
+            if (!HashIsZero(r->index.v[i].manifest)) { walk_push(arena, &stack, &top, &cap, r->index.v[i].manifest); roots++; }
+        }
+    }
+
+    while (top) {
+        Hash id = stack[--top];
+        if (!HashSetInsert(arena, &seen, id)) continue;
+        ArenaTemp t = ScratchGet(&arena, 1);
+        ObjKind kind;
+        String8 payload = Store_Get(t.arena, r, id, &kind);
+        if (kind == Obj_Commit) {
+            Commit c = Commit_Decode(t.arena, payload);
+            walk_push(arena, &stack, &top, &cap, c.tree);
+            for (u32 i = 0; i < c.parent_count; i++) walk_push(arena, &stack, &top, &cap, c.parents[i]);
+        } else if (kind == Obj_Tree) {
+            Tree tr = Tree_Decode(t.arena, payload);
+            for (u64 i = 0; i < tr.count; i++) walk_push(arena, &stack, &top, &cap, tr.entries[i].id);
+        } else if (kind == Obj_Manifest) {
+            Manifest m = Manifest_Decode(t.arena, payload);
+            if (m.depth) for (u64 i = 0; i < m.top_count; i++) walk_push(arena, &stack, &top, &cap, m.top[i].id);
+            else         for (u64 i = 0; i < m.chunk_count; i++) HashSetInsert(arena, &seen, m.chunks[i].id);
+        } else if (kind == Obj_Node) {
+            Node nd = Node_Decode(t.arena, payload);
+            for (u64 i = 0; i < nd.count; i++) {
+                if (nd.level == 1) HashSetInsert(arena, &seen, nd.v[i].id);
+                else walk_push(arena, &stack, &top, &cap, nd.v[i].id);
+            }
+        }
+        ScratchRelease(t);
+    }
+    *roots_out = roots;
+    return seen;
+}
+
+/* ------------------------------------------------------------------ */
+/* copying into a new pack */
+
+typedef struct {
+    Repo *r;
+    Hash *ids;
+    u64   count;
+    u64   next;
+} CopyCtx;
+
+internal void copy_worker(void *p) {
+    CopyCtx *c = (CopyCtx*)p;
+    for (;;) {
+        u64 i = AtomicFetchAdd(&c->next, 1);
+        if (i >= c->count) break;
+        ArenaTemp t = ScratchGet(0, 0);
+        ObjKind kind;
+        String8 payload = Store_Get(t.arena, c->r, c->ids[i], &kind);   /* verifies the hash */
+        Pack_Put(c->r, c->ids[i], kind, payload);
+        ScratchRelease(t);
+    }
+}
+
+/* the objects into one new pack; its name, empty if there were none */
+internal String8 repack(Repo *r, Hash *ids, u64 count) {
+    if (!count) return Str8(0, 0);
+    if (!Pack_Begin(r)) OS_Die(Str8Lit("gc: cannot create a pack"));
+    CopyCtx c = { r, ids, count, 0 };
+    OS_ParallelRun((u32)Min((u64)r->io_threads, count), copy_worker, &c);
+    return Pack_End(r);
+}
+
+/* ------------------------------------------------------------------ */
+/* --prune=<when> */
+
+/* "now", "never", "<n>.<unit>[.ago]" with unit minutes/hours/days/weeks;
+ * returns the cutoff: unreachable objects older than it are removed */
+internal u64 parse_expire(String8 s, u64 now) {
+    if (Str8Match(s, Str8Lit("now")))   return now;
+    if (Str8Match(s, Str8Lit("never"))) return 0;
+    String8 rest = s;
+    String8 num = Str8Eat(&rest, '.');
+    String8 unit = Str8Eat(&rest, '.');
+    if (rest.size && !Str8Match(rest, Str8Lit("ago"))) unit = Str8(0, 0);
+    u64 n = Str8ToU64(num, 10), per = 0;
+    if      (Str8HasPrefix(unit, Str8Lit("minute"))) per = 60ull * 1000000000ull;
+    else if (Str8HasPrefix(unit, Str8Lit("hour")))   per = 3600ull * 1000000000ull;
+    else if (Str8HasPrefix(unit, Str8Lit("day")))    per = DAY_NS;
+    else if (Str8HasPrefix(unit, Str8Lit("week")))   per = 7 * DAY_NS;
+    if (!per || !num.size || !all_digits(num)) OS_DieF("gc: invalid --prune value '%.*s' (try now, never, 2.weeks.ago)", Str8Expand(s));
+    return n * per > now ? 0 : now - n * per;
+}
+
+/* ------------------------------------------------------------------ */
+/* full gc */
+
+internal void gc_full(Arena *arena, Repo *r, u64 expire, b32 quiet) {
+    u64 now = OS_TimeUnixNs();
+    Pack_RemoveStale(r, now - DAY_NS);
+    u64 roots = 0;
+    HashSet keep = reachable(arena, r, &roots);
+    u64 reachable_count = keep.count;
+
+    /* what is stored now: these, and only these, get deleted at the end */
+    PackInfo *packs = 0;
+    u32 npacks = Pack_List(arena, r, &packs);
+    LooseList loose = loose_list(arena, r, now - DAY_NS);
+    u64 before = 0;
+    for (u32 i = 0; i < npacks; i++) before += packs[i].bytes;
+    for (u64 i = 0; i < loose.count; i++) before += loose.v[i].size;
+
+    /* recent unreachable objects stay */
+    u64 recent = 0;
+    for (u64 i = 0; i < loose.count; i++) {
+        if (loose.v[i].mtime_ns >= expire && HashSetInsert(arena, &keep, loose.v[i].id)) recent++;
+    }
+    for (u32 i = 0; i < npacks; i++) {
+        if (packs[i].mtime_ns < expire) continue;
+        Hash *ids = 0;
+        u64 n = Pack_Ids(arena, r, packs[i].name, &ids);
+        for (u64 k = 0; k < n; k++) recent += HashSetInsert(arena, &keep, ids[k]);
+    }
+
+    /* already one pack holding exactly what's kept (everything kept is
+     * stored, so equal counts mean equal sets) */
+    if (npacks == 1 && !loose.count && packs[0].objects == keep.count) {
+        if (!quiet) OS_EPrintF("Reachable: %llu objects; already packed, nothing to do\n", (unsigned long long)reachable_count);
+        return;
+    }
+
+    Hash *ids = PushArrayNoZero(arena, Hash, keep.count + 1);
+    u64 n = 0;
+    for (u64 s = 0; s < keep.slot_count; s++) for (HashSetNode *nd = keep.slots[s]; nd; nd = nd->next) ids[n++] = nd->h;
+    String8 sealed = repack(r, ids, n);
+
+    /* everything listed at the start is now either in the new pack or expired */
+    u64 removed_packs = 0;
+    for (u32 i = 0; i < npacks; i++) {
+        if (Str8Match(packs[i].name, sealed)) continue;     /* identical contents: it is the new pack */
+        Pack_Delete(r, packs[i].name);
+        removed_packs++;
+    }
+    for (u64 i = 0; i < loose.count; i++) loose_delete(r, loose.v[i].id);
+
+    PackStats after = Pack_Stats(r);
+    if (quiet) return;
+    OS_EPrintF("Reachable: %llu objects from %llu roots; kept %llu recent unreachable\n",
+               (unsigned long long)reachable_count, (unsigned long long)roots, (unsigned long long)recent);
+    if (sealed.size) OS_EPrintF("Packed %llu objects into %.*s\n", (unsigned long long)n, Str8Expand(sealed));
+    OS_EPrintF("Removed %llu pack%s and %llu loose object%s; %.*s -> %.*s\n",
+               (unsigned long long)removed_packs, removed_packs == 1 ? "" : "s",
+               (unsigned long long)loose.count, loose.count == 1 ? "" : "s",
+               Str8Expand(Fmt_Bytes(arena, before)), Str8Expand(Fmt_Bytes(arena, after.bytes)));
+}
+
+/* ------------------------------------------------------------------ */
+/* auto gc */
+
+internal int pack_info_cmp(void const *a, void const *b) {
+    u64 x = ((PackInfo const*)a)->objects, y = ((PackInfo const*)b)->objects;
+    return x < y ? -1 : x > y;
+}
+
+internal u64 config_u64(Arena *arena, Repo *r, char const *key, u64 def) {
+    String8 v;
+    if (!Config_Get(arena, r, Str8C(key), &v) || !all_digits(Str8Trim(v))) return def;
+    return Str8ToU64(Str8Trim(v), 10);
+}
+
+/* geometric merge of loose objects and small packs; true if it did anything */
+internal b32 gc_auto_run(Arena *arena, Repo *r, b32 quiet) {
+    u64 loose_limit = config_u64(arena, r, "gc.auto", GC_AUTO_LOOSE);
+    u64 pack_limit  = config_u64(arena, r, "gc.autopacklimit", GC_AUTO_PACKS);
+    if (loose_limit == 0) return b_false;
+    PackInfo *packs = 0;
+    u32 npacks = Pack_List(arena, r, &packs);
+    if (loose_estimate(r) <= loose_limit && (pack_limit == 0 || npacks <= pack_limit)) return b_false;
+
+    u64 now = OS_TimeUnixNs();
+    Pack_RemoveStale(r, now - DAY_NS);
+    LooseList loose = loose_list(arena, r, now - DAY_NS);
+    qsort(packs, npacks, sizeof(PackInfo), pack_info_cmp);   /* smallest first */
+    /* merge from the small end while the next pack is less than twice what
+     * is merged so far; always at least the smallest pack when packs are
+     * the reason we're here */
+    b32 too_many_packs = pack_limit && npacks > pack_limit;
+    u64 merged = loose.count;
+    u32 take = 0;
+    while (take < npacks) {
+        b32 small  = packs[take].objects < 2 * merged;
+        b32 forced = too_many_packs && take < 2;
+        if (!small && !forced) break;
+        merged += packs[take].objects;
+        take++;
+    }
+    if (take <= 1 && !loose.count) return b_false;           /* rewriting one pack as itself */
+
+    if (!quiet) OS_EPrintF("Auto packing the repository for optimum performance.\n");
+    HashSet set = HashSetMake(arena, set_slots(merged));
+    for (u64 i = 0; i < loose.count; i++) HashSetInsert(arena, &set, loose.v[i].id);
+    for (u32 i = 0; i < take; i++) {
+        Hash *ids = 0;
+        u64 n = Pack_Ids(arena, r, packs[i].name, &ids);
+        for (u64 k = 0; k < n; k++) HashSetInsert(arena, &set, ids[k]);
+    }
+    Hash *ids = PushArrayNoZero(arena, Hash, set.count + 1);
+    u64 n = 0;
+    for (u64 s = 0; s < set.slot_count; s++) for (HashSetNode *nd = set.slots[s]; nd; nd = nd->next) ids[n++] = nd->h;
+    String8 sealed = repack(r, ids, n);
+    for (u32 i = 0; i < take; i++) if (!Str8Match(packs[i].name, sealed)) Pack_Delete(r, packs[i].name);
+    for (u64 i = 0; i < loose.count; i++) loose_delete(r, loose.v[i].id);
+    return b_true;
+}
+
+void Gc_Auto(Repo *r, b32 quiet) {
+    if (r->dry_store || !gc_lock(r)) return;
+    ArenaTemp t = ScratchGet(&r->arena, 1);
+    gc_auto_run(t.arena, r, quiet);
+    ScratchRelease(t);
+    gc_unlock(r);
+}
+
+/* ------------------------------------------------------------------ */
+/* the command */
+
+i32 Cmd_Gc(Arena *arena, String8 *args, u32 count) {
+    b32 autom = b_false, quiet = b_false;
+    String8 prune = {0};
+    for (u32 i = 0; i < count; i++) {
+        String8 a = args[i];
+        if (Arg_Is(a, "--auto")) autom = b_true;
+        else if (Arg_Is(a, "-q") || Arg_Is(a, "--quiet")) quiet = b_true;
+        else if (Arg_Is(a, "--no-prune")) prune = Str8Lit("never");
+        else if (Arg_Is(a, "--prune")) prune = Str8Lit("2.weeks.ago");
+        else if (Str8HasPrefix(a, Str8Lit("--prune="))) prune = Str8Skip(a, 8);
+        else OS_DieF("unknown option '%.*s'", Str8Expand(a));
+    }
+    Repo *r = Repo_Open(arena);
+    if (!gc_lock(r)) {
+        if (!quiet) OS_EPrintF("gc is already running in this repository\n");
+        return autom ? 0 : 1;
+    }
+    if (autom) {
+        gc_auto_run(arena, r, quiet);
+    } else {
+        if (!prune.size) prune = Config_GetOr(arena, r, Str8Lit("gc.pruneexpire"), Str8Lit("2.weeks.ago"));
+        gc_full(arena, r, parse_expire(prune, OS_TimeUnixNs()), quiet);
+    }
+    gc_unlock(r);
+    return 0;
+}

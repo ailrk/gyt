@@ -221,6 +221,7 @@ internal Link do_fetch(Arena *arena, Repo *r, RemoteSpec rs, b32 keep_open, b32 
                          Str8F(arena, "refs/remotes/%.*s/%.*s", Str8Expand(rs.name), Str8Expand(Str8Skip(l.ad.head_target, 11))));
     }
     if (!keep_open) link_close(&l);
+    if (nw) Gc_Auto(r, quiet);
     return l;
 }
 

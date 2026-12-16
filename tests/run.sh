@@ -246,4 +246,39 @@ rm big.bin
 if gyt restore big.bin 2>/dev/null; then fail "corrupt pack went unnoticed"; fi
 ok "packs"
 
+# --- gc: one pack of what's reachable; staged files and recent objects survive
+cd "$T" && rm -rf gc && mkdir gc && cd gc && gyt init -q
+loose() { find .gyt/objects -type f ! -path '*/pack/*' | wc -l; }
+npacks() { ls .gyt/objects/pack/*.idx 2>/dev/null | wc -l; }
+head -c 2000000 /dev/urandom > big.bin && printf 'a\n' > a.txt
+GYT_PACK=always gyt add -A && gyt commit -qm one
+printf 'b\n' >> a.txt && gyt commit -qam two
+gyt switch -q -c side && head -c 1000000 /dev/urandom > side.bin && gyt add side.bin && gyt commit -qm side
+gyt switch -q master && gyt branch -D side >/dev/null
+printf 'staged only\n' > staged.txt && gyt add staged.txt
+sum=$(sum_tree)
+gyt gc -q
+[ "$(npacks)" = 1 ] && [ "$(loose)" = 0 ] || fail "gc leaves one pack and no loose objects"
+size_kept=$(du -sb .gyt/objects | cut -f1)
+gyt gc -q --prune=now
+size_pruned=$(du -sb .gyt/objects | cut -f1)
+[ "$size_pruned" -lt $((size_kept - 900000)) ] || fail "gc --prune=now drops the deleted branch"
+rm -f big.bin a.txt staged.txt && gyt restore . && [ "$(sum_tree)" = "$sum" ] || fail "contents intact after gc"
+gyt cat-file -p :staged.txt 2>/dev/null | grep -q "staged only" || gyt diff --cached --stat | grep -q staged.txt || fail "staged file survives prune"
+[ "$(gyt log --oneline | wc -l)" = 2 ] || fail "history intact after gc"
+gyt gc 2>&1 | grep -q "nothing to do" || fail "gc on a packed repository is a no-op"
+# auto: too many packs -> the small ones are merged, the big one stays
+gyt config gc.autoPackLimit 3
+for i in 1 2 3; do printf '%d\n' $i > p$i && GYT_PACK=always gyt add p$i && GYT_PACK=never gyt commit -qm p$i; done
+[ "$(npacks)" -le 3 ] || fail "auto gc merges packs over gc.autoPackLimit"
+[ "$(loose)" = 0 ] || fail "auto gc packs loose objects"
+# locking: a dead gc's lock is taken over, a live one is respected
+echo 999999 > .gyt/gc.pid && gyt gc -q || fail "stale gc lock taken over"
+sleep 30 & holder=$!
+echo $holder > .gyt/gc.pid
+if gyt gc -q 2>/dev/null; then kill $holder; fail "second gc should refuse"; fi
+kill $holder 2>/dev/null; rm -f .gyt/gc.pid
+gyt gc --prune=bogus 2>/dev/null && fail "bad --prune value"
+ok "gc"
+
 printf '%d passed\n' "$pass"

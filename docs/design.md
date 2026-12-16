@@ -159,8 +159,37 @@ of objects. `GYT_PACK=always` / `never` overrides the choice.
   directory once, for packs other processes sealed. Reads are verified
   by hash exactly as for loose objects.
 
-Packs are never rewritten. Combining small packs and loose objects into
-bigger packs, and dropping unreachable objects, is the job of a future `gc`.
+Packs are never rewritten in place; `gc` replaces them.
+
+#### 3.1.2 gc
+
+- **`gyt gc`** walks everything reachable from refs, HEAD and the index
+  (commits, trees, manifests and nodes are read; chunks are leaves), and
+  copies it into one new pack, verifying every object's hash on the way.
+  Then the packs and loose objects that existed when it started are
+  deleted. Unreachable objects younger than `gc.pruneExpire` (default
+  `2.weeks.ago`; `--prune=now|never|<n>.<unit>.ago`) are packed too rather
+  than deleted: an `add` running at the same time has written objects that
+  no ref or index names yet.
+- **`gyt gc --auto`** runs after `commit`, after a fetch that brought
+  objects, and on a server after a push. It does nothing until there are
+  more than `gc.auto` (6700, estimated from one fan-out directory like git)
+  loose objects or `gc.autoPackLimit` (50) packs. Then it merges the loose
+  objects and the small packs, geometrically: going from the smallest pack
+  up, a pack joins the merge while it holds fewer than twice the objects
+  merged so far. A big pack stays as it is, so a large repository isn't
+  rewritten for every few commits. It copies and never prunes, so it
+  needs no reachability walk and cannot lose anything. `gc.auto=0` turns it
+  off.
+- **Safety.** The new pack is sealed before anything is deleted, so an
+  interrupted gc leaves at worst some objects stored twice. Only what was
+  listed at the start is deleted; packs and loose objects that other
+  processes write meanwhile are left alone. `.gyt/gc.pid` keeps two
+  gcs from running at once (a lock left by a dead process is taken over).
+  One race remains, as in git: `--prune=now` while another command is
+  writing can delete an unreachable object that command just decided it
+  didn't need to write, because it was already stored. The default grace
+  period makes that practically impossible; automatic gc never prunes.
 
 ### 3.2 Chunking
 
@@ -727,6 +756,7 @@ types; it is the place to start reading. The modules, lowest first:
 |---|---|
 | `gyt_store` | objects on disk, formats, chunk-tree manifests |
 | `gyt_pack` | packs: many objects in one file, for operations that write a lot |
+| `gyt_gc` | gc: repacking, pruning unreachable objects, automatic gc |
 | `gyt_chunk` | chunking a buffer (two-phase on all threads when possible) |
 | `gyt_repo` | init and open, refs, revisions, ancestry, the hashing pipeline, trees |
 | `gyt_config` | git-style config files, identities |
@@ -817,18 +847,15 @@ comparison.
 
 What is missing, roughly in order:
 
-1. **`gc` and repacking.** Packs are written by operations that store a
-   lot; nothing yet combines small packs and loose objects, or removes
-   unreachable objects.
-2. **http(s) transport**, and parallel object receive (clone runs at about
+1. **http(s) transport**, and parallel object receive (clone runs at about
    500 MB/s on one core today).
-3. **Content merges** with conflict markers for text, and similarity-based
+2. **Content merges** with conflict markers for text, and similarity-based
    rename detection.
-4. **Compression** and a delta layer (store XOR deltas against a base), for data that
+3. **Compression** and a delta layer (store XOR deltas against a base), for data that
    deduplicates poorly.
-5. **Chunking:** a rule for long zero runs (FastCDC's weak spot, see the
+4. **Chunking:** a rule for long zero runs (FastCDC's weak spot, see the
    benchmark), and format-aware chunkers as plugins (tensor boundaries in
    model files, entries in archives).
-6. **Reflog, stash, rebase, annotated tags.**
-7. **Windows** (`os_win32.c`), garbage collection and `fsck`, and the CRDT
+5. **Reflog, stash, rebase, annotated tags.**
+6. **Windows** (`os_win32.c`), `fsck`, and the CRDT
    mode (syncing application state between peers, local-first style).

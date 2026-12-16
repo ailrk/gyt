@@ -355,6 +355,7 @@ i32 Cmd_Commit(Arena *arena, String8 *args, u32 count) {
     else Repo_WriteBranch(r, h.branch, id);
     Index_Save(r);
 
+    Gc_Auto(r, quiet);
     if (quiet) return 0;
     Out o = Out_Make(arena, r);
     OutF(&o, "[%.*s%s %.*s] %.*s\n", Str8Expand(h.detached ? Str8Lit("detached HEAD") : h.branch),

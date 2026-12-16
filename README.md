@@ -99,5 +99,5 @@ to the machine. `gyt sysinfo` shows what it detected.
 ## Status
 
 Usable for single users and small teams over ssh. Not yet done: http
-transport, `gc`/repacking, content merges,
+transport, content merges,
 similarity-based rename detection, rebase/stash/reflog, Windows.

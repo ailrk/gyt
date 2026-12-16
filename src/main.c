@@ -47,6 +47,7 @@ global CmdEntry const g_cmds[] = {
     { "hash-object",  Cmd_HashObject,  "low-level commands",                "Compute object ID and optionally store it", "" },
     { "check-ignore", Cmd_CheckIgnore, "low-level commands",                "Debug gitignore / exclude files", "" },
     { "check-attr",   Cmd_CheckAttr,   "low-level commands",                "Display gitattributes information", 0 },
+    { "gc",           Cmd_Gc,          "gyt extras",                        "Pack objects and remove unreachable ones", 0 },
     { "stats",        Cmd_Stats,       "gyt extras",                        "Storage and dedup numbers", 0 },
     { "sysinfo",      Cmd_Sysinfo,     "gyt extras",                        "Detected hardware, chosen backends and their speed", 0 },
     { "chunk",        Cmd_Chunk,       "gyt extras",                        "Compare chunkers on your own files, no repository needed", 0 },
@@ -65,7 +66,8 @@ internal void usage(void) {
         OS_PrintF("   %-12s %s\n", g_cmds[i].name, g_cmds[i].help);
     }
     OS_Print(Str8Lit("\nEnvironment: GYT_AUTHOR_NAME/EMAIL/DATE, GYT_COMMITTER_*, GYT_EDITOR, GYT_PAGER,\n"
-                     "GYT_CONFIG_GLOBAL, GYT_THREADS, GYT_IO_THREADS, GYT_SHA, GYT_CDC_SIMD, GYT_CHUNKER\n"));
+                     "GYT_CONFIG_GLOBAL, GYT_THREADS, GYT_IO_THREADS, GYT_SHA, GYT_CDC_SIMD, GYT_CHUNKER,\n"
+                     "GYT_PACK\n"));
 }
 
 internal CmdEntry const *find_cmd(String8 name) {

@@ -75,6 +75,7 @@ internal void serve_push(Arena *arena, Repo *r, Conn *c, String8 msg, b32 read_o
     }
     Conn_SendMsg(c, Str8ListJoin(arena, &out, Str8Lit("")));
     Conn_Flush(c);
+    Gc_Auto(r, b_true);         /* after the client has its answer */
 }
 
 /* ------------------------------------------------------------------ */

@@ -25,6 +25,7 @@
  *
  *   gyt_store     objects on disk, codecs, chunk-tree manifests
  *   gyt_pack      many objects in one file (for operations that write a lot)
+ *   gyt_gc        repacking and pruning (gc, and gc --auto after commit/fetch/push)
  *   gyt_chunk     chunking a buffer (two-phase on all threads when possible)
  *   gyt_repo      init/open, refs, revisions, ancestry, hashing pipeline, trees
  *   gyt_config    git-style config files, identities
@@ -227,13 +228,21 @@ u64      Store_FindPrefix(Arena *arena, Repo *r, String8 hex, Hash **out);  /* l
 typedef struct { u64 packs, objects, bytes; } PackStats;
 b32       Pack_Wanted(Repo *r, u64 objects);    /* by GYT_PACK and size */
 b32       Pack_Begin(Repo *r);                  /* false if one is already open */
-void      Pack_End(Repo *r);                    /* seal it: write the index, make it visible */
+String8   Pack_End(Repo *r);                    /* seal it, make it visible; its name ("pack-<hex>"), empty if nothing was written */
 b32       Pack_Has(Repo *r, Hash id);           /* sealed packs and the open one */
 i32       Pack_Put(Repo *r, Hash id, ObjKind kind, String8 payload);  /* 1 written, 0 already there, -1 no open pack */
 b32       Pack_ReadRaw(Arena *arena, Repo *r, Hash id, String8 *out, u64 max); /* "gy1"+kind+payload, first `max` bytes */
 void      Pack_Reload(Repo *r);                 /* pick up packs other processes sealed */
 u64       Pack_FindPrefix(Arena *arena, Repo *r, String8 hex, Hash **out);
 PackStats Pack_Stats(Repo *r);
+typedef struct { String8 name; u64 objects, bytes, mtime_ns; } PackInfo;
+u32       Pack_List(Arena *arena, Repo *r, PackInfo **out);  /* sealed packs, rescanned */
+u64       Pack_Ids(Arena *arena, Repo *r, String8 name, Hash **out);
+void      Pack_Delete(Repo *r, String8 name);
+void      Pack_RemoveStale(Repo *r, u64 older_than_ns);      /* dead writers' tmp files */
+
+/* gc (gyt_gc.c) */
+void      Gc_Auto(Repo *r, b32 quiet);          /* cheap repack when there are many loose objects or packs */
 
 String8  Manifest_Encode(Arena *arena, Manifest *m);
 Manifest Manifest_Decode(Arena *arena, String8 s);
@@ -500,6 +509,6 @@ CmdFn Cmd_Init, Cmd_Add, Cmd_Rm, Cmd_Mv, Cmd_Commit, Cmd_Status, Cmd_Restore, Cm
       Cmd_Config, Cmd_RevParse, Cmd_CatFile, Cmd_LsFiles, Cmd_LsTree, Cmd_HashObject,
       Cmd_CheckIgnore, Cmd_CheckAttr,
       Cmd_Clone, Cmd_Fetch, Cmd_Pull, Cmd_Push, Cmd_Remote, Cmd_LsRemote, Cmd_Serve, Cmd_Daemon,
-      Cmd_Stats, Cmd_Chunk, Cmd_Sysinfo;
+      Cmd_Stats, Cmd_Chunk, Cmd_Sysinfo, Cmd_Gc;
 
 #endif /* GYT_H */

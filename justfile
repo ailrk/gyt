@@ -8,6 +8,7 @@ srcs   := "src/base/base_arena.c \
            src/os/os_linux.c \
            src/gyt/gyt_store.c \
            src/gyt/gyt_pack.c \
+           src/gyt/gyt_gc.c \
            src/gyt/gyt_repo.c \
            src/gyt/gyt_worktree.c \
            src/gyt/gyt_extras.c \
