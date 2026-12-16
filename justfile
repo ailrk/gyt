@@ -70,6 +70,7 @@ compat steps="300" seeds="1 2 3 4 5": build
     #!/bin/sh
     set -e
     for s in {{seeds}}; do bash tests/git_compat.sh dist/gyt {{steps}} $s; done
+    sh tests/log_compat.sh dist/gyt
 
 # everything: property tests, CLI tests on the sanitizer and optimized builds, git compatibility
 test: prop debug

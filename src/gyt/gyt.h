@@ -205,6 +205,7 @@ typedef struct {
     b32        dry_store;     /* Store_Put computes ids but writes nothing (hash-object) */
     i32        pack_mode;     /* GYT_PACK: -1 never, 0 by size, 1 always */
     u32        compress;      /* level for new objects, 0 = off (core.compression, GYT_COMPRESS) */
+    u64        big_file;      /* bigger files are diffed and merged as binary (core.bigFileThreshold, 512 MiB) */
     String8    partial_remote;/* a partial clone: the remote that has what's left out (extensions.partialclone) */
     struct SparseSet *sparse; /* sparse checkout, loaded on demand (gyt_sparse.c) */
     struct TreeCache *tree_cache; /* decoded trees and flattened file lists by tree id (main thread) */
@@ -213,9 +214,10 @@ typedef struct {
     PackState  packs;
     String8    reflog_msg;    /* why refs are moving, for the reflog (Repo_SetReflogMsg) */
     /* loose objects written but not yet flushed (Store_Durable) */
-    u32        dur_lock, dur_count;
-    b32        dur_overflow;
-    Hash       dur_ids[256];
+    u32        dur_lock;
+    u64        dur_count, dur_cap;
+    Hash      *dur_ids;       /* grows in dur_arena (any thread, under dur_lock) */
+    Arena     *dur_arena;
     b32        no_stat_cache; /* GYT_NO_CACHE: re-hash tracked files instead of trusting stat info */
     SnapStats  stats;         /* updated atomically */
 } Repo;
@@ -252,6 +254,7 @@ b32      Store_RecordIsCompressed(String8 rec);
 String8  Store_GetRecord(Arena *arena, Repo *r, Hash id, ObjKind *kind);   /* checked, as stored */
 Hash     Store_PutRecord(Repo *r, String8 rec);              /* checked, stored as is; zero id if malformed */
 void     Store_Durable(Repo *r);
+void     Repo_SyncBatchBegin(Repo *r);   /* rebase etc.: one flush at the end, not per step (main ends it) */
 /* partial clones: fetch whichever of these are missing, in one request
  * (before checking out or reading many objects); single misses are
  * fetched on demand by the readers too */

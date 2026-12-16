@@ -259,29 +259,6 @@ global b32 g_fsync;
 void OS_SetFsync(b32 on) { g_fsync = on; }
 b32  OS_FsyncOn(void)    { return g_fsync; }
 
-/* a sync batch: atomic writes skip their own flushes, and one syncfs at
- * the end covers everything (also when the process dies meanwhile) */
-global b32  g_sync_batch, g_sync_pending;
-global char g_sync_path[4096];
-
-void OS_SyncBatchBegin(String8 path) {
-    if (!g_fsync || g_sync_batch || path.size >= sizeof(g_sync_path)) return;
-    MemCopy(g_sync_path, path.str, path.size);
-    g_sync_path[path.size] = 0;
-    g_sync_batch = b_true;
-}
-b32  OS_SyncBatchActive(void) { return g_sync_batch; }
-void OS_SyncBatchNote(void)   { g_sync_pending = b_true; }
-void OS_SyncBatchEnd(void) {
-    if (!g_sync_batch) return;
-    g_sync_batch = b_false;
-    if (g_sync_pending) {
-        g_sync_pending = b_false;
-        i32 fd = open(g_sync_path, O_RDONLY | O_CLOEXEC);
-        if (fd >= 0) { syncfs(fd); close(fd); }
-    }
-}
-
 b32 OS_FileSync(i32 fd) {
     while (fdatasync(fd) != 0) { if (errno != EINTR) return b_false; }
     return b_true;
@@ -305,6 +282,81 @@ b32 OS_SyncFS(String8 path) {
     return ok;
 }
 
+
+/* a sync batch: atomic writes skip their own flushes and remember the
+ * file (once); End flushes the files, then their directories, from several
+ * threads, after the caller's hook has flushed its own (the object store's)
+ * files. Also run when the process dies meanwhile. */
+global b32             g_sync_batch;
+global OS_SyncHook    *g_sync_hook;
+global void           *g_sync_hook_ctx;
+global char          **g_sync_files;
+global u64             g_sync_count, g_sync_cap;
+
+void OS_SyncBatchBegin(OS_SyncHook *hook, void *ctx) {
+    if (!g_fsync || g_sync_batch) return;
+    g_sync_batch = b_true;
+    g_sync_hook = hook;
+    g_sync_hook_ctx = ctx;
+}
+b32 OS_SyncBatchActive(void) { return g_sync_batch; }
+
+internal void sync_batch_remember(String8 path) {
+    for (u64 i = 0; i < g_sync_count; i++) {
+        if (Str8Match(Str8C(g_sync_files[i]), path)) return;
+    }
+    if (g_sync_count == g_sync_cap) {
+        g_sync_cap = g_sync_cap ? g_sync_cap * 2 : 16;
+        g_sync_files = (char**)realloc(g_sync_files, sizeof(char*) * g_sync_cap);
+        if (!g_sync_files) OS_Die(Str8Lit("out of memory"));
+    }
+    char *c = (char*)malloc(path.size + 1);
+    if (!c) OS_Die(Str8Lit("out of memory"));
+    MemCopy(c, path.str, path.size);
+    c[path.size] = 0;
+    g_sync_files[g_sync_count++] = c;
+}
+
+typedef struct { String8 *paths; u64 count, next; } OS_SyncJobs;
+internal void os_sync_worker(void *p) {
+    OS_SyncJobs *j = (OS_SyncJobs*)p;
+    for (;;) {
+        u64 i = __atomic_fetch_add(&j->next, 1, __ATOMIC_RELAXED);
+        if (i >= j->count) break;
+        OS_PathSync(j->paths[i]);
+    }
+}
+
+void OS_SyncPaths(String8 *paths, u64 count, u32 threads) {
+    if (count <= 8 || threads <= 1) { for (u64 i = 0; i < count; i++) OS_PathSync(paths[i]); return; }
+    OS_SyncJobs j = { paths, count, 0 };
+    OS_ParallelRun((u32)Min((u64)Min(threads, 32u), count), os_sync_worker, &j);
+}
+
+void OS_SyncBatchEnd(void) {
+    if (!g_sync_batch) return;
+    g_sync_batch = b_false;
+    if (g_sync_hook) g_sync_hook(g_sync_hook_ctx);
+    g_sync_hook = 0;
+    if (!g_sync_count) return;
+    ArenaTemp t = ScratchGet(0, 0);
+    String8 *paths = PushArrayNoZero(t.arena, String8, g_sync_count + 1);
+    for (u64 i = 0; i < g_sync_count; i++) paths[i] = Str8C(g_sync_files[i]);
+    OS_SyncPaths(paths, g_sync_count, 16);
+    u64 nd = 0;                                    /* then each directory once */
+    for (u64 i = 0; i < g_sync_count; i++) {
+        String8 dir = Str8PathDir(Str8C(g_sync_files[i]));
+        if (!dir.size) dir = Str8Lit(".");
+        b32 seen = b_false;
+        for (u64 k = 0; k < nd && !seen; k++) seen = Str8Match(paths[k], dir);
+        if (!seen) paths[nd++] = dir;
+    }
+    OS_SyncPaths(paths, nd, 16);
+    for (u64 i = 0; i < g_sync_count; i++) free(g_sync_files[i]);
+    g_sync_count = 0;
+    ScratchRelease(t);
+}
+
 b32 OS_FileWriteAtomic(String8 path, String8 data, u32 mode) {
     ArenaTemp scratch = ScratchGet(0, 0);
     String8 tmp = Str8F(scratch.arena, "%.*s.tmp%d", Str8Expand(path), OS_GetPid());
@@ -313,10 +365,10 @@ b32 OS_FileWriteAtomic(String8 path, String8 data, u32 mode) {
     if (fd >= 0) {
         ok = OS_WriteFull(fd, data);
         b32 sync = g_fsync && !g_sync_batch;
-        if (g_sync_batch) g_sync_pending = b_true;
         if (ok && sync) ok = OS_FileSync(fd);
         close(fd);
         ok = ok && OS_Rename(tmp, path);
+        if (ok && g_sync_batch) sync_batch_remember(path);
         if (!ok) OS_FileDelete(tmp);
         else if (sync) {
             String8 dir = Str8PathDir(path);

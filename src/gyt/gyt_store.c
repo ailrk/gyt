@@ -120,45 +120,47 @@ internal void write_loose(String8 path, String8 rec) {
 /* crash safety, the cheap way: loose objects aren't flushed one by one as
  * they're written (an add may write hundreds); they're remembered, and
  * flushed together, with their directories, right before something that
- * points at them (a ref, the index) is written. Past DURABLE_EACH_MAX of
- * them the whole filesystem is flushed in one call instead. */
-#define DURABLE_EACH_MAX 16
+ * points at them (a ref, the index) is written. Many of them are flushed
+ * from several threads at once (the filesystem's journal groups concurrent
+ * flushes). Not syncfs: it waits for every dirty page on the filesystem,
+ * whoever wrote it (a commit after copying 80 MB of files took 8 s on a
+ * slow disk). */
+
 internal void durable_note(Repo *r, Hash id) {
     if (!OS_FsyncOn()) return;
     while (__atomic_exchange_n(&r->dur_lock, 1, __ATOMIC_ACQUIRE)) {}
-    if (r->dur_count < ArrayCount(r->dur_ids)) r->dur_ids[r->dur_count++] = id;
-    else r->dur_overflow = b_true;
+    if (r->dur_count == r->dur_cap) {
+        if (!r->dur_arena) r->dur_arena = ArenaAlloc(GB(1));
+        u64 cap = r->dur_cap ? r->dur_cap * 2 : 256;
+        Hash *v = PushArrayNoZero(r->dur_arena, Hash, cap);
+        if (r->dur_count) MemCopy(v, r->dur_ids, sizeof(Hash) * r->dur_count);
+        r->dur_ids = v;
+        r->dur_cap = cap;
+    }
+    r->dur_ids[r->dur_count++] = id;
     __atomic_store_n(&r->dur_lock, 0, __ATOMIC_RELEASE);
 }
 
 void Store_Durable(Repo *r) {
-    if (!OS_FsyncOn() || (!r->dur_count && !r->dur_overflow)) return;
-    if (OS_SyncBatchActive()) {                   /* the batch's final syncfs covers them */
-        OS_SyncBatchNote();
-        r->dur_count = 0;
-        r->dur_overflow = b_false;
-        return;
-    }
+    if (!OS_FsyncOn() || !r->dur_count) return;
+    if (OS_SyncBatchActive()) return;             /* the end of the batch flushes them */
     ArenaTemp t = ScratchGet(0, 0);
-    /* a few objects: flush each (and its directory); more: one syncfs is
-     * cheaper than a serial flush per object (a fetch of 50 commits wrote
-     * ~250 objects and spent seconds in fsync) */
-    if (r->dur_overflow || r->dur_count > DURABLE_EACH_MAX) {
-        OS_SyncFS(Str8PathJoin(t.arena, r->dir, Str8Lit("objects")));
-    } else {
-        b32 dirs[256] = {0};
-        for (u32 i = 0; i < r->dur_count; i++) {
-            OS_PathSync(Store_ObjPath(t.arena, r, r->dur_ids[i]));
-            dirs[r->dur_ids[i].b[0]] = b_true;
-        }
-        for (u32 d = 0; d < 256; d++) {
-            if (dirs[d]) OS_PathSync(Str8F(t.arena, "%.*s/objects/%02x", Str8Expand(r->dir), d));
-        }
+    String8 *paths = PushArrayNoZero(t.arena, String8, r->dur_count + 1);
+    b32 dirs[256] = {0};
+    for (u64 i = 0; i < r->dur_count; i++) {
+        paths[i] = Store_ObjPath(t.arena, r, r->dur_ids[i]);
+        dirs[r->dur_ids[i].b[0]] = b_true;
     }
+    OS_SyncPaths(paths, r->dur_count, r->io_threads);   /* data first, then the names */
+    u64 nd = 0;
+    for (u32 d = 0; d < 256; d++) if (dirs[d]) paths[nd++] = Str8F(t.arena, "%.*s/objects/%02x", Str8Expand(r->dir), d);
+    OS_SyncPaths(paths, nd, r->io_threads);
     r->dur_count = 0;
-    r->dur_overflow = b_false;
     ScratchRelease(t);
 }
+
+internal void sync_batch_hook(void *ctx) { Store_Durable((Repo*)ctx); }
+void Repo_SyncBatchBegin(Repo *r) { OS_SyncBatchBegin(sync_batch_hook, r); }
 
 /* a record whose id is known (and checked by the caller): loose, or into
  * the open pack. True if it was new. */

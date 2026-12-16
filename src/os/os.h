@@ -58,12 +58,14 @@ b32     OS_FileSync(i32 fd);                       /* data (and size) to disk */
 b32     OS_PathSync(String8 path);                 /* a file or directory, by name */
 b32     OS_SyncFS(String8 path);                   /* everything on that filesystem (syncfs) */
 /* a batch (an operation that writes many small files in steps, like a
- * rebase): until End, OS_FileWriteAtomic doesn't flush; End (also called
- * by OS_Die) does one syncfs on path's filesystem if anything was written */
-void    OS_SyncBatchBegin(String8 path);
+ * rebase): until End, OS_FileWriteAtomic doesn't flush, it remembers the
+ * file; End (also called by OS_Die) calls hook(ctx) for the caller's own
+ * files, then flushes the remembered files and their directories */
+typedef void OS_SyncHook(void *ctx);
+void    OS_SyncBatchBegin(OS_SyncHook *hook, void *ctx);
 b32     OS_SyncBatchActive(void);
-void    OS_SyncBatchNote(void);                    /* something unflushed was written */
 void    OS_SyncBatchEnd(void);
+void    OS_SyncPaths(String8 *paths, u64 count, u32 threads);   /* flush each, several at once */
 b32     OS_FileAppend(String8 path, String8 data);                /* creates it; one write (O_APPEND) */
 i32     OS_FileCreate(String8 path, u32 mode);     /* O_TRUNC; -1 on error */
 i32     OS_FileCreateExclusive(String8 path, u32 mode); /* fails if it exists (lock files); -1 on error */

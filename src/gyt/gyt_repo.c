@@ -44,6 +44,14 @@ void Repo_SetupParams(Repo *r) {
     if (!fs.size && r->dir.size) fs = Config_GetOr(r->arena, r, Str8Lit("core.fsync"), Str8Lit(""));
     OS_SetFsync(!(Str8Match(fs, Str8Lit("0")) || Str8Match(fs, Str8Lit("false")) || Str8Match(fs, Str8Lit("off")) || Str8Match(fs, Str8Lit("no"))));
     if (r->dir.size) r->partial_remote = Config_GetOr(r->arena, r, Str8Lit("extensions.partialclone"), Str8Lit(""));
+    /* like git: bigger files are diffed and merged as binary */
+    String8 bf   = r->dir.size ? Config_GetOr(r->arena, r, Str8Lit("core.bigFileThreshold"), Str8Lit("")) : Str8(0, 0);
+    r->big_file  = MB(512);
+    if (bf.size) {
+        u64 v = Str8ToU64(bf, 10);
+        u8 unit = bf.str[bf.size - 1] | 0x20;
+        r->big_file = unit == 'k' ? KB(v) : unit == 'm' ? MB(v) : unit == 'g' ? GB(v) : v;
+    }
     String8 pm   = OS_GetEnv(Str8Lit("GYT_PACK"));
     r->pack_mode = Str8Match(pm, Str8Lit("always")) ? 1 : Str8Match(pm, Str8Lit("never")) ? -1 : 0;
 }

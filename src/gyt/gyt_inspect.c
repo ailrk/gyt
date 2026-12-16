@@ -201,13 +201,66 @@ internal void print_commit(Out *o, Repo *r, Hash id, Commit *c, Decos *d, LogFmt
     }
 }
 
-/* commits touching any path in ps (compared with the first parent) */
+/* Commits touching any path in ps (compared with the first parent).
+ * Compares the two trees directly: subtrees with the same id are skipped,
+ * and so are directories nothing in ps can be under, so a long history is
+ * cheap to filter (flattening both whole trees per commit took 0.5 s and
+ * 500 MB for 1000 commits). */
+
+/* tree entries are in path order: a directory sorts as if its name ended in '/' */
+internal i32 entry_cmp(TreeEntry *a, TreeEntry *b) {
+    usize n = Max(a->name.size, b->name.size) + 1;
+    for (usize i = 0; i < n; i++) {
+        i32 ca = i < a->name.size ? a->name.str[i] : i == a->name.size && a->kind == Entry_Dir ? '/' : -1;
+        i32 cb = i < b->name.size ? b->name.str[i] : i == b->name.size && b->kind == Entry_Dir ? '/' : -1;
+        if (ca != cb) return ca < cb ? -1 : 1;
+        if (ca < 0) return 0;
+    }
+    return 0;
+}
+
+internal b32 any_match_under(Arena *arena, Repo *r, Hash tree, String8 prefix, Pathspec *ps) {
+    if (!Pathspec_MayMatchUnder(ps, prefix)) return b_false;
+    Tree t = Repo_TreeCached(r, tree)->tree;
+    for (u64 i = 0; i < t.count; i++) {
+        String8 path = Str8PathJoin(arena, prefix, t.entries[i].name);
+        if (t.entries[i].kind == Entry_Dir ? any_match_under(arena, r, t.entries[i].id, path, ps) : Pathspec_Match(ps, path)) return b_true;
+    }
+    return b_false;
+}
+
+internal b32 trees_differ(Arena *arena, Repo *r, Hash a, Hash b, String8 prefix, Pathspec *ps) {
+    if (HashMatch(a, b)) return b_false;
+    if (prefix.size && !Pathspec_MayMatchUnder(ps, prefix)) return b_false;
+    Tree ta = HashIsZero(a) ? (Tree){0} : Repo_TreeCached(r, a)->tree;
+    Tree tb = HashIsZero(b) ? (Tree){0} : Repo_TreeCached(r, b)->tree;
+    u64 i = 0, j = 0;
+    while (i < ta.count || j < tb.count) {
+        i32 c = i >= ta.count ? 1 : j >= tb.count ? -1 : entry_cmp(&ta.entries[i], &tb.entries[j]);
+        TreeEntry *e = c <= 0 ? &ta.entries[i] : &tb.entries[j];
+        String8 path = Str8PathJoin(arena, prefix, e->name);
+        b32 hit;
+        if (c == 0) {
+            TreeEntry *f = &tb.entries[j];
+            hit = HashMatch(e->id, f->id) && e->kind == f->kind ? b_false
+                : e->kind == Entry_Dir ? trees_differ(arena, r, e->id, f->id, path, ps)
+                : Pathspec_Match(ps, path);
+            i++; j++;
+        } else {
+            hit = e->kind == Entry_Dir ? any_match_under(arena, r, e->id, path, ps) : Pathspec_Match(ps, path);
+            if (c < 0) i++; else j++;
+        }
+        if (hit) return b_true;
+    }
+    return b_false;
+}
+
 internal b32 touches(Arena *arena, Repo *r, Commit *c, Pathspec *ps) {
     if (!ps->count) return b_true;
     ArenaTemp t = ScratchGet(&arena, 1);
-    FileList before = c->parent_count ? Repo_CommitFiles(r, c->parents[0]) : (FileList){0};
-    FileList after = Repo_FlattenTree(r, c->tree);
-    b32 yes = Changes_Compute(t.arena, before, after, b_false, ps).count > 0;
+    Hash before = {0};
+    if (c->parent_count) before = Repo_ReadCommit(t.arena, r, c->parents[0]).tree;
+    b32 yes = trees_differ(t.arena, r, before, c->tree, Str8(0, 0), ps);
     ScratchRelease(t);
     return yes;
 }

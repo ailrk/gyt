@@ -18,7 +18,6 @@
  * entropy of the new bytes, and the list of regions (with --hex, the bytes).
  */
 
-#define TEXT_MAX        MB(8)
 #define TEXT_SNIFF      8000
 #define REFINE_MAX      MB(32)     /* larger changed regions stay chunk-precise */
 #define MERGE_GAP       8          /* hunks closer than this are shown as one */
@@ -497,7 +496,7 @@ internal void text_diff(Out *o, Arena *arena, String8 ta, String8 tb, u64 *added
 
 internal b32 sniff_text(Arena *arena, Repo *r, Blob *b) {
     if (!b->present) return b_true;
-    if (b->size > TEXT_MAX) return b_false;
+    if (b->size > r->big_file) return b_false;
     ArenaTemp t = ScratchGet(&arena, 1);
     String8 head = Blob_Read(t.arena, r, b, 0, TEXT_SNIFF);
     b32 text = Str8FindByte(head, 0) == STR8_NOT_FOUND;
@@ -605,7 +604,7 @@ internal Blob side_blob(Arena *arena, Repo *r, FileRef *f, b32 working) {
  * tie), each file used once. Skipped when deletions x additions exceed
  * RENAME_LIMIT squared, like diff.renameLimit. */
 
-#define SIM_SPAN_MAX   TEXT_MAX
+#define SIM_SPAN_MAX   MB(8)
 #define SIM_HASHBASE   107927
 #define RENAME_MIN     (RENAME_MAX_SCORE / 2)
 #define RENAME_BASE    (RENAME_MIN + (RENAME_MAX_SCORE - RENAME_MIN) / 2)
