@@ -28,6 +28,7 @@ srcs   := "src/base/base_arena.c \
            src/gyt/gyt_sparse.c \
            src/gyt/gyt_lock.c \
            src/gyt/gyt_rebase.c \
+           src/gyt/gyt_pick.c \
            src/gyt/gyt_inspect.c \
            src/gyt/gyt_proto.c \
            src/gyt/gyt_http.c \

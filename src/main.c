@@ -29,6 +29,8 @@ global CmdEntry const g_cmds[] = {
     { "branch",       Cmd_Branch,      "grow, mark and tweak your common history", "List, create, or delete branches", "" },
     { "commit",       Cmd_Commit,      "grow, mark and tweak your common history", "Record changes to the repository", "mFC" },
     { "merge",        Cmd_Merge,       "grow, mark and tweak your common history", "Join two development histories together", "m" },
+    { "cherry-pick",  Cmd_CherryPick,  "grow, mark and tweak your common history", "Apply the changes introduced by some existing commits", "" },
+    { "revert",       Cmd_Revert,      "grow, mark and tweak your common history", "Revert some existing commits", "" },
     { "rebase",       Cmd_Rebase,      "grow, mark and tweak your common history", "Reapply commits on top of another base tip", "" },
     { "reset",        Cmd_Reset,       "grow, mark and tweak your common history", "Reset current HEAD to the specified state", "" },
     { "switch",       Cmd_Switch,      "grow, mark and tweak your common history", "Switch branches", "cC" },

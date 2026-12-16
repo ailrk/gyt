@@ -47,6 +47,7 @@
  *   gyt_sparse    sparse checkout
  *   gyt_lock      file locking (lock, unlock, locks; push checks)
  *   gyt_rebase    rebase (replaying commits with the tree merge)
+ *   gyt_pick      cherry-pick and revert
  *   commands      gyt_stage (add rm mv commit restore reset), gyt_branch
  *                 (checkout switch branch tag), gyt_inspect (init config
  *                 log show and plumbing), gyt_diff (diff), gyt_extras (stats
@@ -284,6 +285,8 @@ i32       Reflog_ExpireCmd(Arena *arena, Repo *r, String8 *args, u32 count);   /
 b32       Rebase_Status(Arena *arena, Repo *r, String8 *branch, String8 *onto, b32 *stopped);
 b32       Rebase_Editing(Arena *arena, Repo *r);       /* stopped by an `edit` command */
 u64       Rebase_Remaining(Arena *arena, Repo *r);     /* commands left in the todo list */
+b32       Pick_Status(Arena *arena, Repo *r, b32 *revert, Hash *id);   /* a cherry-pick or revert stopped (gyt_pick.c) */
+void      Pick_Clear(Repo *r);                                          /* reset ends it */
 
 String8  Manifest_Encode(Arena *arena, Manifest *m);
 Manifest Manifest_Decode(Arena *arena, String8 s);
@@ -663,6 +666,6 @@ CmdFn Cmd_Init, Cmd_Add, Cmd_Rm, Cmd_Mv, Cmd_Commit, Cmd_Status, Cmd_Restore, Cm
       Cmd_CheckIgnore, Cmd_CheckAttr,
       Cmd_Clone, Cmd_Fetch, Cmd_Pull, Cmd_Push, Cmd_Remote, Cmd_LsRemote, Cmd_Serve, Cmd_Daemon, Cmd_HttpBackend,
       Cmd_Stats, Cmd_Chunk, Cmd_Sysinfo, Cmd_Gc, Cmd_Reflog, Cmd_Stash, Cmd_Rebase, Cmd_Fsck, Cmd_SparseCheckout,
-      Cmd_Lock, Cmd_Unlock, Cmd_Locks;
+      Cmd_Lock, Cmd_Unlock, Cmd_Locks, Cmd_CherryPick, Cmd_Revert;
 
 #endif /* GYT_H */

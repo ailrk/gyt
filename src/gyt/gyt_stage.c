@@ -504,7 +504,8 @@ i32 Cmd_Reset(Arena *arena, String8 *args, u32 count) {
         MergeState ms = Merge_Load(arena, r);
         for (u64 i = 0; i < ms.count; i++) if (!ms.v[i].ours && !FileList_Find(tf, ms.v[i].path)) Worktree_Remove(r, ms.v[i].path);
     }
-    Merge_Clear(r);                               /* like git: a reset ends a merge in progress */
+    Merge_Clear(r);                               /* like git: a reset ends a merge in progress, */
+    Pick_Clear(r);                                /* and a cherry-pick or revert */
     if (mode == Hard) {
         ScanOpts so = { .untracked = b_true };
         WorkState ws = Repo_State(r, so);

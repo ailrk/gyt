@@ -168,13 +168,14 @@ internal i32 stash_apply(Arena *arena, Repo *r, Hash w, b32 restore_index, b32 q
      * stay), checked against the working tree with the two-way rule */
     MergeLabels lb = Merge_Labels(arena, r, Str8Lit("Updated upstream"), Str8Lit("Stash base"), Str8Lit("Stashed changes"));
     TreeMerge tm = Merge_Trees(arena, r, base, b_true, ws.index, theirs, &lb);
-    WorkState wsi = ws;
-    wsi.head = ws.index;
-    FileList head = ws.head;
     /* the index as it was: ws.index shares its array with the live index,
-     * which applying changes */
+     * which applying changes (so the copy is also what the two-way rule
+     * compares against) */
+    FileList head = ws.head;
     FileList before = { PushArrayNoZero(arena, FileRef, ws.index.count + 1), ws.index.count };
     MemCopy(before.v, ws.index.v, sizeof(FileRef) * ws.index.count);
+    WorkState wsi = ws;
+    wsi.head = before;
     if (!Merge_ApplyToWorktree(arena, r, &wsi, &tm)) return 1;
     for (String8Node *nd = tm.report.first; nd; nd = nd->next) if (!quiet) OS_PrintF("%.*s\n", Str8Expand(nd->string));
 

@@ -67,7 +67,8 @@ What is different:
   where both sides changed the same lines; binary files changed on both
   sides are conflicts to resolve with `checkout --ours/--theirs`.
 - `rebase`, including `-i` (pick, reword, edit, squash, fixup, drop,
-  exec, break, `--autosquash`), `stash` and `reflog` work like git's.
+  exec, break, `--autosquash`), `cherry-pick`, `revert`, `stash` and
+  `reflog` work like git's.
 
 ## Run a server
 
@@ -141,4 +142,4 @@ to the machine. `gyt sysinfo` shows what it detected.
 ## Status
 
 Usable for single users and small teams over ssh or HTTPS. Not yet done:
-annotated tags, cherry-pick/revert, Windows.
+annotated tags, Windows.

@@ -785,6 +785,32 @@ push/apply/pop/`--index` and a conflicting pop; reflog after commits,
 checkouts, a reset and a rename), gyt leaves the same files, statuses,
 histories and reflog messages, differing only in commit ids.
 
+### 6.5 Cherry-pick and revert
+
+`gyt cherry-pick <commit>...` and `gyt revert <commit>...` are the tree
+merge applied to the current branch (HEAD stays attached). Cherry-picking C
+merges (C's parent, HEAD, C) and commits with C's author and message;
+`-x` appends `(cherry picked from commit <id>)` after a blank line (or
+straight after a trailer block such as `Signed-off-by:`), as git does.
+Reverting C merges (C, HEAD, C's parent) and commits as you with git's
+message, `Revert "<subject>"` and `This reverts commit <id>.`, opening the
+editor when run from a terminal (`-e`, `--no-edit` to choose). Ranges
+`A..B` are cherry-picked oldest first and reverted newest first; merge
+commits are refused (`-m` isn't implemented). `-n` leaves the result in the
+index and working tree without committing.
+
+Several commits run as a sequence in `.gyt/sequencer` (todo, the starting
+HEAD, the options, the stopped command). A conflict stops it: `gyt add`,
+then `--continue` commits the resolution as the stopped command would have
+(or commit it yourself and `--continue` moves on); `--skip` drops the
+commit, `--abort` returns the branch to where it started, `--quit` forgets
+the sequence. A pick that ends up changing nothing stops with git's "is now
+empty" message unless `--allow-empty`. Status says what is going on, and a
+`reset` ends a sequence. Side by side with git (single picks with `-x`,
+ranges, empty picks, conflicts with continue and abort, `-n`, reverts and
+their messages), the results are the same; one difference: `git reset
+--hard` keeps the rest of a stopped multi-commit sequence, gyt's ends it.
+
 ---
 
 ## 7. Remotes
@@ -1117,7 +1143,7 @@ types; it is the place to start reading. The modules, lowest first:
 | `gyt_http` | the protocol over HTTP, client side (the server is in `gyt_serve`) |
 | `gyt_out` | buffered colored output, formatting, pager |
 | `gyt_merge` | merge: three-way per path, line merges, conflict state, abort/continue |
-| `gyt_stash`, `gyt_rebase` | stash and rebase, on top of the tree merge |
+| `gyt_stash`, `gyt_rebase`, `gyt_pick` | stash, rebase, cherry-pick and revert, on top of the tree merge |
 | `gyt_sparse` | sparse checkout |
 | `gyt_lock` | file locking: the server's lock list, push checks, read-only lockable files |
 | `gyt_stage`, `gyt_branch`, `gyt_inspect`, `gyt_remote`, `gyt_serve`, `gyt_extras` | the commands |
@@ -1229,6 +1255,6 @@ What is missing, roughly in order:
 2. **Chunking:** a rule for long zero runs (FastCDC's weak spot, see the
    benchmark), and format-aware chunkers as plugins (tensor boundaries in
    model files, entries in archives).
-3. **Annotated tags**, `cherry-pick` and `revert` (small, on top of the rebase engine).
+3. **Annotated tags**, and `cherry-pick -m` (picking merge commits).
 4. **Windows** (`os_win32.c`) and the CRDT
    mode (syncing application state between peers, local-first style).

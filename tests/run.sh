@@ -406,6 +406,47 @@ if GYT_SEQUENCE_EDITOR="$T/ed/bad" gyt rebase -qi HEAD~1 2>/dev/null; then fail 
 [ "$(gyt rev-parse HEAD)" = "$head_before" ] && [ ! -d .gyt/rebase-merge ] || fail "a bad todo line changes nothing"
 ok "interactive rebase"
 
+# --- cherry-pick and revert
+cd "$T" && rm -rf cpk && mkdir cpk && cd cpk && gyt init -q
+printf '1\n2\n3\n4\n5\n' > f && gyt add f && gyt commit -qm base
+gyt switch -q -c side && echo s1 > s1 && gyt add s1 && GYT_AUTHOR_NAME=Sid gyt commit -qm "side one"
+echo s2 > s2 && gyt add s2 && gyt commit -qm "side two" && sed -i 's/^3$/THREE/' f && gyt commit -qam "side three"
+gyt switch -q master && echo m > m && gyt add m && gyt commit -qm main
+gyt cherry-pick -x side~2 | grep -q "^\[master [0-9a-f]*\] side one" || fail "cherry-pick"
+gyt cat-file -p HEAD | grep -q "^author Sid " || fail "cherry-pick keeps the author"
+gyt cat-file -p HEAD | grep -q "^(cherry picked from commit [0-9a-f]*)" || fail "cherry-pick -x"
+gyt cherry-pick side~2..side >/dev/null && [ "$(gyt log --oneline | sed 's/^[0-9a-f]* //' | head -3 | tr '\n' ' ')" = "side three side two side one " ] || fail "cherry-pick a range, oldest first"
+if gyt cherry-pick side~1 >/dev/null 2>&1; then fail "an empty cherry-pick stops"; fi
+gyt status | grep -q "You are currently cherry-picking commit" || fail "status during a cherry-pick"
+gyt cherry-pick --skip >/dev/null && [ ! -d .gyt/sequencer ] || fail "cherry-pick --skip"
+sed -i 's/^THREE$/tres/' f && gyt commit -qam tres
+gyt switch -q side && sed -i 's/^THREE$/drei/' f && gyt commit -qam drei && gyt switch -q master
+if gyt cherry-pick side >/dev/null 2>&1; then fail "a conflicting cherry-pick stops"; fi
+gyt status --short | grep -q "^UU f" || fail "cherry-pick conflict"
+expect_fail cherry-pick --continue
+printf '1\n2\ndrei\n4\n5\n' > f && gyt add f && gyt cherry-pick --continue >/dev/null || fail "cherry-pick --continue"
+[ "$(gyt log --oneline | sed 's/^[0-9a-f]* //' | head -1)" = drei ] && [ ! -d .gyt/sequencer ] || fail "the resolved pick is committed"
+gyt switch -q side && sed -i 's/^drei$/vier/' f && gyt commit -qam vier && gyt switch -q master && sed -i 's/^drei$/quatre/' f && gyt commit -qam quatre
+before=$(gyt rev-parse HEAD)
+gyt cherry-pick side >/dev/null 2>&1 || true
+gyt cherry-pick --abort && [ "$(gyt rev-parse HEAD)" = "$before" ] && [ -z "$(gyt status --short)" ] || fail "cherry-pick --abort"
+gyt switch -q side && echo nc > nc && gyt add nc && gyt commit -qm nc && gyt switch -q master
+gyt cherry-pick -n side >/dev/null && gyt status --short | grep -q "^A  nc" && [ "$(gyt rev-parse HEAD)" = "$before" ] || fail "cherry-pick -n"
+gyt reset -q --hard && rm -f nc
+gyt switch -q -c mb && echo mb > mb && gyt add mb && gyt commit -qm mb && gyt switch -q -c mt master
+gyt merge -q --no-ff mb -m merged >/dev/null && merge=$(gyt rev-parse HEAD) || fail "a merge to cherry-pick"
+gyt switch -q master && expect_fail cherry-pick "$merge"
+gyt cherry-pick "$merge" 2>&1 | grep -q "is a merge but no -m option" || fail "cherry-pick refuses merges"
+gyt revert --no-edit HEAD >/dev/null || fail "revert"
+gyt cat-file -p HEAD | sed '1,/^$/d' | head -1 | grep -q '^Revert "quatre"' || fail "revert message"
+gyt cat-file -p HEAD | grep -q "^This reverts commit [0-9a-f]*\.$" || fail "revert says which commit"
+grep -q "^drei$" f || fail "revert undid the change"
+gyt revert --no-edit HEAD >/dev/null && grep -q "^quatre$" f || fail "revert of a revert"
+if gyt revert --no-edit HEAD~3 >/dev/null 2>&1; then fail "a conflicting revert stops"; fi
+gyt status | grep -q "You are currently reverting commit" || fail "status during a revert"
+gyt revert --abort && [ -z "$(gyt status --short)" ] && grep -q "^quatre$" f || fail "revert --abort"
+ok "cherry-pick and revert"
+
 # --- compression: text is stored compressed, random data as is, both read back
 cd "$T" && rm -rf cz && mkdir cz && cd cz && gyt init -q
 i=0; while [ $i -lt 3000 ]; do echo "line $i of a fairly repetitive text file"; i=$((i + 1)); done > text.txt

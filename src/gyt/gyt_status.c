@@ -182,6 +182,18 @@ void Status_PrintLong(Out *o, Repo *r, Head h, Status *st, b32 for_commit) {
         }
         OutF(o, "\n");
     }
+    b32 pk_revert;
+    Hash pk_id;
+    if (Pick_Status(arena, r, &pk_revert, &pk_id)) {
+        char const *what = pk_revert ? "revert" : "cherry-pick";
+        OutF(o, "You are currently %s commit %.*s.\n", pk_revert ? "reverting" : "cherry-picking", Str8Expand(Hash_Short(arena, pk_id)));
+        if (!for_commit) {
+            if (st->unmerged_count) OutF(o, "  (fix conflicts and run \"gyt %s --continue\")\n", what);
+            else OutF(o, "  (all conflicts fixed: run \"gyt %s --continue\")\n", what);
+            OutF(o, "  (use \"gyt %s --skip\" to skip this patch)\n  (use \"gyt %s --abort\" to cancel the %s operation)\n", what, what, what);
+        }
+        OutF(o, "\n");
+    }
     if (st->merging && st->unmerged_count) {
         OutF(o, "You have unmerged paths.\n");
         if (!for_commit) OutF(o, "  (fix conflicts and run \"gyt commit\")\n  (use \"gyt merge --abort\" to abort the merge)\n");
