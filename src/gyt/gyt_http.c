@@ -267,3 +267,14 @@ String8 Http_Push(Arena *arena, Repo *r, String8 url, String8 updates, ObjList o
     http_finish(&h);
     return f.payload;
 }
+
+/* a partial clone fetching what it left out */
+void Http_Objects(Arena *arena, Repo *r, String8 url, Hash *ids, u64 n, char const *label) {
+    HttpUrl u = http_url(arena, url);
+    HttpCall h = http_start(arena, &u, "objects", b_true);
+    Conn_SendMsg(h.c, Str8Lit("objects\ncaps lz\n"));
+    Proto_RequestObjects(h.c, ids, n);
+    http_response(arena, &h);
+    Proto_RecvStream(h.c, r, n, label);
+    http_finish(&h);
+}

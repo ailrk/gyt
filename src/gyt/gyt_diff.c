@@ -61,6 +61,14 @@ String8 Blob_Read(Arena *arena, Repo *r, Blob *b, u64 lo, u64 hi) {
     u8 *out = (u8*)ArenaPushAligned(arena, hi - lo, 1);
     u64 l = 0, h = b->m.chunk_count;                 /* last chunk starting <= lo */
     while (h - l > 1) { u64 mid = (l + h) / 2; if (b->offs[mid] <= lo) l = mid; else h = mid; }
+    if (r->partial_remote.size) {                    /* a partial clone: the range's chunks in one fetch */
+        ArenaTemp t = ScratchGet(&arena, 1);
+        Hash *ids = PushArrayNoZero(t.arena, Hash, b->m.chunk_count + 1);
+        u64 n = 0;
+        for (u64 i = l; i < b->m.chunk_count && b->offs[i] < hi; i++) ids[n++] = b->m.chunks[i].id;
+        Store_Prefetch(r, ids, n);
+        ScratchRelease(t);
+    }
     for (u64 i = l; i < b->m.chunk_count && b->offs[i] < hi; i++) {
         ArenaTemp t = ScratchGet(&arena, 1);
         String8 c = Store_GetKind(t.arena, r, b->m.chunks[i].id, Obj_Chunk);

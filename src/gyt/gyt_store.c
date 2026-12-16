@@ -245,8 +245,21 @@ Hash ContentFromBlocks(u64 size, Hash *blocks, u64 count) {
     return HashEnd(&c.outer);
 }
 
-/* the record of an object as stored, not checked */
-internal String8 read_record(Arena *arena, Repo *r, Hash id) {
+void Store_Prefetch(Repo *r, Hash *ids, u64 n) {
+    if (!r->partial_remote.size || r->no_lazy_fetch || !n) return;
+    ArenaTemp t = ScratchGet(0, 0);
+    HashSet seen = HashSetMake(t.arena, 1024);
+    Hash *missing = PushArrayNoZero(t.arena, Hash, n);
+    u64 m = 0;
+    for (u64 i = 0; i < n; i++) {
+        if (!HashSetInsert(t.arena, &seen, ids[i])) continue;
+        if (!Store_Exists(r, ids[i])) missing[m++] = ids[i];
+    }
+    if (m) Promisor_Fetch(r, missing, m);
+    ScratchRelease(t);
+}
+
+internal String8 read_record_local(Arena *arena, Repo *r, Hash id) {
     String8 data = {0};
     if (Pack_ReadRaw(arena, r, id, &data, ~(u64)0)) return data;
     ArenaTemp scratch = ScratchGet(&arena, 1);
@@ -257,6 +270,18 @@ internal String8 read_record(Arena *arena, Repo *r, Hash id) {
         Pack_ReadRaw(arena, r, id, &data, ~(u64)0);
     }
     return data;
+}
+
+/* the record of an object as stored, not checked; in a partial clone a
+ * missing one is fetched (one at a time, so callers that know they need
+ * many prefetch them) */
+internal String8 read_record(Arena *arena, Repo *r, Hash id) {
+    String8 data = read_record_local(arena, r, id);
+    if (data.size || !r->partial_remote.size || r->no_lazy_fetch) return data;
+    while (__atomic_exchange_n(&r->lazy_lock, 1, __ATOMIC_ACQUIRE)) {}
+    if (!Store_Exists(r, id)) Promisor_Fetch(r, &id, 1);
+    __atomic_store_n(&r->lazy_lock, 0, __ATOMIC_RELEASE);
+    return read_record_local(arena, r, id);
 }
 
 /* the record, checked: it decodes and hashes to id */

@@ -159,6 +159,8 @@ void Status_PrintLong(Out *o, Repo *r, Head h, Status *st, b32 for_commit) {
     else OutF(o, "On branch %.*s\n", Str8Expand(h.branch));
     if (!h.detached && h.has_commit) print_tracking(o, r, h);
     if (!h.has_commit) OutF(o, "\nNo commits yet\n\n");
+    u32 present = Sparse_PercentPresent(r, r->index);
+    if (Sparse_On(r)) OutF(o, "You are in a sparse checkout with %u%% of tracked files present.\n\n", present);
     String8 rb_branch, rb_onto;
     b32 rb_stopped;
     if (Rebase_Status(arena, r, &rb_branch, &rb_onto, &rb_stopped)) {

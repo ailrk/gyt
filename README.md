@@ -85,6 +85,11 @@ large file pushes one chunk. An interrupted clone keeps what it downloaded;
 run `gyt fetch` to continue. The daemon has no authentication, so pushing to
 it is off unless you pass `--enable=receive-pack`.
 
+For big repositories, `gyt clone --filter=chunks <url>` (or
+`--filter=size:100m`) fetches the history without file contents, which are
+downloaded when checked out; `--sparse` and `gyt sparse-checkout set
+<dir>...` keep only some directories in the working tree.
+
 For HTTPS, put `gyt http-backend` behind a web server as a CGI program; the
 web server does TLS and logins, and pushing needs a logged-in user. For
 nginx with fcgiwrap:

@@ -730,5 +730,28 @@ WorkState Repo_State(Repo *r, ScanOpts opts) {
     }
     ws.index = r->index;
     Index_Save(r);
+    /* sparse checkout: tracked files outside the set aren't on disk on
+     * purpose; to everything that compares, they are present and unchanged */
+    if (Sparse_On(r)) {
+        u64 extra = 0;
+        for (u64 i = 0; i < ws.index.count; i++) extra += !Sparse_Includes(r, ws.index.v[i].path) && !FileList_Find(ws.work, ws.index.v[i].path);
+        if (extra) {
+            FileList all = { PushArrayNoZero(r->arena, FileRef, ws.work.count + extra + 1), 0 };
+            u64 a = 0, b = 0;
+            while (a < ws.work.count || b < ws.index.count) {
+                FileRef *ix = b < ws.index.count ? &ws.index.v[b] : 0;
+                if (ix && (Sparse_Includes(r, ix->path) || FileList_Find(ws.work, ix->path))) { b++; continue; }
+                if (ix && (a == ws.work.count || Str8Cmp(ix->path, ws.work.v[a].path) < 0)) {
+                    FileRef f = *ix;
+                    f.tracked = b_true; f.ignored = b_false;
+                    all.v[all.count++] = f;
+                    b++;
+                } else {
+                    all.v[all.count++] = ws.work.v[a++];
+                }
+            }
+            ws.work = all;
+        }
+    }
     return ws;
 }

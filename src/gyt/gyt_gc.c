@@ -253,6 +253,7 @@ internal void copy_worker(void *p) {
     for (;;) {
         u64 i = AtomicFetchAdd(&c->next, 1);
         if (i >= c->count) break;
+        if (c->r->partial_remote.size && !Store_Exists(c->r, c->ids[i])) continue;   /* promised, not here */
         ArenaTemp t = ScratchGet(0, 0);
         String8 rec = Store_GetRecord(t.arena, c->r, c->ids[i], 0);   /* checked; copied as stored */
         Pack_Put(c->r, c->ids[i], rec);
@@ -323,16 +324,19 @@ internal void gc_full(Arena *arena, Repo *r, u64 expire, b32 quiet) {
         for (u64 k = 0; k < n; k++) recent += HashSetInsert(arena, &keep, ids[k]);
     }
 
+    Hash *ids = PushArrayNoZero(arena, Hash, keep.count + 1);
+    u64 n = 0;
+    for (u64 s = 0; s < keep.slot_count; s++) for (HashSetNode *nd = keep.slots[s]; nd; nd = nd->next) {
+        if (r->partial_remote.size && !Store_Exists(r, nd->h)) continue;   /* a partial clone's promised objects */
+        ids[n++] = nd->h;
+    }
     /* already one pack holding exactly what's kept (everything kept is
      * stored, so equal counts mean equal sets) */
-    if (npacks == 1 && !loose.count && packs[0].objects == keep.count) {
+    if (npacks == 1 && !loose.count && packs[0].objects == n) {
         if (!quiet) OS_EPrintF("Reachable: %llu objects; already packed, nothing to do\n", (unsigned long long)reachable_count);
         return;
     }
 
-    Hash *ids = PushArrayNoZero(arena, Hash, keep.count + 1);
-    u64 n = 0;
-    for (u64 s = 0; s < keep.slot_count; s++) for (HashSetNode *nd = keep.slots[s]; nd; nd = nd->next) ids[n++] = nd->h;
     String8 sealed = repack(r, ids, n);
 
     /* everything listed at the start is now either in the new pack or expired */
@@ -438,6 +442,7 @@ i32 Cmd_Gc(Arena *arena, String8 *args, u32 count) {
         else OS_DieF("unknown option '%.*s'", Str8Expand(a));
     }
     Repo *r = Repo_Open(arena);
+    r->no_lazy_fetch = b_true;                    /* gc works with what is here */
     if (!gc_lock(r)) {
         if (!quiet) OS_EPrintF("gc is already running in this repository\n");
         return autom ? 0 : 1;

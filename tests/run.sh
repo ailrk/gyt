@@ -381,9 +381,9 @@ gyt fsck 2>&1 | grep -q "no problems" || fail "fsck: a whole repository"
 gyt fsck --deep -q || fail "fsck --deep"
 copy() { rm -rf ../fkc && mkdir ../fkc && cp -a .gyt ../fkc/ && chmod -R u+w ../fkc/.gyt && cd ../fkc; }
 copy; f=$(find .gyt/objects -type f ! -path '*/pack/*' | head -1); printf X | dd of="$f" bs=1 seek=10 conv=notrunc 2>/dev/null
-gyt fsck -q > out.txt && fail "fsck: corrupt loose object exits 1"; grep -q "corrupt (hash mismatch)" out.txt || fail "fsck: corrupt loose object"
+gyt fsck -q > out.txt && fail "fsck: corrupt loose object exits 1"; grep -Eq "corrupt \(hash mismatch\)|is malformed" out.txt || fail "fsck: corrupt loose object"
 cd ../fk; copy; p=$(ls .gyt/objects/pack/*.pack); printf X | dd of="$p" bs=1 seek=1500000 conv=notrunc 2>/dev/null
-gyt fsck -q > out.txt && fail "fsck: corrupt pack exits 1"; grep -q "entry [0-9]*: object .* is corrupt" out.txt || fail "fsck: corrupt pack entry"
+gyt fsck -q > out.txt && fail "fsck: corrupt pack exits 1"; grep -Eq "entry [0-9]*: object .* is (corrupt|malformed)" out.txt || fail "fsck: corrupt pack entry"
 cd ../fk; copy; tree=$(gyt cat-file -p HEAD | sed -n 's/^tree //p'); rm -f ".gyt/objects/$(echo "$tree" | cut -c1-2)/$(echo "$tree" | cut -c3-)"
 gyt fsck -q | grep -q "^missing tree $tree" || fail "fsck: missing object"
 cd ../fk; copy; echo garbage > .gyt/refs/heads/bad

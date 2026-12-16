@@ -204,6 +204,12 @@ internal Link do_fetch(Arena *arena, Repo *r, RemoteSpec rs, b32 keep_open, b32 
     if (nw) {
         String8List msg = {0};
         Str8ListPush(arena, &msg, Str8Lit("fetch\ncaps lz\n"));
+        /* a partial clone keeps its filter for every fetch from that remote */
+        String8 filter;
+        if (rs.name.size && Config_Get(arena, r, Str8F(arena, "remote.%.*s.partialclonefilter", Str8Expand(rs.name)), &filter)) {
+            if (l.ad.caps_filter) Str8ListPushF(arena, &msg, "filter %.*s\n", Str8Expand(filter));
+            else OS_EPrintF("warning: the remote doesn't support filters; fetching everything\n");
+        }
         for (u64 i = 0; i < nw; i++) Str8ListPushF(arena, &msg, "want %.*s\n", Str8Expand(HashToHex(arena, wants[i])));
         for (u64 i = 0; i < haves.count; i++) Str8ListPushF(arena, &msg, "have %.*s\n", Str8Expand(HashToHex(arena, haves.v[i])));
         if (l.http) Http_Fetch(arena, r, l.url, Str8ListJoin(arena, &msg, Str8Lit("")), progress ? "Receiving objects" : 0);
@@ -280,19 +286,24 @@ internal void clone_die_hint(String8 msg) {
 }
 
 i32 Cmd_Clone(Arena *arena, String8 *args, u32 count) {
-    String8 url = {0}, dir = {0}, branch = {0};
-    b32 bare = b_false, quiet = b_false, no_checkout = b_false;
+    String8 url = {0}, dir = {0}, branch = {0}, filter = {0};
+    b32 bare = b_false, quiet = b_false, no_checkout = b_false, sparse = b_false;
     for (u32 i = 0; i < count; i++) {
         String8 a = args[i];
         if ((Arg_Is(a, "-b") || Arg_Is(a, "--branch")) && i + 1 < count) branch = args[++i];
         else if (Arg_Is(a, "--bare")) bare = b_true;
         else if (Arg_Is(a, "-q") || Arg_Is(a, "--quiet")) quiet = b_true;
         else if (Arg_Is(a, "-n") || Arg_Is(a, "--no-checkout")) no_checkout = b_true;
+        else if (Str8HasPrefix(a, Str8Lit("--filter="))) filter = Str8Skip(a, 9);
+        else if (Arg_Is(a, "--sparse")) sparse = b_true;
+        else if (Arg_Is(a, "--filter") && i + 1 < count) filter = args[++i];
         else if (a.size && a.str[0] == '-') OS_DieF("unknown option '%.*s'", Str8Expand(a));
         else if (!url.size) url = a;
         else dir = a;
     }
     if (!url.size) OS_Die(Str8Lit("You must specify a repository to clone."));
+    u64 limit;
+    if (filter.size && !Proto_ParseFilter(filter, &limit)) OS_DieF("invalid filter '%.*s' (try chunks, blob:none, size:100m)", Str8Expand(filter));
     if (!dir.size) {
         String8 p = url;
         while (p.size && p.str[p.size - 1] == '/') p = Str8Chop(p, 1);
@@ -318,6 +329,13 @@ i32 Cmd_Clone(Arena *arena, String8 *args, u32 count) {
     Repo *r = Repo_Open(arena);
     Config_Set(arena, config_path(arena, r), Str8Lit("remote.origin.url"), url);
     Config_Set(arena, config_path(arena, r), Str8Lit("remote.origin.fetch"), Str8Lit("+refs/heads/*:refs/remotes/origin/*"));
+    if (filter.size) {                                      /* a partial clone: origin has what's left out */
+        Config_Set(arena, config_path(arena, r), Str8Lit("remote.origin.promisor"), Str8Lit("true"));
+        Config_Set(arena, config_path(arena, r), Str8Lit("remote.origin.partialclonefilter"), filter);
+        Config_Set(arena, config_path(arena, r), Str8Lit("extensions.partialclone"), Str8Lit("origin"));
+        r->partial_remote = Str8Lit("origin");
+    }
+    if (sparse && !bare) Sparse_Init(arena, r);            /* the top level only, until sparse-checkout set */
     RemoteSpec rs = { Str8Lit("origin"), url };
     Link l = do_fetch(arena, r, rs, b_false, b_true, !quiet);
     OS_SetDieHook(0);
@@ -649,4 +667,29 @@ i32 Cmd_LsRemote(Arena *arena, String8 *args, u32 count) {
     }
     link_close(&l);
     return 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* partial clones: fetching what was left out, by id, from the promisor remote */
+
+void Promisor_Fetch(Repo *r, Hash *ids, u64 n) {
+    if (!n || !r->partial_remote.size) return;
+    ArenaTemp t = ScratchGet(0, 0);
+    Arena *arena = t.arena;
+    String8 url;
+    if (!Config_Get(arena, r, Str8F(arena, "remote.%.*s.url", Str8Expand(r->partial_remote)), &url)) {
+        OS_DieF("partial clone: remote '%.*s' (which has the missing objects) is not configured", Str8Expand(r->partial_remote));
+    }
+    char const *label = n > 16 && OS_IsTerminal(OS_STDERR) ? "Fetching objects" : 0;
+    if (Http_IsUrl(url)) {
+        Http_Objects(arena, r, url, ids, n, label);
+    } else {
+        Link l = link_open(arena, url);
+        if (!l.ad.caps_objects) OS_DieF("partial clone: %.*s can't send objects by id (an older gyt?)", Str8Expand(Url_Redact(arena, url)));
+        Conn_SendMsg(l.c, Str8Lit("objects\ncaps lz\n"));
+        Proto_RequestObjects(l.c, ids, n);
+        Proto_RecvStream(l.c, r, n, label);
+        link_close(&l);
+    }
+    ScratchRelease(t);
 }

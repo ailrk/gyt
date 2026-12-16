@@ -122,7 +122,7 @@ typedef struct {
     HashSet   seen;
     WalkItem *stack;
     u64       top, cap;
-    u64       errors;
+    u64       errors, promised;
     b32       deep;
     Out      *o;
 } Fsck;
@@ -163,6 +163,7 @@ internal void visit(Fsck *f, WalkItem *it) {
     Arena *a = f->arena;
     String8 hex = HashToHex(a, it->id);
     Known *k = known_find(f->known, f->nknown, it->id);
+    if (!k && it->want == Obj_Chunk && f->r->partial_remote.size) { f->promised++; return; }   /* left out by the clone's filter */
     if (!k) { report(f, "missing %s %.*s%.*s", kind_name(it->want), Str8Expand(hex), Str8Expand(who(f, it))); return; }
     if (k->kind != it->want) {
         report(f, "error: %.*s: a %s where a %s was expected%.*s", Str8Expand(hex), kind_name(k->kind), kind_name(it->want), Str8Expand(who(f, it)));
@@ -218,14 +219,18 @@ internal void visit(Fsck *f, WalkItem *it) {
             }
             if (f->deep) {                                  /* the content hash, from the bytes */
                 Manifest full = Repo_ReadManifest(t.arena, f->r, it->id);
-                ContentCtx cc;
-                ContentBegin(&cc, full.size);
-                for (u64 i = 0; i < full.chunk_count; i++) {
-                    ArenaTemp ct = ScratchGet(&t.arena, 1);
-                    if (known_find(f->known, f->nknown, full.chunks[i].id)) ContentUpdate(&cc, Store_GetKind(ct.arena, f->r, full.chunks[i].id, Obj_Chunk));
-                    ScratchRelease(ct);
+                b32 whole = b_true;
+                for (u64 i = 0; i < full.chunk_count && whole; i++) whole = known_find(f->known, f->nknown, full.chunks[i].id) != 0;
+                if (whole) {                                /* (missing chunks are reported on their own) */
+                    ContentCtx cc;
+                    ContentBegin(&cc, full.size);
+                    for (u64 i = 0; i < full.chunk_count; i++) {
+                        ArenaTemp ct = ScratchGet(&t.arena, 1);
+                        ContentUpdate(&cc, Store_GetKind(ct.arena, f->r, full.chunks[i].id, Obj_Chunk));
+                        ScratchRelease(ct);
+                    }
+                    if (!HashMatch(ContentEnd(&cc), full.content)) report(f, "error: manifest %.*s: content hash doesn't match its chunks", Str8Expand(hex));
                 }
-                if (!HashMatch(ContentEnd(&cc), full.content)) report(f, "error: manifest %.*s: content hash doesn't match its chunks", Str8Expand(hex));
             }
         }
     } else if (it->want == Obj_Node) {
@@ -283,6 +288,7 @@ i32 Cmd_Fsck(Arena *arena, String8 *args, u32 count) {
         else OS_DieF("unknown option '%.*s'", Str8Expand(a));
     }
     Repo *r = Repo_Open(arena);
+    r->no_lazy_fetch = b_true;                              /* check what is here */
     u64 t0 = OS_TimeNs();
     Out o = Out_Make(arena, r);
     o.color = b_false;
@@ -444,9 +450,10 @@ i32 Cmd_Fsck(Arena *arena, String8 *args, u32 count) {
     if (!quiet) {
         f64 secs = (f64)(OS_TimeNs() - t0) / 1e9;
         String8 verdict = f.errors ? Str8F(arena, "%llu problem%s", (unsigned long long)f.errors, f.errors == 1 ? "" : "s") : Str8Lit("no problems");
-        OS_EPrintF("checked %llu objects (%llu loose, %llu in %u pack%s) in %.2f s: %llu reachable, %llu unreachable; %.*s\n",
+        String8 promised = f.promised ? Str8F(arena, ", %llu chunks left out (partial clone)", (unsigned long long)f.promised) : Str8Lit("");
+        OS_EPrintF("checked %llu objects (%llu loose, %llu in %u pack%s) in %.2f s: %llu reachable, %llu unreachable%.*s; %.*s\n",
                    (unsigned long long)n, (unsigned long long)nloose, (unsigned long long)(n - nloose), npacks, npacks == 1 ? "" : "s", secs,
-                   (unsigned long long)f.seen.count, (unsigned long long)nunreach, Str8Expand(verdict));
+                   (unsigned long long)f.seen.count, (unsigned long long)nunreach, Str8Expand(promised), Str8Expand(verdict));
     }
     return f.errors ? 1 : 0;
 }

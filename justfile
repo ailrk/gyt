@@ -25,6 +25,7 @@ srcs   := "src/base/base_arena.c \
            src/gyt/gyt_branch.c \
            src/gyt/gyt_merge.c \
            src/gyt/gyt_stash.c \
+           src/gyt/gyt_sparse.c \
            src/gyt/gyt_rebase.c \
            src/gyt/gyt_inspect.c \
            src/gyt/gyt_proto.c \

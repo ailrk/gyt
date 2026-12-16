@@ -102,6 +102,16 @@ internal void materialize_batch(Repo *r, FileRef **files, u64 count) {
         jobs += at / OUT_JOB_BYTES + 1;
     }
 
+    /* a partial clone fetches the batch's missing chunks in one go */
+    if (r->partial_remote.size) {
+        u64 nids = 0;
+        for (u64 i = 0; i < count; i++) nids += c.files[i].m.chunk_count;
+        Hash *ids = PushArrayNoZero(ba, Hash, nids + 1);
+        u64 k = 0;
+        for (u64 i = 0; i < count; i++) for (u64 j = 0; j < c.files[i].m.chunk_count; j++) ids[k++] = c.files[i].m.chunks[j].id;
+        Store_Prefetch(r, ids, k);
+    }
+
     /* write */
     c.jobs = PushArrayNoZero(ba, OutJob, jobs);
     for (u64 i = 0; i < count; i++) {
@@ -236,7 +246,9 @@ b32 Worktree_MoveTo(Repo *r, WorkState *ws, FileList target, b32 force, MoveVerb
             /* like git: an untracked (not ignored) file in the way blocks, whatever its content */
             if (t && w && !w->tracked && !w->ignored) { Str8ListPush(arena, &untracked, p); continue; }
         }
-        if (t) {
+        if (t && !Sparse_Includes(r, p)) {                  /* sparse: the index moves, the tree doesn't */
+            if (!File_SameOpt(ix, t)) { FileRef e = *t; e.mtime_ns = 0; Index_Put(r, e); }
+        } else if (t) {
             if (!(wt && File_Same(wt, t))) writes[nw++] = t;
             else if (!File_SameOpt(ix, t)) { FileRef e = *t; e.size = wt->size; e.mtime_ns = wt->mtime_ns; Index_Put(r, e); }
         } else if (ix || h) {
@@ -307,7 +319,7 @@ i32 Worktree_RestorePaths(Repo *r, Pathspec *ps, FileList *source, b32 to_index,
         FileRef **writes = PushArrayNoZero(arena, FileRef*, src.count + 1);
         u64 nw = 0;
         for (u64 i = 0; i < src.count; i++) {
-            if (!Pathspec_Match(ps, src.v[i].path)) continue;
+            if (!Pathspec_Match(ps, src.v[i].path) || !Sparse_Includes(r, src.v[i].path)) continue;
             FileRef *w = FileList_Find(ws.work, src.v[i].path);
             if (!(w && File_Same(w, &src.v[i]))) writes[nw++] = &src.v[i];
         }

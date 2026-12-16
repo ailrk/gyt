@@ -928,6 +928,46 @@ removed from every URL gyt prints.
 Over HTTP a clone runs as fast as over the `gyt://` daemon (200 MB in
 0.3 s on the same machine, both ways).
 
+### 7.8 Partial clone and sparse checkout
+
+For repositories bigger than anyone wants on disk.
+
+**Partial clone.** `gyt clone --filter=chunks` (or git's spelling
+`blob:none`) fetches the whole history but no chunks; `--filter=size:100m`
+(or `blob:limit=100m`) leaves out only the chunks of file versions bigger
+than that. Commits, trees, manifests and chunk-tree nodes all come along:
+they are small (about 36 bytes per 64 KiB chunk), and tree entries already
+hold each file's size and content hash, so `log`, `status`, `diff --stat`
+and rename detection of big files work without any file data. The server
+leaves chunks out in the same walk that lists what to send (7.3); the
+request carries `filter <spec>`, which servers announce with `caps filter`.
+
+The clone records `remote.origin.promisor`, `remote.origin.partialclonefilter`
+(reused by every later fetch) and `extensions.partialclone = origin`.
+Missing chunks are then fetched from that remote when needed, by id, with
+the `objects` request (`caps objects`; `POST .../gyt/objects` over HTTP),
+in batches: writing files out (checkout, switch, restore, reset, a clone's
+first checkout) fetches the missing chunks of the whole batch first, and
+reading a range of a file (diff, merge) fetches that range's chunks in one
+request. Any other read that finds a chunk missing fetches just that one.
+The connectivity check after a fetch accepts missing chunks, `gc` keeps
+what is there without fetching the rest, and `fsck` counts them as "left
+out" rather than missing. Pushing from a partial clone needs only the new
+chunks, which are local.
+
+**Sparse checkout** keeps only some directories in the working tree, like
+git's cone mode: `gyt sparse-checkout set <dir>...` (or `add`, `list`,
+`disable`), and `gyt clone --sparse` to start with the top level only. The
+set is `.gyt/info/sparse-checkout`, used while `core.sparsecheckout` is
+true. Included are the top-level files, everything under a listed
+directory, and the files directly in the parents of listed directories.
+Files outside stay in the index and in commits; `Repo_State` fills them in
+as present and unchanged, so status, `add -A` and `commit -a` don't see
+them as deleted, and checkouts update their index entries without writing
+them. Changing the set writes what became included and removes what was
+excluded, unless it has local changes. Together with a partial clone, only
+the contents of the directories you work in are ever downloaded.
+
 ---
 
 ## 8. Performance and hardware
@@ -1015,6 +1055,7 @@ types; it is the place to start reading. The modules, lowest first:
 | `gyt_out` | buffered colored output, formatting, pager |
 | `gyt_merge` | merge: three-way per path, line merges, conflict state, abort/continue |
 | `gyt_stash`, `gyt_rebase` | stash and rebase, on top of the tree merge |
+| `gyt_sparse` | sparse checkout |
 | `gyt_stage`, `gyt_branch`, `gyt_inspect`, `gyt_remote`, `gyt_serve`, `gyt_extras` | the commands |
 
 ### 9.2 Memory

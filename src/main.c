@@ -20,6 +20,7 @@ global CmdEntry const g_cmds[] = {
     { "mv",           Cmd_Mv,          "work on the current change",        "Move or rename a file, a directory, or a symlink", "" },
     { "restore",      Cmd_Restore,     "work on the current change",        "Restore working tree files", "s" },
     { "rm",           Cmd_Rm,          "work on the current change",        "Remove files from the working tree and from the index", "" },
+    { "sparse-checkout", Cmd_SparseCheckout, "work on the current change",  "Reduce your working tree to a subset of tracked files", 0 },
     { "stash",        Cmd_Stash,       "work on the current change",        "Stash the changes in a dirty working directory away", "m" },
     { "diff",         Cmd_Diff,        "examine the history and state",     "Show changes between commits, commit and working tree, etc", "" },
     { "log",          Cmd_Log,         "examine the history and state",     "Show commit logs", 0 },

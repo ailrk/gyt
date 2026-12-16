@@ -101,10 +101,15 @@ internal void serve_fetch(Arena *arena, Repo *r, Conn *c, String8 msg, FetchStep
     u64 cap = msg.size / 70 + 2, nw = 0, nh = 0;
     Hash *wants = PushArrayNoZero(arena, Hash, cap), *haves = PushArrayNoZero(arena, Hash, cap);
     b32 lz = b_false;
+    u64 chunk_limit = ~(u64)0;
     for (String8 rest = msg; rest.size;) {
         String8 line = Str8Eat(&rest, '\n');
         Hash id;
         if (Str8Match(line, Str8Lit("caps lz"))) { lz = b_true; continue; }
+        if (Str8HasPrefix(line, Str8Lit("filter "))) {
+            if (!Proto_ParseFilter(Str8Skip(line, 7), &chunk_limit)) { Conn_SendError(c, Str8Lit("unknown filter")); OS_Exit(1); }
+            continue;
+        }
         if (Str8HasPrefix(line, Str8Lit("want ")) && HashFromHex(Str8Skip(line, 5), &id)) {
             if (!Store_Exists(r, id)) { Conn_SendError(c, Str8Lit("want of an object the server doesn't have")); OS_Exit(1); }
             wants[nw++] = id;
@@ -112,7 +117,7 @@ internal void serve_fetch(Arena *arena, Repo *r, Conn *c, String8 msg, FetchStep
             haves[nh++] = id;
         }
     }
-    ObjList objs = Proto_Needed(arena, r, wants, nw, haves, nh);
+    ObjList objs = Proto_NeededFiltered(arena, r, wants, nw, haves, nh, chunk_limit);
     if (step == Fetch_Stream) Proto_SendObjects(c, r, objs, lz, 0);
     else if (step == Fetch_Offer) { Proto_SendOffer(c, objs); Conn_Flush(c); }
     else {
@@ -136,6 +141,7 @@ internal void serve_session(Arena *arena, Repo *r, Conn *c, b32 read_only) {
         String8 cmd = Str8Eat(&body, '\n');
         if (Str8Match(cmd, Str8Lit("bye"))) { ScratchRelease(t); break; }
         if (Str8Match(cmd, Str8Lit("fetch"))) serve_fetch(t.arena, r, c, body, Fetch_Stream);
+        else if (Str8Match(cmd, Str8Lit("objects"))) Proto_ServeObjects(c, r, Str8FindSubstr(body, Str8Lit("caps lz")) != STR8_NOT_FOUND);
         else if (Str8Match(cmd, Str8Lit("push"))) serve_push(t.arena, r, c, body, read_only, -1);
         else { Conn_SendError(c, Str8F(t.arena, "unknown command '%.*s'", Str8Expand(cmd))); OS_Exit(1); }
         ScratchRelease(t);
@@ -195,6 +201,7 @@ i32 Cmd_Serve(Arena *arena, String8 *args, u32 count) {
  *   POST <repo>/gyt/fetch         wants/haves + bitmap -> those objects
  *   POST <repo>/gyt/push-check    ids -> bitmap of the ones missing here
  *   POST <repo>/gyt/push          ref updates + objects -> per-ref status
+ *   POST <repo>/gyt/objects       object ids -> those objects (partial clones)
  *
  * Bodies are protocol frames (Content-Type application/x-gyt). Protocol
  * errors are 'E' frames in a 200 response, like on the other transports;
@@ -279,7 +286,7 @@ internal i32 http_serve(Arena *arena, Conn *c, HttpReq *rq, String8 base, b32 ex
     String8 op = Str8Skip(rq->path, at + 5), repo = Str8Prefix(rq->path, at);
     b32 is_get = Str8Match(rq->method, Str8Lit("GET")), is_post = Str8Match(rq->method, Str8Lit("POST"));
     b32 known = Str8Match(op, Str8Lit("refs")) || Str8Match(op, Str8Lit("fetch-offer")) || Str8Match(op, Str8Lit("fetch")) ||
-                Str8Match(op, Str8Lit("push-check")) || Str8Match(op, Str8Lit("push"));
+                Str8Match(op, Str8Lit("push-check")) || Str8Match(op, Str8Lit("push")) || Str8Match(op, Str8Lit("objects"));
     if (!known) return http_fail(c, cgi, 404, "Not Found", Str8F(arena, "unknown operation '%.*s'", Str8Expand(op)));
     if (Str8Match(op, Str8Lit("refs")) ? !is_get : !is_post) return http_fail(c, cgi, 405, "Method Not Allowed", Str8Lit("wrong method"));
 
@@ -311,7 +318,9 @@ internal i32 http_serve(Arena *arena, Conn *c, HttpReq *rq, String8 base, b32 ex
         Frame f = Conn_Expect(arena, c, F_MSG);
         String8 body = f.payload;
         String8 cmd = Str8Eat(&body, '\n');
-        if (Str8Match(op, Str8Lit("push"))) {
+        if (Str8Match(op, Str8Lit("objects"))) {
+            Proto_ServeObjects(c, r, Str8FindSubstr(body, Str8Lit("caps lz")) != STR8_NOT_FOUND);
+        } else if (Str8Match(op, Str8Lit("push"))) {
             if (!Str8Match(cmd, Str8Lit("push"))) { Conn_SendError(c, Str8Lit("bad request")); return 0; }
             String8 first = body, count_line = Str8Eat(&first, '\n');
             i64 n = Str8HasPrefix(count_line, Str8Lit("objects ")) ? (i64)Str8ToU64(Str8Skip(count_line, 8), 10) : 0;

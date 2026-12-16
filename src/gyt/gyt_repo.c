@@ -43,6 +43,7 @@ void Repo_SetupParams(Repo *r) {
     String8 fs   = OS_GetEnv(Str8Lit("GYT_FSYNC"));
     if (!fs.size && r->dir.size) fs = Config_GetOr(r->arena, r, Str8Lit("core.fsync"), Str8Lit(""));
     OS_SetFsync(!(Str8Match(fs, Str8Lit("0")) || Str8Match(fs, Str8Lit("false")) || Str8Match(fs, Str8Lit("off")) || Str8Match(fs, Str8Lit("no"))));
+    if (r->dir.size) r->partial_remote = Config_GetOr(r->arena, r, Str8Lit("extensions.partialclone"), Str8Lit(""));
     String8 pm   = OS_GetEnv(Str8Lit("GYT_PACK"));
     r->pack_mode = Str8Match(pm, Str8Lit("always")) ? 1 : Str8Match(pm, Str8Lit("never")) ? -1 : 0;
 }

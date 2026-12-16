@@ -44,6 +44,7 @@
  *   gyt_out       buffered/colored output, formatting helpers, pager
  *   gyt_merge     merge: three-way per path, line merges, conflict state
  *   gyt_stash     stash (commits of the index and working tree; refs/stash's reflog)
+ *   gyt_sparse    sparse checkout
  *   gyt_rebase    rebase (replaying commits with the tree merge)
  *   commands      gyt_stage (add rm mv commit restore reset), gyt_branch
  *                 (checkout switch branch tag), gyt_inspect (init config
@@ -199,6 +200,10 @@ typedef struct {
     b32        dry_store;     /* Store_Put computes ids but writes nothing (hash-object) */
     i32        pack_mode;     /* GYT_PACK: -1 never, 0 by size, 1 always */
     u32        compress;      /* level for new objects, 0 = off (core.compression, GYT_COMPRESS) */
+    String8    partial_remote;/* a partial clone: the remote that has what's left out (extensions.partialclone) */
+    struct SparseSet *sparse; /* sparse checkout, loaded on demand (gyt_sparse.c) */
+    b32        no_lazy_fetch; /* don't fetch missing objects on demand (fsck, gc) */
+    u32        lazy_lock;
     PackState  packs;
     String8    reflog_msg;    /* why refs are moving, for the reflog (Repo_SetReflogMsg) */
     /* loose objects written but not yet flushed (Store_Durable) */
@@ -240,7 +245,12 @@ b32      Store_DecodeRecord(Arena *arena, String8 rec, ObjKind *kind, String8 *p
 b32      Store_RecordIsCompressed(String8 rec);
 String8  Store_GetRecord(Arena *arena, Repo *r, Hash id, ObjKind *kind);   /* checked, as stored */
 Hash     Store_PutRecord(Repo *r, String8 rec);              /* checked, stored as is; zero id if malformed */
-void     Store_Durable(Repo *r);   /* loose objects written so far reach the disk; before refs/index point at them */
+void     Store_Durable(Repo *r);
+/* partial clones: fetch whichever of these are missing, in one request
+ * (before checking out or reading many objects); single misses are
+ * fetched on demand by the readers too */
+void     Store_Prefetch(Repo *r, Hash *ids, u64 n);
+void     Promisor_Fetch(Repo *r, Hash *ids, u64 n);         /* gyt_remote.c */   /* loose objects written so far reach the disk; before refs/index point at them */
 u64      Store_FindPrefix(Arena *arena, Repo *r, String8 hex, Hash **out);  /* loose and packed ids starting with hex */
 
 /* packs (gyt_pack.c). An operation that writes many objects brackets its
@@ -452,7 +462,13 @@ typedef struct { u64 objects, bytes; } TransferStats;
  * commits last, oldest first): what a peer that has `haves` may lack */
 ObjList Proto_Needed(Arena *arena, Repo *r, Hash *tips, u64 ntips, Hash *haves, u64 nhaves);
 /* everything reachable from tips is present (haves: known-complete commits) */
-b32     Proto_Connected(Repo *r, Hash *tips, u64 ntips, Hash *haves, u64 nhaves);
+b32     Proto_Connected(Repo *r, Hash *tips, u64 ntips, Hash *haves, u64 nhaves);   /* in a partial clone, chunks may be missing */
+/* partial clones: the same walk leaving out chunks of files bigger than
+ * chunk_limit (0: all chunks); objects by id */
+ObjList Proto_NeededFiltered(Arena *arena, Repo *r, Hash *tips, u64 ntips, Hash *haves, u64 nhaves, u64 chunk_limit);
+b32     Proto_ParseFilter(String8 spec, u64 *chunk_limit);
+void    Proto_ServeObjects(Conn *c, Repo *r, b32 lz);   /* server: after an "objects" message */
+void    Proto_RequestObjects(Conn *c, Hash *ids, u64 n);   /* client: then Proto_RecvStream */
 /* lz: the receiver takes compressed records ('Z' frames), as it said with "caps lz" */
 TransferStats Proto_SendObjects(Conn *c, Repo *r, ObjList objs, b32 lz, char const *progress_label);
 TransferStats Proto_RecvObjects(Conn *c, Repo *r, char const *progress_label);
@@ -470,6 +486,7 @@ typedef struct {
     String8  head_target;                    /* "refs/heads/main" unless detached */
     Hash     head_detached;
     b32      caps_lz;                        /* takes compressed records */
+    b32      caps_filter, caps_objects;      /* partial clones: filtered fetch, objects by id */
 } RefAd;
 String8 Proto_Advertise(Arena *arena, Repo *r);
 RefAd   Proto_ParseAdvert(Arena *arena, String8 text);
@@ -480,6 +497,7 @@ b32           Http_IsUrl(String8 url);           /* http:// or https:// */
 String8       Url_Redact(Arena *arena, String8 url);   /* without "user:password@", for printing */
 RefAd         Http_Advert(Arena *arena, String8 url);
 TransferStats Http_Fetch(Arena *arena, Repo *r, String8 url, String8 fetch_msg, char const *progress_label);
+void          Http_Objects(Arena *arena, Repo *r, String8 url, Hash *ids, u64 n, char const *progress_label);
 String8       Http_Push(Arena *arena, Repo *r, String8 url, String8 updates, ObjList objs, b32 lz, char const *progress_label);  /* the status lines */
 
 /* ------------------------------------------------------------------ */
@@ -581,6 +599,12 @@ void     Status_PrintLong(Out *o, Repo *r, Head h, Status *st, b32 for_commit);
 void     Status_PrintLocalChanges(Arena *arena, Repo *r);    /* "M\tpath" after a switch */
 void     Status_AddMerge(Arena *arena, Repo *r, Status *st);  /* unmerged paths move out of the other lists */
 
+/* sparse checkout (gyt_sparse.c): which tracked files are in the working tree */
+b32      Sparse_On(Repo *r);
+b32      Sparse_Includes(Repo *r, String8 path);             /* always true when not sparse */
+void     Sparse_Init(Arena *arena, Repo *r);                  /* clone --sparse: top level only */
+u32      Sparse_PercentPresent(Repo *r, FileList index);
+
 /* ------------------------------------------------------------------ */
 /* merge state (gyt_merge.c): a merge that stopped on conflicts. Files in
  * .gyt: MERGE_HEAD (their commit), MERGE_MSG (the commit message to use),
@@ -625,6 +649,6 @@ CmdFn Cmd_Init, Cmd_Add, Cmd_Rm, Cmd_Mv, Cmd_Commit, Cmd_Status, Cmd_Restore, Cm
       Cmd_Config, Cmd_RevParse, Cmd_CatFile, Cmd_LsFiles, Cmd_LsTree, Cmd_HashObject,
       Cmd_CheckIgnore, Cmd_CheckAttr,
       Cmd_Clone, Cmd_Fetch, Cmd_Pull, Cmd_Push, Cmd_Remote, Cmd_LsRemote, Cmd_Serve, Cmd_Daemon, Cmd_HttpBackend,
-      Cmd_Stats, Cmd_Chunk, Cmd_Sysinfo, Cmd_Gc, Cmd_Reflog, Cmd_Stash, Cmd_Rebase, Cmd_Fsck;
+      Cmd_Stats, Cmd_Chunk, Cmd_Sysinfo, Cmd_Gc, Cmd_Reflog, Cmd_Stash, Cmd_Rebase, Cmd_Fsck, Cmd_SparseCheckout;
 
 #endif /* GYT_H */

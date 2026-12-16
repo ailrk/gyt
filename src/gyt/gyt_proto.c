@@ -240,6 +240,8 @@ typedef struct {
     Arena  *arena;
     b32     verify;          /* check existence instead of collecting */
     b32     missing;         /* verify mode: something wasn't there */
+    b32     promised;        /* verify mode: chunks may be missing (a partial clone) */
+    u64     chunk_limit;     /* chunks of files bigger than this are left out (filter) */
     HashSet seen;            /* objects already handled (or known on the other side) */
     HashVec chunks, nodes, manifests, trees, commits;
 } Walk;
@@ -250,14 +252,20 @@ internal b32 walk_take(Walk *w, Hash id) {
     return b_true;
 }
 
-internal void walk_node(Walk *w, Hash id) {
+internal void walk_chunk(Walk *w, Hash id, b32 skip) {
+    if (skip) return;                                   /* filtered out: the receiver fetches it when needed */
+    if (w->verify && w->promised) return;               /* a partial clone needn't have it */
+    if (walk_take(w, id)) hv_push(w->arena, &w->chunks, id);
+}
+
+internal void walk_node(Walk *w, Hash id, b32 skip) {
     if (!walk_take(w, id)) return;
     hv_push(w->arena, &w->nodes, id);
     ArenaTemp t = ScratchGet(&w->arena, 1);
     Node n = Node_Decode(t.arena, Store_GetKind(t.arena, w->r, id, Obj_Node));
     for (u64 i = 0; i < n.count; i++) {
-        if (n.level > 1) walk_node(w, n.v[i].id);
-        else if (walk_take(w, n.v[i].id)) hv_push(w->arena, &w->chunks, n.v[i].id);
+        if (n.level > 1) walk_node(w, n.v[i].id, skip);
+        else walk_chunk(w, n.v[i].id, skip);
     }
     ScratchRelease(t);
 }
@@ -267,8 +275,9 @@ internal void walk_manifest(Walk *w, Hash id) {
     hv_push(w->arena, &w->manifests, id);
     ArenaTemp t = ScratchGet(&w->arena, 1);
     Manifest m = Manifest_Decode(t.arena, Store_GetKind(t.arena, w->r, id, Obj_Manifest));
-    if (m.depth) for (u64 i = 0; i < m.top_count; i++) walk_node(w, m.top[i].id);
-    else for (u64 i = 0; i < m.chunk_count; i++) if (walk_take(w, m.chunks[i].id)) hv_push(w->arena, &w->chunks, m.chunks[i].id);
+    b32 skip = m.size > w->chunk_limit;
+    if (m.depth) for (u64 i = 0; i < m.top_count; i++) walk_node(w, m.top[i].id, skip);
+    else for (u64 i = 0; i < m.chunk_count; i++) walk_chunk(w, m.chunks[i].id, skip);
     ScratchRelease(t);
 }
 
@@ -331,7 +340,11 @@ internal void walk_run(Walk *w, Hash *tips, u64 ntips, Hash *haves, u64 nhaves) 
 }
 
 ObjList Proto_Needed(Arena *arena, Repo *r, Hash *tips, u64 ntips, Hash *haves, u64 nhaves) {
-    Walk w = { .r = r, .arena = arena, .seen = HashSetMake(arena, 1 << 16) };
+    return Proto_NeededFiltered(arena, r, tips, ntips, haves, nhaves, ~(u64)0);
+}
+
+ObjList Proto_NeededFiltered(Arena *arena, Repo *r, Hash *tips, u64 ntips, Hash *haves, u64 nhaves, u64 chunk_limit) {
+    Walk w = { .r = r, .arena = arena, .seen = HashSetMake(arena, 1 << 16), .chunk_limit = chunk_limit };
     walk_run(&w, tips, ntips, haves, nhaves);
     ObjList l = {0};
     l.count = w.chunks.count + w.nodes.count + w.manifests.count + w.trees.count + w.commits.count;
@@ -346,7 +359,8 @@ ObjList Proto_Needed(Arena *arena, Repo *r, Hash *tips, u64 ntips, Hash *haves, 
 
 b32 Proto_Connected(Repo *r, Hash *tips, u64 ntips, Hash *haves, u64 nhaves) {
     ArenaTemp t = ScratchGet(0, 0);
-    Walk w = { .r = r, .arena = t.arena, .verify = b_true, .seen = HashSetMake(t.arena, 1 << 16) };
+    Walk w = { .r = r, .arena = t.arena, .verify = b_true, .seen = HashSetMake(t.arena, 1 << 16), .chunk_limit = ~(u64)0,
+               .promised = r->partial_remote.size > 0 };
     for (u64 i = 0; i < ntips; i++) if (!HashIsZero(tips[i]) && !Store_Exists(r, tips[i])) w.missing = b_true;
     if (!w.missing) walk_run(&w, tips, ntips, haves, nhaves);
     b32 ok = !w.missing;
@@ -720,7 +734,7 @@ TransferStats Proto_RecvObjects(Conn *c, Repo *r, char const *label) {
 
 String8 Proto_Advertise(Arena *arena, Repo *r) {
     String8List l = {0};
-    Str8ListPush(arena, &l, Str8Lit("gyt-protocol 1\ncaps lz\n"));
+    Str8ListPush(arena, &l, Str8Lit("gyt-protocol 1\ncaps lz filter objects\n"));
     Head h = Repo_Head(r);
     if (!h.detached) Str8ListPushF(arena, &l, "symref HEAD refs/heads/%.*s\n", Str8Expand(h.branch));
     else Str8ListPushF(arena, &l, "%.*s HEAD\n", Str8Expand(HashToHex(arena, h.commit)));
@@ -747,7 +761,13 @@ RefAd Proto_ParseAdvert(Arena *arena, String8 text) {
     while (text.size) {
         String8 line = Str8Eat(&text, '\n');
         if (Str8HasPrefix(line, Str8Lit("symref HEAD "))) { ad.head_target = Str8Copy(arena, Str8Skip(line, 12)); continue; }
-        if (Str8HasPrefix(line, Str8Lit("caps "))) { ad.caps_lz |= Str8FindSubstr(line, Str8Lit(" lz")) != STR8_NOT_FOUND; continue; }
+        if (Str8HasPrefix(line, Str8Lit("caps "))) {
+            String8 caps = Str8Cat2(arena, line, Str8Lit(" "));
+            ad.caps_lz      |= Str8FindSubstr(caps, Str8Lit(" lz ")) != STR8_NOT_FOUND;
+            ad.caps_filter  |= Str8FindSubstr(caps, Str8Lit(" filter ")) != STR8_NOT_FOUND;
+            ad.caps_objects |= Str8FindSubstr(caps, Str8Lit(" objects ")) != STR8_NOT_FOUND;
+            continue;
+        }
         String8 hex = Str8Eat(&line, ' ');
         Hash id;
         if (!HashFromHex(hex, &id)) continue;
@@ -762,4 +782,67 @@ RefAd Proto_ParseAdvert(Arena *arena, String8 text) {
 b32 RefAd_Find(RefAd *ad, String8 name, Hash *out) {
     for (u64 i = 0; i < ad->count; i++) if (Str8Match(ad->names[i], name)) { *out = ad->ids[i]; return b_true; }
     return b_false;
+}
+
+/* ------------------------------------------------------------------ */
+/* partial clones */
+
+/* "chunks" or "blob:none": no chunks at all; "size:<n>[kmg]" or
+ * "blob:limit=<n>[kmg]": none of files bigger than n. False if unknown. */
+b32 Proto_ParseFilter(String8 spec, u64 *chunk_limit) {
+    if (Str8Match(spec, Str8Lit("chunks")) || Str8Match(spec, Str8Lit("blob:none"))) { *chunk_limit = 0; return b_true; }
+    String8 n = {0};
+    if (Str8HasPrefix(spec, Str8Lit("size:"))) n = Str8Skip(spec, 5);
+    else if (Str8HasPrefix(spec, Str8Lit("blob:limit="))) n = Str8Skip(spec, 11);
+    else return b_false;
+    if (!n.size) return b_false;
+    u64 mul = 1;
+    u8 last = n.str[n.size - 1] | 0x20;
+    if (last == 'k') mul = 1ull << 10; else if (last == 'm') mul = 1ull << 20; else if (last == 'g') mul = 1ull << 30;
+    if (mul != 1) n = Str8Chop(n, 1);
+    for (usize i = 0; i < n.size; i++) if (n.str[i] < '0' || n.str[i] > '9') return b_false;
+    *chunk_limit = Str8ToU64(n, 10) * mul;
+    return b_true;
+}
+
+/* server: "objects" -- the client names objects by id (I... D) and gets the
+ * ones that are here; for a partial clone fetching what it left out */
+void Proto_ServeObjects(Conn *c, Repo *r, b32 lz) {
+    ArenaTemp t = ScratchGet(0, 0);
+    u64 cap = 1024, n = 0;
+    ObjRef *v = PushArrayNoZero(t.arena, ObjRef, cap);
+    for (;;) {
+        ArenaTemp f_t = ScratchGet(&t.arena, 1);
+        Frame f = Conn_Recv(f_t.arena, c);
+        if (f.type == F_DONE) { ScratchRelease(f_t); break; }
+        if (f.type != F_IDS || f.payload.size % 32) OS_Die(Str8Lit("protocol error: expected object ids"));
+        for (u64 k = 0; k < f.payload.size / 32; k++) {
+            Hash h;
+            MemCopy(h.b, f.payload.str + k * 32, 32);
+            ObjKind kind = Store_KindOf(r, h);
+            if (!kind) continue;                            /* not here: the client will say so */
+            if (n == cap) { ObjRef *nv = PushArrayNoZero(t.arena, ObjRef, cap * 2); MemCopy(nv, v, sizeof(ObjRef) * n); v = nv; cap *= 2; }
+            v[n++] = (ObjRef){ h, kind };
+        }
+        ScratchRelease(f_t);
+    }
+    ObjList objs = { v, n };
+    u8 *want = PushArrayNoZero(t.arena, u8, n + 1);
+    MemSet(want, 1, n + 1);
+    Proto_SendWanted(c, r, objs, want, n, lz, 0);
+    ScratchRelease(t);
+}
+
+/* client: ask for these objects (I... D), then receive them */
+void Proto_RequestObjects(Conn *c, Hash *ids, u64 n) {
+    ArenaTemp t = ScratchGet(0, 0);
+    for (u64 i = 0; i < n; i += IDS_PER_FRAME) {
+        u64 m = Min((u64)IDS_PER_FRAME, n - i);
+        u8 *buf = (u8*)ArenaPush(t.arena, m * 32);
+        for (u64 k = 0; k < m; k++) MemCopy(buf + k * 32, ids[i + k].b, 32);
+        Conn_Send(c, F_IDS, Str8(buf, m * 32), Str8(0, 0), Str8(0, 0));
+    }
+    Conn_SendDone(c);
+    Conn_Flush(c);
+    ScratchRelease(t);
 }

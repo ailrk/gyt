@@ -190,6 +190,43 @@ else
     printf '  skip http-backend tests (need python3, openssl and curl)\n'
 fi
 
+# --- partial clone: history without file contents, fetched when needed; sparse checkout
+cd "$T" && rm -rf pcsrc pc.gyt && gyt init -q --bare pc.gyt && gyt init -q pcsrc && cd pcsrc
+echo top > README && for d in art code; do mkdir -p $d/sub && head -c 2000000 /dev/urandom > $d/big.bin && echo "$d" > $d/x.txt && echo sub > $d/sub/y.txt; done
+gyt add -A && gyt commit -qm one
+for v in 2 3; do head -c 2000000 /dev/urandom > art/big.bin && echo $v >> code/x.txt && gyt commit -qam v$v; done
+gyt push -q ../pc.gyt master && cd "$T"
+full=$(du -sb pc.gyt/objects | cut -f1)
+rm -rf pc && gyt clone -q --filter=chunks pc.gyt pc || fail "partial clone"
+cd pc
+[ "$(du -sb .gyt/objects | cut -f1)" -lt $((full * 2 / 3)) ] || fail "partial clone leaves out old contents"
+cmp art/big.bin ../pcsrc/art/big.bin || fail "partial clone checks out the right content"
+[ "$(gyt log --oneline | wc -l)" = 3 ] && [ -z "$(gyt status --short)" ] || fail "partial clone: history and status"
+gyt config remote.origin.partialclonefilter | grep -q chunks || fail "the filter is remembered"
+gyt fsck 2>&1 | grep -q "chunks left out (partial clone); no problems" || fail "fsck in a partial clone"
+old=$(gyt rev-parse HEAD~2)
+gyt checkout -q "$old" && [ "$(cat code/x.txt)" = code ] || fail "checkout of an old commit fetches on demand"
+gyt switch -q master && gyt gc -q && gyt fsck -q || fail "gc in a partial clone"
+cd ../pcsrc && head -c 2000000 /dev/urandom > code/big.bin && gyt commit -qam v4 && gyt push -q ../pc.gyt master
+cd ../pc && gyt pull -q >/dev/null && cmp code/big.bin ../pcsrc/code/big.bin || fail "pull in a partial clone"
+echo local >> README && gyt commit -qam local && gyt push -q origin master || fail "push from a partial clone"
+cd "$T" && rm -rf pcs && gyt clone -q --filter=blob:none --sparse pc.gyt pcs && cd pcs
+[ "$(find . -path ./.gyt -prune -o -type f -print | wc -l)" = 1 ] || fail "clone --sparse: the top level only"
+[ -z "$(gyt status --short)" ] && gyt status | grep -q "sparse checkout with" || fail "sparse status"
+gyt sparse-checkout set code && [ -f code/big.bin ] && [ -f code/sub/y.txt ] && [ ! -e art ] || fail "sparse-checkout set"
+cmp code/big.bin ../pcsrc/code/big.bin && [ -z "$(gyt status --short)" ] || fail "sparse files fetched and clean"
+echo edit >> code/x.txt && gyt commit -qam sparse && [ "$(gyt ls-files | wc -l)" = 7 ] || fail "commit in a sparse checkout keeps the other files"
+gyt sparse-checkout disable && [ -f art/big.bin ] && [ -z "$(gyt status --short)" ] && cmp art/big.bin ../pcsrc/art/big.bin || fail "sparse-checkout disable"
+cd "$T"
+hp=$((20000 + ($$ + 11) % 20000))
+"$GYT" daemon --http --port=$hp --base-path="$T" --export-all & HTTP_PID=$!
+sleep 0.5
+rm -rf pch && gyt clone -q --filter=size:1m "http://127.0.0.1:$hp/pc.gyt" pch && cmp pch/art/big.bin pcsrc/art/big.bin || fail "partial clone over http"
+(cd pch && gyt checkout -q "$old" && [ "$(cat code/x.txt)" = code ]) || fail "on-demand fetch over http"
+kill $HTTP_PID 2>/dev/null; wait $HTTP_PID 2>/dev/null || true; HTTP_PID=
+rm -rf pc pcs pch pcsrc
+ok "partial clone and sparse checkout"
+
 # --- a gc'd server still serves clones, and takes pushes
 cd "$T/server.gyt" && gyt gc -q --prune=now
 [ "$(find objects -type f ! -path '*/pack/*' | wc -l)" = 0 ] || fail "server gc packs everything"
