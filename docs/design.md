@@ -1110,7 +1110,9 @@ Environment variables override everything (`GYT_THREADS`,
 
 ### 8.3 Where the time goes
 
-Numbers from `just bench` on a 12-core Ryzen 5900X, data in memory (tmpfs):
+[`performance.md`](performance.md) measures every potentially slow command
+next to git, on disk, and lists what was slow and why. The numbers here
+are from `just bench` on a 12-core Ryzen 5900X, data in memory (tmpfs):
 
 | task | time |
 |---|---|

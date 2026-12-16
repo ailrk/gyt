@@ -26,7 +26,8 @@ just test              # all tests
 nix build              # package
 ```
 
-Other recipes: `just debug` (sanitizers), `just bench`, `just cdc-bench`,
+Other recipes: `just debug` (sanitizers), `just bench`, `just perf` (every
+command next to git), `just cdc-bench`,
 `just compat` (compare against real git), `just test-arm` (aarch64 under qemu).
 
 ## Use it like git
@@ -120,23 +121,28 @@ without a web server.
 
 ## Speed
 
-On a 12-core Ryzen 5900X:
+On a 12-core Ryzen 5900X with an NVMe disk, next to git 2.56 running the
+same commands on the same files:
 
-| task | result |
-|---|---|
-| commit a 1 GB file | 0.19 s |
-| commit after a 5-byte edit to it | 0.12 s, stores 90 KB |
-| status, 10,000 files, nothing changed | 32 ms |
-| diff two versions of a 1 GB file | 56 ms |
-| clone on the same machine (all cores) | about 1.2 GB/s |
+| task | gyt | git |
+|---|---|---|
+| status after a 1-byte edit to a 1 GiB file | 50 ms | 2.0 s |
+| stage that edit | 0.14 s, stores ~90 KiB | 21 s, stores 1 GiB |
+| push it | 0.17 s | 87 s |
+| pull it | 0.9 s | 37 s |
+| merge a 64 MiB text file, both sides edited | 4.8 s | 31 s |
+| status, 20,000 files, nothing changed | 52 ms | 17 ms |
+| log, 1,000 commits | 11 ms | 8 ms |
 
 Hashing uses SHA-256 CPU instructions when present (x86 and ARM), chunking
 runs on all cores, and the program adapts its thread count and batch sizes
-to the machine. `gyt sysinfo` shows what it detected.
+to the machine. `gyt sysinfo` shows what it detected. Every slow command,
+measured: [docs/performance.md](docs/performance.md).
 
 ## Learn more
 
 - [docs/design.md](docs/design.md): how gyt works, in detail
+- [docs/performance.md](docs/performance.md): every slow command measured next to git
 - [docs/cdc-benchmark.md](docs/cdc-benchmark.md): the chunking algorithms compared
 
 ## Status
