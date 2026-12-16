@@ -316,7 +316,7 @@ usize Lz_Compress(Arena *arena, u8 *dst, usize cap, String8 src, u32 level) {
                         if (s[c1 + b1] == s[pos + 1 + b1] && lz_read32(s + c1) == lz_read32(s + pos + 1)) {
                             usize l = 4;
                             while (l < lim1 && s[c1 + l] == s[pos + 1 + l]) l++;
-                            if (l > b1) { b1 = (u32)l; if (l >= nice) break; }
+                            if (l > b1) { b1 = (u32)l; if (l >= nice || l == lim1) break; }
                         }
                         c1 = prev[c1];
                     }

@@ -824,6 +824,27 @@ PROP(lz_long_runs_and_overlaps) {
     if (n > 10000) Check(z.size < n / 50);
 }
 
+/* repeats of short tokens, ending inside a match, in an exact-size heap
+ * buffer so ASan sees any read past the end (a lazy match that ran to the
+ * end of the input used to read one byte too far) */
+PROP(lz_matches_ending_at_the_end) {
+    u32 ntok = (u32)RngRange(ctx->rng, 1, 6);
+    String8 toks[6];
+    for (u32 k = 0; k < ntok; k++) toks[k] = RngBytes(ctx->rng, ctx->arena, RngRange(ctx->rng, 4, 40));
+    usize cap = ctx->size * 200 + 64, n = 0;
+    u8 *tmp = (u8*)ArenaPushAligned(ctx->arena, cap + 64, 1);
+    while (n < cap) {
+        String8 t = toks[RngNext(ctx->rng) % ntok];
+        if (RngChance(ctx->rng, 20)) { tmp[n++] = (u8)RngNext(ctx->rng); continue; }
+        MemCopy(tmp + n, t.str, t.size); n += t.size;
+    }
+    n -= RngRange(ctx->rng, 0, 3);
+    u8 *heap = (u8*)malloc(n);
+    MemCopy(heap, tmp, n);
+    lz_roundtrip(ctx, Str8(heap, n), (u32)RngRange(ctx->rng, 1, 3));
+    free(heap);
+}
+
 /* anything at all may come off the network: the decoder must never read or
  * write out of bounds (ASan watches), only say no */
 PROP(lz_decoder_survives_garbage) {
@@ -1188,6 +1209,7 @@ int main(void) {
         PROP_ENTRY(lz_roundtrip_random, 0),
         PROP_ENTRY(lz_roundtrip_compressible, 0),
         PROP_ENTRY(lz_long_runs_and_overlaps, 0),
+        PROP_ENTRY(lz_matches_ending_at_the_end, 0),
         PROP_ENTRY(lz_decoder_survives_garbage, 0),
         PROP_ENTRY(lz_decoder_survives_damage, 0),
         PROP_ENTRY(bindiff_reconstructs_new, 40),

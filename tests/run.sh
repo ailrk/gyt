@@ -430,6 +430,10 @@ gyt switch -q side && sed -i 's/^drei$/vier/' f && gyt commit -qam vier && gyt s
 before=$(gyt rev-parse HEAD)
 gyt cherry-pick side >/dev/null 2>&1 || true
 gyt cherry-pick --abort && [ "$(gyt rev-parse HEAD)" = "$before" ] && [ -z "$(gyt status --short)" ] || fail "cherry-pick --abort"
+gyt cherry-pick side >/dev/null 2>&1 || true
+printf '1\n2\nfinal\n4\n5\n' > f && gyt commit -qam resolved || fail "commit -a resolves a cherry-pick conflict"
+[ -z "$(gyt status --short)" ] && [ "$(gyt log --oneline | sed 's/^[0-9a-f]* //' | head -1)" = resolved ] || fail "commit -a ends the cherry-pick"
+gyt reset -q --hard HEAD~1 && gyt branch -q qb && gyt branch -q -D qb || fail "branch -q"
 gyt switch -q side && echo nc > nc && gyt add nc && gyt commit -qm nc && gyt switch -q master
 gyt cherry-pick -n side >/dev/null && gyt status --short | grep -q "^A  nc" && [ "$(gyt rev-parse HEAD)" = "$before" ] || fail "cherry-pick -n"
 gyt reset -q --hard && rm -f nc

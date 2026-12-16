@@ -319,7 +319,7 @@ i32 Cmd_Commit(Arena *arena, String8 *args, u32 count) {
     if (amend && !h.has_commit) OS_Die(Str8Lit("You have nothing to amend."));
     MergeState ms = Merge_Load(arena, r);
     if (ms.active && amend) OS_Die(Str8Lit("You are in the middle of a merge -- cannot amend."));
-    if (ms.active && all) {                       /* like add -u: what's in the tree is the resolution */
+    if (ms.count && all) {                        /* like add -u: what's in the tree is the resolution (merge, pick, revert, rebase step) */
         Pathspec everything = {0};
         Merge_Resolve(r, &everything);
         ms = Merge_Load(arena, r);

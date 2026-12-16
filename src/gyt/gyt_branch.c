@@ -179,6 +179,7 @@ i32 Cmd_Branch(Arena *arena, String8 *args, u32 count) {
         else if (Arg_Is(a, "-f") || Arg_Is(a, "--force")) force = b_true;
         else if (Arg_Is(a, "-v") || Arg_Is(a, "-vv") || Arg_Is(a, "--verbose")) verbose = b_true;
         else if (Arg_Is(a, "--show-current")) op = ShowCurrent;
+        else if (Arg_Is(a, "-q") || Arg_Is(a, "--quiet")) {}
         else if (Arg_Is(a, "-a") || Arg_Is(a, "--all") || Arg_Is(a, "-l") || Arg_Is(a, "--list") || Arg_Is(a, "-r")) {}
         else if (a.size > 1 && a.str[0] == '-') OS_DieF("unknown option '%.*s'", Str8Expand(a));
         else pos[npos++] = a;
