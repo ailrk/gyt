@@ -11,6 +11,7 @@
 Status Status_Compute(Arena *arena, WorkState *ws, Pathspec *ps, b32 all_untracked) {
     Status st = {0};
     st.staged   = Changes_Compute(arena, ws->head, ws->index, b_true, ps);
+    if (ws->r) Changes_Similar(arena, ws->r, &st.staged, b_false, b_false);
     st.unstaged = Changes_Compute(arena, ws->index, FileList_Tracked(arena, ws->work), b_false, ps);
     st.untracked = PushArrayNoZero(arena, String8, ws->work.count + 1);
     for (u64 i = 0; i < ws->work.count; i++) {
@@ -42,8 +43,10 @@ void Status_AddMerge(Arena *arena, Repo *r, Status *st) {
     for (u64 i = 0; i < ms.count; i++) {
         MergeConflict *c = &ms.v[i];
         st->unmerged[i] = c->path;
-        char x = !c->ours ? 'D' : !c->base ? 'A' : 'U', y = !c->theirs ? 'D' : !c->base ? 'A' : 'U';
-        st->unmerged_xy[i][0] = x; st->unmerged_xy[i][1] = y;
+        /* git's codes, from which versions exist: base, ours, theirs */
+        u32 k = (c->base ? 4 : 0) | (c->ours ? 2 : 0) | (c->theirs ? 1 : 0);
+        static char const codes[8][3] = { "UU", "UA", "AU", "AA", "DD", "DU", "UD", "UU" };
+        st->unmerged_xy[i][0] = codes[k][0]; st->unmerged_xy[i][1] = codes[k][1];
     }
     st->unmerged_count = ms.count;
     Changes *lists[2] = { &st->staged, &st->unstaged };
@@ -68,6 +71,9 @@ void Status_AddMerge(Arena *arena, Repo *r, Status *st) {
 internal char const *unmerged_label(char const xy[2]) {
     if (xy[0] == 'U' && xy[1] == 'U') return "both modified:   ";
     if (xy[0] == 'A' && xy[1] == 'A') return "both added:      ";
+    if (xy[0] == 'D' && xy[1] == 'D') return "both deleted:    ";
+    if (xy[0] == 'A') return "added by us:     ";
+    if (xy[1] == 'A') return "added by them:   ";
     if (xy[0] == 'D') return "deleted by us:   ";
     return "deleted by them: ";
 }

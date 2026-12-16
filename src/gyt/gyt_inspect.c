@@ -193,6 +193,7 @@ internal void print_commit(Out *o, Repo *r, Hash id, Commit *c, Decos *d, LogFmt
         FileList after  = Repo_FlattenTree(r, c->tree);
         DiffOpts opts = { .patch = f->patch, .stat = f->stat, .name_only = f->name_only, .name_status = f->name_status };
         Changes ch = Changes_Compute(arena, before, after, b_true, 0);
+        Changes_Similar(arena, r, &ch, b_false, b_false);
         if (ch.count) {
             if (!f->oneline) OutF(o, "\n");
             Diff_Render(o, r, ch, &opts);

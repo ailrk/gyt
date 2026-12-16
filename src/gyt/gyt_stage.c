@@ -131,10 +131,20 @@ i32 Cmd_Rm(Arena *arena, String8 *args, u32 count) {
     String8 *victims = PushArrayNoZero(arena, String8, ws.index.count + 1);
     u64 nv = 0;
     for (u64 i = 0; i < ws.index.count; i++) if (Pathspec_Match(&ps, ws.index.v[i].path)) victims[nv++] = ws.index.v[i].path;
+    /* an unresolved conflict whose path isn't in the index (their version
+     * left in the tree): rm removes it and resolves it, as with git */
+    MergeState ms = Merge_Load(arena, r);
+    String8 *loose_conf = PushArrayNoZero(arena, String8, ms.count + 1);
+    u64 nlc = 0;
+    for (u64 i = 0; i < ms.count; i++) {
+        if (!FileList_Find(ws.index, ms.v[i].path) && Pathspec_Match(&ps, ms.v[i].path)) loose_conf[nlc++] = ms.v[i].path;
+    }
     Pathspec_RequireUsed(&ps, b_true);
     if (!recursive) {
         for (u32 i = 0; i < ps.count; i++) {
-            if (!FileList_Find(ws.index, ps.v[i])) OS_DieF("not removing '%.*s' recursively without -r", Str8Expand(Repo_ShowPath(arena, r, ps.v[i])));
+            b32 conflict = b_false;
+            for (u64 k = 0; k < nlc && !conflict; k++) conflict = Str8Match(loose_conf[k], ps.v[i]);
+            if (!conflict && !FileList_Find(ws.index, ps.v[i])) OS_DieF("not removing '%.*s' recursively without -r", Str8Expand(Repo_ShowPath(arena, r, ps.v[i])));
         }
     }
     if (!force) {
@@ -158,6 +168,10 @@ i32 Cmd_Rm(Arena *arena, String8 *args, u32 count) {
         if (dry) continue;
         Index_Remove(r, victims[k]);
         if (!cached) Worktree_Remove(r, victims[k]);
+    }
+    for (u64 k = 0; k < nlc; k++) {
+        if (!quiet) OS_PrintF("rm '%.*s'\n", Str8Expand(Path_Quote(arena, loose_conf[k])));
+        if (!dry && !cached) Worktree_Remove(r, loose_conf[k]);
     }
     Index_Save(r);
     if (!dry) Merge_Resolve(r, &ps);
@@ -258,13 +272,14 @@ internal String8 editor_message(Arena *arena, Repo *r, String8 template_text) {
 internal void commit_summary(Out *o, Repo *r, FileList before, FileList after) {
     Arena *arena = o->arena;
     Changes ch = Changes_Compute(arena, before, after, b_true, 0);
+    Changes_Similar(arena, r, &ch, b_false, b_false);
     DiffOpts opts = {0};
     OutF(o, "%.*s\n", Str8Expand(Diff_TotalsLine(arena, Diff_Totals(arena, r, ch, &opts))));
     for (u64 i = 0; i < ch.count; i++) {
         Change *c = &ch.v[i];
         if (c->kind == Ch_Add) OutF(o, " create mode %s %.*s\n", c->b->exec ? "100755" : "100644", Str8Expand(Path_Quote(arena, c->b->path)));
         else if (c->kind == Ch_Del) OutF(o, " delete mode %s %.*s\n", c->a->exec ? "100755" : "100644", Str8Expand(Path_Quote(arena, c->a->path)));
-        else if (c->kind == Ch_Ren) OutF(o, " rename %.*s => %.*s (100%%)\n", Str8Expand(c->a->path), Str8Expand(c->b->path));
+        else if (c->kind == Ch_Ren) OutF(o, " rename %.*s (%u%%)\n", Str8Expand(Diff_RenameName(arena, c->a->path, c->b->path)), Rename_Percent(c->score));
         else if (c->a->exec != c->b->exec) OutF(o, " mode change %s => %s %.*s\n", c->a->exec ? "100755" : "100644", c->b->exec ? "100755" : "100644", Str8Expand(c->b->path));
     }
 }

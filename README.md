@@ -57,7 +57,8 @@ What is different:
   was, how many bytes changed, where, and a small graph of the file.
 - `.gitattributes` can pick how files are chunked:
   `*.sqlite gyt-chunk-size=16k`.
-- Renames are detected only when contents are identical.
+- Renames are detected by similarity, like git; big files are compared by
+  their chunks without being read, and merges follow renames.
 - `merge` merges text files line by line like git, with conflict markers
   where both sides changed the same lines; binary files changed on both
   sides are conflicts to resolve with `checkout --ours/--theirs`. No
@@ -125,4 +126,4 @@ to the machine. `gyt sysinfo` shows what it detected.
 ## Status
 
 Usable for single users and small teams over ssh or HTTPS. Not yet done:
-similarity-based rename detection, rebase/stash/reflog, Windows.
+rebase/stash/reflog, Windows.

@@ -701,6 +701,7 @@ FileList Repo_ScanWorktree(Repo *r, ScanOpts opts) {
 
 WorkState Repo_State(Repo *r, ScanOpts opts) {
     WorkState ws = {0};
+    ws.r = r;
     Head h = Repo_Head(r);
     if (h.has_commit) { ws.head = Repo_CommitFiles(r, h.commit); ws.has_head = b_true; }
     Index_Load(r);

@@ -7,9 +7,8 @@
 #
 #   bash tests/git_compat.sh path/to/gyt [steps] [seed]
 #
-# Content edits rewrite files completely: git also detects renames by
-# similarity (>= 50%) and gyt only exact ones, so near-copies would differ
-# by design.
+# Edits include small appends and near-copies, so renames by similarity
+# (and their scores, in `diff --cached --name-status`) are compared too.
 set -u
 
 GYT=$(cd "$(dirname "$1")" && pwd)/$(basename "$1")
@@ -53,6 +52,7 @@ snapshot() {   # $1 = dir, $2 = tool
         echo "== porcelain"; (cd "$d" && $tool status --porcelain 2>&1)
         echo "== long"; (cd "$d" && $tool status 2>&1 | sed 's/\bgit\b/gyt/g; s/HEAD detached at [0-9a-f]*/HEAD detached at X/')
         echo "== ls-files"; (cd "$d" && $tool ls-files 2>&1)
+        echo "== staged"; (cd "$d" && $tool diff --cached --name-status 2>&1)
         echo "== branch"; (cd "$d" && $tool branch --show-current 2>&1)
         echo "== commits"; (cd "$d" && $tool log --oneline 2>/dev/null | wc -l)
         echo "== tree"; (cd "$d" && find . -path ./.git -prune -o -path ./.gyt -prune -o -type f -print0 | LC_ALL=C sort -z | xargs -0 -r sha256sum)
@@ -76,7 +76,7 @@ run_both() {   # run a command line in both repos, compare exit status
 q() { printf '%q' "$1"; }
 
 for step in $(seq 1 "$STEPS"); do
-    case $((RANDOM % 22)) in
+    case $((RANDOM % 25)) in
         0|1|2) rand_path; p=$RP; fresh_content
                ok=1;  # no parent may be a file, the path may not be a directory
                pre=""; IFS='/' read -ra parts <<< "$p"
@@ -95,12 +95,19 @@ for step in $(seq 1 "$STEPS"); do
         14)    pick_file && p=$PF && run_both "rm -q --cached $(q "$p")" ;;
         15)    pick_file && p=$PF && run_both "restore --staged $(q "$p")" ;;
         16)    pick_file && p=$PF && run_both "restore $(q "$p")" ;;
-        17)    pick_file && p=$PF && [ "$p" != .gitignore ] && rand_path && n=$RP && run_both "mv $(q "$p") $(q "$n")" ;;  # .gitignore gets appended to: moving it makes similarity renames
+        17)    pick_file && p=$PF && rand_path && n=$RP && run_both "mv $(q "$p") $(q "$n")" ;;
         18)    b="br$((RANDOM % 3))"; run_both "switch -q -c $b" ;;
         19)    if ((RANDOM % 2)); then b=master; else b="br$((RANDOM % 3))"; fi; run_both "switch -q $b" ;;
         20)    case $((RANDOM % 3)) in 0) run_both "reset -q" ;; 1) run_both "reset -q --hard" ;; 2) run_both "reset -q --soft HEAD~1" ;; esac ;;
         21)    pats=('*.bin' 'x/' '!x/y/' 'c d'); pat=${pats[RANDOM % 4]}
                log+=("ignore $pat"); echo "$pat" >> "$G/.gitignore"; echo "$pat" >> "$Y/.gitignore" ;;
+        22|23) pick_file && p=$PF && { log+=("append $p"); head -c $((1 + RANDOM % 400)) /dev/urandom > "$T/tail"
+               cat "$T/tail" >> "$G/$p"; cat "$T/tail" >> "$Y/$p"; } ;;
+        24)    pick_file && p=$PF && rand_path && n=$RP && [ ! -e "$G/$n" ] && [ ! -d "$G/$(dirname "$n")" -o -d "$G/$(dirname "$n")" ] && {
+               ok=1; pre=""; IFS='/' read -ra parts <<< "$n"
+               for ((k=0; k<${#parts[@]}-1; k++)); do pre="$pre${parts[k]}"; [ -f "$G/$pre" ] && ok=0; pre="$pre/"; done
+               if [ $ok = 1 ]; then log+=("near-copy $p -> $n"); head -c $((1 + RANDOM % 300)) /dev/urandom > "$T/tail"
+                   for d in "$G" "$Y"; do mkdir -p "$d/$(dirname "$n")"; cat "$d/$p" "$T/tail" > "$d/$n"; done; fi; } ;;
     esac
     snapshot "$G" git > "$T/g.snap"
     snapshot "$Y" "$GYT" > "$T/y.snap"

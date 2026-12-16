@@ -1,5 +1,7 @@
 #include "gyt.h"
 
+#include <stdlib.h>  /* qsort */
+
 /*
  * merge: fast-forward, or a three-way merge.
  *
@@ -206,6 +208,63 @@ internal b32 merge_text(Arena *arena, Repo *r, String8 path, FileRef *b, FileRef
 }
 
 /* ------------------------------------------------------------------ */
+/* renames: a file renamed on one side and edited on the other merges at
+ * the new name. Both sides' renames are found against the base (exact and
+ * by similarity, as in diff); then the base and the other side are moved
+ * to the new names before the per-path merge. Two cases can't be lined up
+ * and are conflicts, as in git: renamed on one side and deleted on the
+ * other (rename/delete), and renamed to two different names (rename/rename). */
+
+typedef struct { String8 from, to; } RenPair;
+typedef struct { RenPair *v; u64 count; } RenList;
+
+internal int renpair_cmp(void const *x, void const *y) { return Str8Cmp(((RenPair const*)x)->from, ((RenPair const*)y)->from); }
+internal int fileref_path_cmp(void const *x, void const *y) { return Str8Cmp(((FileRef const*)x)->path, ((FileRef const*)y)->path); }
+
+internal RenList renames_from(Arena *arena, Repo *r, FileList base, FileList side) {
+    Changes ch = Changes_Compute(arena, base, side, b_true, 0);
+    Changes_Similar(arena, r, &ch, b_false, b_false);
+    RenList l = {0};
+    l.v = PushArrayNoZero(arena, RenPair, ch.count + 1);
+    for (u64 i = 0; i < ch.count; i++) if (ch.v[i].kind == Ch_Ren) l.v[l.count++] = (RenPair){ ch.v[i].a->path, ch.v[i].b->path };
+    qsort(l.v, l.count, sizeof(RenPair), renpair_cmp);
+    return l;
+}
+
+internal String8 ren_target(RenList *l, String8 from) {
+    u64 lo = 0, hi = l->count;
+    while (lo < hi) {
+        u64 mid = lo + (hi - lo) / 2;
+        i32 c = Str8Cmp(l->v[mid].from, from);
+        if (!c) return l->v[mid].to;
+        if (c < 0) lo = mid + 1; else hi = mid;
+    }
+    return Str8(0, 0);
+}
+
+/* a list with entries moved: `moves` maps old path -> new path ("" drops it) */
+typedef struct { String8 from, to; } Move;
+internal FileList list_moved(Arena *arena, FileList l, Move *moves, u64 nmoves) {
+    if (!nmoves) return l;
+    FileList out = {0};
+    out.v = PushArrayNoZero(arena, FileRef, l.count + 1);
+    for (u64 i = 0; i < l.count; i++) {
+        FileRef f = l.v[i];
+        b32 dropped = b_false;
+        for (u64 k = 0; k < nmoves; k++) {
+            if (!Str8Match(moves[k].from, f.path)) continue;
+            if (!moves[k].to.size) dropped = b_true; else f.path = moves[k].to;
+            break;
+        }
+        if (!dropped) out.v[out.count++] = f;
+    }
+    qsort(out.v, out.count, sizeof(FileRef), fileref_path_cmp);
+    return out;
+}
+
+typedef struct { String8 path; FileRef *base, *ours, *theirs; String8 report; } Forced;
+
+/* ------------------------------------------------------------------ */
 /* the command */
 
 typedef struct { String8 path; String8 text; b32 exec; } MarkerFile;
@@ -259,7 +318,9 @@ i32 Cmd_Merge(Arena *arena, String8 *args, u32 count) {
         if (!Worktree_MoveTo(r, &ws, tf, b_false, Move_Merge)) return 2;
         if (h.detached) Repo_SetHeadDetached(r, theirs); else Repo_WriteBranch(r, h.branch, theirs);
         DiffOpts opts = { .stat = b_true };
-        Diff_Render(&o, r, Changes_Compute(arena, ws.head, tf, b_true, 0), &opts);
+        Changes ch = Changes_Compute(arena, ws.head, tf, b_true, 0);
+        Changes_Similar(arena, r, &ch, b_false, b_false);
+        Diff_Render(&o, r, ch, &opts);
         Out_Flush(&o);
         return 0;
     }
@@ -273,8 +334,52 @@ i32 Cmd_Merge(Arena *arena, String8 *args, u32 count) {
     MergeLabels lb = { Str8Lit("HEAD"), has_base ? Hash_Short(arena, base_id) : Str8Lit("empty tree"), other,
                        Str8Match(style, Str8Lit("diff3")) || Str8Match(style, Str8Lit("zdiff3")) };
 
+    /* line renames up: move base and the other side to the renamed paths */
+    FileList ours_l = ws.head;
+    Forced *forced = 0;
+    u64 nforced = 0;
+    if (has_base) {
+        RenList ro = renames_from(arena, r, base, ws.head), rt = renames_from(arena, r, base, tf);
+        Move *mb = PushArrayNoZero(arena, Move, ro.count + rt.count + 1);
+        Move *mo = PushArrayNoZero(arena, Move, rt.count + 1), *mt = PushArrayNoZero(arena, Move, ro.count + 1);
+        forced = PushArrayNoZero(arena, Forced, ro.count + rt.count + 1);
+        u64 nb = 0, no = 0, nt = 0;
+        for (u64 i = 0; i < base.count; i++) {
+            String8 p = base.v[i].path, to_o = ren_target(&ro, p), to_t = ren_target(&rt, p);
+            if (!to_o.size && !to_t.size) continue;
+            FileRef *bf = &base.v[i];
+            if (to_o.size && to_t.size) {
+                if (Str8Match(to_o, to_t)) { mb[nb++] = (Move){ p, to_o }; continue; }
+                mb[nb++] = (Move){ p, Str8Lit("") };
+                String8 rep = Str8F(arena, "CONFLICT (rename/rename): %.*s renamed to %.*s in HEAD and to %.*s in %.*s.",
+                                    Str8Expand(p), Str8Expand(to_o), Str8Expand(to_t), Str8Expand(other));
+                forced[nforced++] = (Forced){ to_o, 0, FileList_Find(ws.head, to_o), 0, rep };     /* "added by us" */
+                forced[nforced++] = (Forced){ to_t, 0, 0, FileList_Find(tf, to_t), Str8(0, 0) };   /* "added by them" */
+                continue;
+            }
+            b32 by_ours = to_o.size != 0;
+            String8 to = by_ours ? to_o : to_t;
+            FileList other_side = by_ours ? tf : ws.head;
+            if (!FileList_Find(other_side, p)) {               /* deleted there */
+                mb[nb++] = (Move){ p, Str8Lit("") };
+                String8 rep = by_ours ? Str8F(arena, "CONFLICT (rename/delete): %.*s renamed to %.*s in HEAD, but deleted in %.*s.",
+                                              Str8Expand(p), Str8Expand(to), Str8Expand(other))
+                                      : Str8F(arena, "CONFLICT (rename/delete): %.*s renamed to %.*s in %.*s, but deleted in HEAD.",
+                                              Str8Expand(p), Str8Expand(to), Str8Expand(other));
+                forced[nforced++] = (Forced){ to, bf, by_ours ? FileList_Find(ws.head, to) : 0, by_ours ? 0 : FileList_Find(tf, to), rep };
+                continue;
+            }
+            if (FileList_Find(other_side, to)) continue;       /* the other side has its own file there: no lining up */
+            mb[nb++] = (Move){ p, to };
+            if (by_ours) mt[nt++] = (Move){ p, to }; else mo[no++] = (Move){ p, to };
+        }
+        base   = list_moved(arena, base, mb, nb);
+        ours_l = list_moved(arena, ws.head, mo, no);
+        tf     = list_moved(arena, tf, mt, nt);
+    }
+
     u64 n;
-    String8 *paths = FileList_UnionPaths(arena, base, ws.head, tf, &n);
+    String8 *paths = FileList_UnionPaths(arena, base, ours_l, tf, &n);
     FileList merged = {0};
     merged.v = PushArrayNoZero(arena, FileRef, n + 1);
     MergeConflict *conf = PushArrayNoZero(arena, MergeConflict, n + 1);
@@ -284,7 +389,16 @@ i32 Cmd_Merge(Arena *arena, String8 *args, u32 count) {
     String8List report = {0};
     for (u64 k = 0; k < n; k++) {
         String8 p = paths[k];
-        FileRef *b = FileList_Find(base, p), *ours = FileList_Find(ws.head, p), *th = FileList_Find(tf, p);
+        FileRef *b = FileList_Find(base, p), *ours = FileList_Find(ours_l, p), *th = FileList_Find(tf, p);
+        Forced *fc = 0;
+        for (u64 q = 0; q < nforced && !fc; q++) if (Str8Match(forced[q].path, p)) fc = &forced[q];
+        if (fc) {                                               /* a rename conflict decided above */
+            if (fc->report.size) Str8ListPush(arena, &report, fc->report);
+            if (fc->ours) merged.v[merged.count++] = *fc->ours;
+            else if (fc->theirs) left_theirs[nleft++] = fc->theirs;
+            conf[nconf++] = (MergeConflict){ p, fc->base, fc->ours, fc->theirs };
+            continue;
+        }
         if (File_SameOpt(ours, th))   { if (ours) merged.v[merged.count++] = *ours; continue; }
         if (File_SameOpt(b, ours))    { if (th)   merged.v[merged.count++] = *th;   continue; }
         if (File_SameOpt(b, th))      { if (ours) merged.v[merged.count++] = *ours; continue; }
@@ -378,7 +492,9 @@ i32 Cmd_Merge(Arena *arena, String8 *args, u32 count) {
     if (h.detached) Repo_SetHeadDetached(r, id); else Repo_WriteBranch(r, h.branch, id);
     OutF(&o, "Merge made by the 'gyt' strategy.\n");
     DiffOpts opts = { .stat = b_true };
-    Diff_Render(&o, r, Changes_Compute(arena, ws.head, merged, b_true, 0), &opts);
+    Changes ch = Changes_Compute(arena, ws.head, merged, b_true, 0);
+    Changes_Similar(arena, r, &ch, b_false, b_false);
+    Diff_Render(&o, r, ch, &opts);
     Out_Flush(&o);
     return 0;
 }

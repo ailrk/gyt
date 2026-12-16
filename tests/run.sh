@@ -233,6 +233,45 @@ gyt reset -q --hard HEAD
 [ ! -f .gyt/MERGE_HEAD ] || fail "reset ends the merge"
 ok "content merges"
 
+# --- renames by similarity: status, diff, commit summary, merges that follow them
+cd "$T" && rm -rf rn && mkdir rn && cd rn && gyt init -q
+seq 1 100 > a.txt && head -c 20000000 /dev/urandom > big.bin && mkdir d && seq 200 300 > d/n.txt
+gyt add -A && gyt commit -qm base
+gyt mv a.txt b.txt && printf 'one more\n' >> b.txt && gyt add b.txt
+mv big.bin moved.bin && printf 'X' | dd of=moved.bin bs=1 seek=100 conv=notrunc 2>/dev/null && gyt add -A
+gyt status --short | grep -q "^R  a.txt -> b.txt" || fail "status: rename with an edit"
+gyt status --short | grep -q "^R  big.bin -> moved.bin" || fail "status: big file renamed and edited (by chunks)"
+gyt diff --cached --name-status | grep -q "^R09[0-9]	a.txt	b.txt" || fail "name-status shows the similarity"
+gyt diff --cached -- a.txt b.txt | grep -q "^similarity index 9[0-9]%" || fail "patch shows the similarity"
+gyt commit -m renames | grep -q "rename a.txt => b.txt (9[0-9]%)" || fail "commit summary shows the rename"
+seq 1000 1100 > d/n.txt && gyt add -A && gyt mv d/n.txt d/m.txt
+gyt status --short | grep -q "^R " && fail "a rewritten file is not a rename"
+gyt reset -q --hard
+# merges follow renames: an edit on one side lands in the file the other side renamed
+seq 1 30 > m.txt && gyt add m.txt && gyt commit -qm m
+gyt switch -q -c side && gyt mv m.txt renamed.txt && sed -i 's/^5$/FIVE/' renamed.txt && gyt mv moved.bin side.bin && gyt commit -qam side
+gyt switch -q master && sed -i 's/^25$/TWENTYFIVE/' m.txt && printf 'Y' | dd of=moved.bin bs=1 seek=5000 conv=notrunc 2>/dev/null && gyt commit -qam edits
+gyt merge side >/dev/null || fail "merge with renames is clean"
+[ ! -e m.txt ] && grep -q FIVE renamed.txt && grep -q TWENTYFIVE renamed.txt || fail "text edit followed the rename"
+[ ! -e moved.bin ] && [ "$(dd if=side.bin bs=1 skip=5000 count=1 2>/dev/null)" = Y ] || fail "binary edit followed the rename"
+# rename/delete and rename/rename are conflicts
+seq 1 9 > r.txt && gyt add r.txt && gyt commit -qm r
+gyt switch -q -c s2 && gyt mv r.txt s2.txt && gyt commit -qm s2
+gyt switch -q master && gyt rm -q r.txt && gyt commit -qm del
+if gyt merge s2 > out.txt; then fail "rename/delete should conflict"; fi
+grep -q "CONFLICT (rename/delete): r.txt renamed to s2.txt in s2, but deleted in HEAD" out.txt || fail "rename/delete reported"
+gyt status --short | grep -q "^DU s2.txt" || fail "rename/delete status"
+gyt merge --abort && rm -f out.txt
+seq 1 9 > q.txt && gyt add q.txt && gyt commit -qm q
+gyt switch -q -c s3 && gyt mv q.txt q3.txt && gyt commit -qm s3
+gyt switch -q master && gyt mv q.txt qm.txt && gyt commit -qm qm
+if gyt merge s3 > out.txt; then fail "rename/rename should conflict"; fi
+grep -q "CONFLICT (rename/rename): q.txt renamed to qm.txt in HEAD and to q3.txt in s3" out.txt || fail "rename/rename reported"
+gyt status --short | grep -q "^AU qm.txt" && gyt status --short | grep -q "^UA q3.txt" || fail "rename/rename status"
+gyt rm -q q3.txt && gyt add qm.txt && gyt commit -qm resolved >/dev/null || fail "resolve rename/rename"
+rm -f out.txt
+ok "renames by similarity"
+
 # --- corruption is detected
 obj=$(find .gyt/objects -type f ! -path '*/pack/*' | head -n 1)
 chmod u+w "$obj"

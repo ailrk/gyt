@@ -484,7 +484,7 @@ the index, the working tree, or both.
 
 Status is three comparisons:
 
-- **staged:** HEAD tree against the index, with exact-rename detection;
+- **staged:** HEAD tree against the index, with rename detection (5.4);
 - **unstaged:** the index against the working tree (tracked files only);
 - **untracked:** working-tree files not in the index, collapsed to the
   topmost directory that contains nothing tracked (`dir/`), as git does.
@@ -558,6 +558,36 @@ The report then says:
 
 ---
 
+### 5.4 Renames
+
+A deletion and an addition are a rename when the files are similar enough,
+as in git (`diffcore-rename`):
+
+1. **Exact:** same content hash (non-empty files).
+2. **Similar:** a score from 0 to 100% = bytes the two files share / the
+   bigger size. Pairs whose sizes alone rule out 50% are skipped before
+   anything is read.
+   - Files up to 8 MB use git's measure, so scores match git's: each file
+     is cut after every newline or 64 bytes, the pieces are hashed, and
+     for each hash the smaller byte count of the two files counts as
+     shared (a CR before a LF is ignored in text).
+   - Bigger files are compared by their content-defined chunks, straight
+     from the manifests: shared chunk bytes / bigger size. Nothing is read,
+     and since an edit only changes the chunks around it, a renamed and
+     edited 20 GB file is still found. The score is close to git's but not
+     always equal (chunks are coarser than git's 64-byte pieces).
+3. **Matching:** first, files whose basename is unique among the remaining
+   deletions and additions are paired if at least 75% similar; then all
+   remaining pairs at 50% or more, best first (same basename breaks a tie),
+   each file used once. With more than 1000 x 1000 candidates only exact
+   renames are found (git's `diff.renameLimit`).
+
+Renames show in `status` (staged), `diff`, `show`/`log --stat`, commit
+summaries (`rename a.txt => b.txt (85%)`) and merge output, with git's
+similarity index (`R085`, `similarity index 85%`). The differential test
+against git now makes appends and near-copies, and compares the staged
+`--name-status` output, scores included, after every step.
+
 ## 6. Merge
 
 - **Fast-forward:** if HEAD is an ancestor of the other commit, the branch
@@ -593,7 +623,19 @@ Whether a file is text: the `merge` attribute first (`-merge` or
 the same detection as `diff` (the `diff`/`text` attributes, then a NUL
 sniff, files up to 8 MB).
 
-### 6.2 Conflicts
+### 6.2 Renames in merges
+
+Before the per-path merge, renames on each side are found against the base
+(5.4), and the base and the other side are moved to the new names. So an
+edit on one side lands in the file the other side renamed, for text (line
+merge) and binary files alike (a renamed 1 GB file and a one-byte edit to
+it merge cleanly). As in git, two cases are conflicts: renamed on one side
+and deleted on the other (`rename/delete`), and renamed to two different
+names (`rename/rename`, shown as "added by us" / "added by them"; unlike
+git there is no "both deleted" entry for the old path, since gyt's index
+has no stages to hold it).
+
+### 6.3 Conflicts
 
 A merge with conflicts commits nothing. The clean part is staged; each
 conflicted file is left in the working tree: text with conflict markers,
@@ -937,13 +979,11 @@ What is missing, roughly in order:
 
 1. **Parallel object receive** (clone runs at about 500-700 MB/s on one
    core today).
-2. **Rename detection** by similarity, for diff and merge (renames are
-   found only when the content is identical).
-3. **Compression** and a delta layer (store XOR deltas against a base), for data that
+2. **Compression** and a delta layer (store XOR deltas against a base), for data that
    deduplicates poorly.
-4. **Chunking:** a rule for long zero runs (FastCDC's weak spot, see the
+3. **Chunking:** a rule for long zero runs (FastCDC's weak spot, see the
    benchmark), and format-aware chunkers as plugins (tensor boundaries in
    model files, entries in archives).
-5. **Reflog, stash, rebase, annotated tags.**
-6. **Windows** (`os_win32.c`), `fsck`, and the CRDT
+4. **Reflog, stash, rebase, annotated tags.**
+5. **Windows** (`os_win32.c`), `fsck`, and the CRDT
    mode (syncing application state between peers, local-first style).

@@ -361,7 +361,7 @@ FileList Repo_ScanWorktree(Repo *r, ScanOpts opts);           /* stat only; cont
 
 /* HEAD tree, index and working tree, with tracked files hashed where stat
  * says they may have changed (and the index refreshed when they hadn't) */
-typedef struct { FileList head, index, work; b32 has_head; } WorkState;
+typedef struct { FileList head, index, work; b32 has_head; Repo *r; } WorkState;
 WorkState Repo_State(Repo *r, ScanOpts opts);
 
 /* ------------------------------------------------------------------ */
@@ -499,12 +499,17 @@ String8 Blob_Read(Arena *arena, Repo *r, Blob *b, u64 lo, u64 hi);
 b32     Diff_IsText(Arena *arena, Repo *r, String8 path, Blob *a, Blob *b);   /* attributes, then a NUL sniff */
 BinDiff BinDiff_Compute(Arena *arena, Repo *r, Blob *a, Blob *b);
 
-/* changes between two file lists; renames are exact (same content,
- * non-empty), like git's first rename pass */
+/* changes between two file lists. With `renames`, exact renames (same
+ * content, non-empty) are found; Changes_Similar then finds renames by
+ * similarity among what's left, as git does */
 typedef enum { Ch_Add = 'A', Ch_Mod = 'M', Ch_Del = 'D', Ch_Ren = 'R' } ChKind;
-typedef struct { ChKind kind; FileRef *a, *b; } Change;   /* a: old side, b: new side */
+#define RENAME_MAX_SCORE 60000                     /* git's scale: 100% */
+typedef struct { ChKind kind; FileRef *a, *b; u32 score; } Change;   /* a: old side, b: new side; score: renames */
 typedef struct { Change *v; u64 count; } Changes;
 Changes Changes_Compute(Arena *arena, FileList a, FileList b, b32 renames, Pathspec *ps);
+void    Changes_Similar(Arena *arena, Repo *r, Changes *ch, b32 a_work, b32 b_work);   /* renames >= 50% similar */
+u32     Rename_Percent(u32 score);                 /* git's similarity index */
+String8 Diff_RenameName(Arena *arena, String8 a, String8 b);   /* "dir/{a => b}" */
 b32     File_Same(FileRef *a, FileRef *b);                 /* content and mode */
 b32     File_SameOpt(FileRef *a, FileRef *b);              /* same, or both absent */
 String8 Change_Path(Change *c);                            /* new path, or old for deletions */
