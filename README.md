@@ -16,6 +16,7 @@ just prop            # property tests only (PROP_N=1000 for a longer run)
 just test-arm        # property tests on aarch64 under qemu (ARMv8 SHA backend)
 just bench           # benchmark; makes its own data, cleans up after
 just cdc-bench       # compare chunkers on generated datasets (in memory)
+just cdc-report      # regenerate docs/cdc-results.md
 just compdb          # compile_commands.json for clangd
 nix build            # package, runs the tests too
 ```
@@ -131,6 +132,12 @@ records which one cut each file, so they can be mixed in one repo.
 | `ultracdc` | Hamming distance of an 8-byte window to a fixed pattern, plus a jump over low-entropy runs | no |
 | `ram` | RAM, the algorithm VectorCDC vectorizes: max byte of a window at the chunk start, cut at the next byte >= it. SIMD backends: AVX2, SSE2, NEON, scalar (self-tested like the SHA ones) | SIMD |
 | `ae` | asymmetric extremum: cut a window past the running maximum (scalar baseline) | no |
+
+The full benchmark, with eight datasets modelled on game and media
+repositories, SIMD backend speeds and a chunk-size sweep, is in
+[`docs/cdc-benchmark.md`](docs/cdc-benchmark.md) (analysis) and
+[`docs/cdc-results.md`](docs/cdc-results.md) (`just cdc-report` regenerates it).
+A summary from an earlier run:
 
 `just cdc-bench`, 64 MiB per dataset, 16/64/256 KiB, Ryzen 5900X. "New
 bytes" is how much of the edited file isn't covered by the original's chunks

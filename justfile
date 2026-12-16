@@ -92,6 +92,12 @@ cdc-bench:
     {{cc}} {{warn}} -O2 {{lib}} tests/cdc_bench.c {{libs}} -o dist/cdc_bench
     ./dist/cdc_bench
 
+# regenerate docs/cdc-results.md (the analysis is docs/cdc-benchmark.md)
+cdc-report:
+    mkdir -p dist docs
+    {{cc}} {{warn}} -O2 {{lib}} tests/cdc_bench.c {{libs}} -o dist/cdc_bench
+    ./dist/cdc_bench --markdown > docs/cdc-results.md
+
 # compile_commands.json for clangd
 compdb:
     #!/bin/sh
