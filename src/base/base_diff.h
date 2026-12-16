@@ -12,9 +12,14 @@
  * Result: hunks in order; each replaces a[a_lo..a_hi) with b[b_lo..b_hi)
  * (one side may be empty). Everything between hunks is equal.
  *
- * Common prefix/suffix are stripped first. If the edit distance exceeds
- * max_d the search stops and the whole middle becomes one hunk
- * (complete = false): still a correct diff, just not minimal.
+ * Linear space. Each split searches at most max_d rounds; past that it
+ * cuts at the furthest point reached (complete = false): still a correct
+ * diff, just not always minimal.
+ *
+ * DiffSeqKeys also takes a key per element (equal elements must have equal
+ * keys, e.g. a line hash). Elements whose key never occurs on the other
+ * side are marked changed without being searched, which keeps total
+ * rewrites cheap and doesn't change the result.
  */
 
 typedef b32 DiffEqFn(void *ctx, u64 i, u64 j);
@@ -32,5 +37,7 @@ typedef struct {
 } DiffResult;
 
 DiffResult DiffSeq(Arena *arena, u64 n, u64 m, DiffEqFn *eq, void *ctx, u64 max_d);
+DiffResult DiffSeqKeys(Arena *arena, u64 const *ka, u64 const *kb, u64 n, u64 m,
+                       DiffEqFn *eq, void *ctx, u64 max_d);
 
 #endif /* BASE_DIFF_H */

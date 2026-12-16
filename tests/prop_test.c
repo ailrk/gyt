@@ -546,9 +546,11 @@ typedef struct { u8 *a, *b; } ByteSeqCtx;
 internal b32 byte_eq(void *p, u64 i, u64 j) { ByteSeqCtx *c = (ByteSeqCtx*)p; return c->a[i] == c->b[j]; }
 
 /* small alphabet so sequences share a lot */
-internal u8 *rand_seq(Rng *rng, Arena *a, u64 n) {
+/* a small alphabet makes long matches; a larger one leaves letters that
+ * only one side has (what DiffSeqKeys drops) */
+internal u8 *rand_seq(Rng *rng, Arena *a, u64 n, u64 letters) {
     u8 *v = PushArrayNoZero(a, u8, n + 1);
-    for (u64 i = 0; i < n; i++) v[i] = (u8)('a' + RngNext(rng) % 4);
+    for (u64 i = 0; i < n; i++) v[i] = (u8)('a' + RngNext(rng) % letters);
     return v;
 }
 
@@ -567,21 +569,33 @@ internal void check_script(u8 *a, u64 n, u8 *b, u64 m, DiffResult d) {
     for (; ai < n; ai++, bi++) Check(a[ai] == b[bi]);
 }
 
+internal u64 *byte_keys(Arena *arena, u8 *s, u64 n) {
+    u64 *k = PushArrayNoZero(arena, u64, n + 1);
+    for (u64 i = 0; i < n; i++) k[i] = s[i];
+    return k;
+}
+
 PROP(diff_script_is_valid) {
     u64 n = RngRange(ctx->rng, 0, ctx->size * 3), m = RngRange(ctx->rng, 0, ctx->size * 3);
-    u8 *a = rand_seq(ctx->rng, ctx->arena, n), *b = rand_seq(ctx->rng, ctx->arena, m);
+    u64 letters = RngRange(ctx->rng, 2, 12);
+    u8 *a = rand_seq(ctx->rng, ctx->arena, n, letters), *b = rand_seq(ctx->rng, ctx->arena, m, letters);
     if (RngChance(ctx->rng, 30)) { b = a; m = n; }
     ByteSeqCtx c = { a, b };
     u64 max_d = RngChance(ctx->rng, 20) ? RngRange(ctx->rng, 0, 5) : 100000;   /* also the give-up path */
     DiffResult d = DiffSeq(ctx->arena, n, m, byte_eq, &c, max_d);
     check_script(a, n, b, m, d);
     if (b == a) Check(d.count == 0);
+    /* keyed: elements unique to one side are dropped before the search */
+    u64 *ka = byte_keys(ctx->arena, a, n), *kb = byte_keys(ctx->arena, b, m);
+    DiffResult dk = DiffSeqKeys(ctx->arena, ka, kb, n, m, byte_eq, &c, max_d);
+    check_script(a, n, b, m, dk);
 }
 
 /* Myers is minimal: d == n + m - 2 * LCS (LCS by plain dynamic programming) */
 PROP(diff_is_minimal) {
     u64 n = RngRange(ctx->rng, 0, ctx->size), m = RngRange(ctx->rng, 0, ctx->size);
-    u8 *a = rand_seq(ctx->rng, ctx->arena, n), *b = rand_seq(ctx->rng, ctx->arena, m);
+    u64 letters = RngRange(ctx->rng, 2, 12);
+    u8 *a = rand_seq(ctx->rng, ctx->arena, n, letters), *b = rand_seq(ctx->rng, ctx->arena, m, letters);
     ByteSeqCtx c = { a, b };
     DiffResult d = DiffSeq(ctx->arena, n, m, byte_eq, &c, 100000);
     Check(d.complete);
@@ -594,6 +608,10 @@ PROP(diff_is_minimal) {
     u64 cost = 0;
     for (u64 k = 0; k < d.count; k++) cost += (d.v[k].a_hi - d.v[k].a_lo) + (d.v[k].b_hi - d.v[k].b_lo);
     CheckF(cost == n + m - 2 * lcs, "cost %llu, optimal %llu", (unsigned long long)cost, (unsigned long long)(n + m - 2 * lcs));
+    /* dropping unmatched elements keeps it minimal */
+    DiffResult dk = DiffSeqKeys(ctx->arena, byte_keys(ctx->arena, a, n), byte_keys(ctx->arena, b, m), n, m, byte_eq, &c, 100000);
+    Check(dk.complete);
+    CheckF(dk.d == n + m - 2 * lcs, "keyed cost %llu, optimal %llu", (unsigned long long)dk.d, (unsigned long long)(n + m - 2 * lcs));
 }
 
 /* ------------------------------------------------------------------ */

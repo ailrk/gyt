@@ -176,7 +176,10 @@ internal b32 refine(Arena *arena, Repo *r, Blob *a, Blob *b, ByteHunk region, Hu
     CDC_Params fine = CDC_MakeParams(32, 128, 1024);
     PieceSeq pa = piece_seq(scratch.arena, &fine, da), pb = piece_seq(scratch.arena, &fine, db);
     PieceEqCtx ctx = { &pa, &pb };
-    DiffResult d = DiffSeq(scratch.arena, pa.count, pb.count, piece_eq, &ctx, MAX_D_FINE);
+    u64 *ka = PushArrayNoZero(scratch.arena, u64, pa.count + 1), *kb = PushArrayNoZero(scratch.arena, u64, pb.count + 1);
+    for (u64 i = 0; i < pa.count; i++) ka[i] = pa.v[i].h;
+    for (u64 j = 0; j < pb.count; j++) kb[j] = pb.v[j].h;
+    DiffResult d = DiffSeqKeys(scratch.arena, ka, kb, pa.count, pb.count, piece_eq, &ctx, MAX_D_FINE);
     for (u64 i = 0; i < d.count; i++) {
         DiffHunk *dh = &d.v[i];
         ByteHunk h;
@@ -207,7 +210,10 @@ BinDiff BinDiff_Compute(Arena *arena, Repo *r, Blob *a, Blob *b) {
     }
 
     ChunkEqCtx ctx = { &ca, &cb };
-    DiffResult d = DiffSeq(scratch.arena, ca.count, cb.count, chunk_eq, &ctx, MAX_D_COARSE);
+    u64 *ka = PushArrayNoZero(scratch.arena, u64, ca.count + 1), *kb = PushArrayNoZero(scratch.arena, u64, cb.count + 1);
+    for (u64 i = 0; i < ca.count; i++) MemCopy(&ka[i], ca.v[i].id.b, 8);
+    for (u64 j = 0; j < cb.count; j++) MemCopy(&kb[j], cb.v[j].id.b, 8);
+    DiffResult d = DiffSeqKeys(scratch.arena, ka, kb, ca.count, cb.count, chunk_eq, &ctx, MAX_D_COARSE);
     HunkList out = {0};
     for (u64 i = 0; i < d.count; i++) {
         DiffHunk *dh = &d.v[i];
@@ -458,7 +464,7 @@ internal void out_line(Out *o, char sign, char const *color, String8 line, b32 l
 internal void text_diff(Out *o, Arena *arena, String8 ta, String8 tb, u64 *added, u64 *removed) {
     Lines la = split_lines(arena, ta), lb = split_lines(arena, tb);
     LineEqCtx ctx = { &la, &lb };
-    DiffResult d = DiffSeq(arena, la.count, lb.count, line_eq, &ctx, MAX_D_TEXT);
+    DiffResult d = DiffSeqKeys(arena, la.h, lb.h, la.count, lb.count, line_eq, &ctx, MAX_D_TEXT);
     *added = *removed = 0;
     for (u64 i = 0; i < d.count; i++) { *added += d.v[i].b_hi - d.v[i].b_lo; *removed += d.v[i].a_hi - d.v[i].a_lo; }
     if (!o) return;

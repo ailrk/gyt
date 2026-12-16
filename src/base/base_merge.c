@@ -1,7 +1,7 @@
 #include "base_merge.h"
 #include "base_diff.h"
 
-#define MERGE_MAX_D (1u << 16)    /* past this edit distance a diff is coarse but still correct */
+#define MERGE_MAX_D 4096    /* per split; past it a diff is coarser but still correct */
 
 typedef struct { String8 *v; u64 *h; u64 count; } MLines;
 
@@ -102,7 +102,7 @@ internal void refine(Arena *arena, PieceVec *out, Piece *c) {
     for (u64 k = 0; k < A.count; k++) A.h[k] = line_hash(A.v[k]);
     for (u64 k = 0; k < T.count; k++) T.h[k] = line_hash(T.v[k]);
     MEq eq = { &A, &T };
-    DiffResult d = DiffSeq(arena, A.count, T.count, mline_eq, &eq, MERGE_MAX_D);
+    DiffResult d = DiffSeqKeys(arena, A.h, T.h, A.count, T.count, mline_eq, &eq, MERGE_MAX_D);
     u64 ai = 0;
     for (u64 k = 0; k < d.count; k++) {
         pv_lines(arena, out, Piece_Same, &A, ai, d.v[k].a_lo);
@@ -150,8 +150,8 @@ Merge3Result Merge3(Arena *arena, String8 base, String8 ours, String8 theirs, Me
     MLines B = mlines(arena, base), A = mlines(arena, ours), T = mlines(arena, theirs);
     MEq ea = { &B, &A }, et = { &B, &T };
     /* hunks: a_* is the base range, b_* the side's range */
-    DiffResult da = DiffSeq(arena, B.count, A.count, mline_eq, &ea, MERGE_MAX_D);
-    DiffResult dt = DiffSeq(arena, B.count, T.count, mline_eq, &et, MERGE_MAX_D);
+    DiffResult da = DiffSeqKeys(arena, B.h, A.h, B.count, A.count, mline_eq, &ea, MERGE_MAX_D);
+    DiffResult dt = DiffSeqKeys(arena, B.h, T.h, B.count, T.count, mline_eq, &et, MERGE_MAX_D);
 
     PieceVec pieces = {0};
     u64 i = 0, j = 0, pos = 0;
@@ -208,20 +208,19 @@ Merge3Result Merge3(Arena *arena, String8 base, String8 ours, String8 theirs, Me
                 s2.v[s2.count - 2].kind == Piece_Conflict) {
                 Piece *gap = &s2.v[s2.count - 1], *prev = &s2.v[s2.count - 2];
                 if (gap->a.count <= 3 || !has_alnum(&gap->a)) {
-                    LineVec na = {0}, nt = {0};
-                    lv_cat(arena, &na, &prev->a); lv_cat(arena, &na, &gap->a); lv_cat(arena, &na, &x->a);
-                    lv_cat(arena, &nt, &prev->t); lv_cat(arena, &nt, &gap->a); lv_cat(arena, &nt, &x->t);
-                    prev->a = na; prev->t = nt;
+                    /* grow prev in place: rebuilding it per step was quadratic
+                     * on long runs of conflicts separated by single lines */
+                    LineVec g = gap->a;
+                    lv_cat(arena, &prev->a, &g); lv_cat(arena, &prev->a, &x->a);
+                    lv_cat(arena, &prev->t, &g); lv_cat(arena, &prev->t, &x->t);
                     s2.count--;                       /* drop the gap */
                     continue;
                 }
             }
             if (x->kind == Piece_Conflict && s2.count && s2.v[s2.count - 1].kind == Piece_Conflict) {
                 Piece *prev = &s2.v[s2.count - 1];      /* back to back: one conflict */
-                LineVec na = {0}, nt = {0};
-                lv_cat(arena, &na, &prev->a); lv_cat(arena, &na, &x->a);
-                lv_cat(arena, &nt, &prev->t); lv_cat(arena, &nt, &x->t);
-                prev->a = na; prev->t = nt;
+                lv_cat(arena, &prev->a, &x->a);
+                lv_cat(arena, &prev->t, &x->t);
                 continue;
             }
             *pv_push(arena, &s2, x->kind) = *x;
