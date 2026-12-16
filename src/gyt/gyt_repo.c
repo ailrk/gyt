@@ -969,7 +969,13 @@ Hash Repo_BuildTree(Repo *r, FileList files) {
             OS_DieF("internal: %.*s was not snapshotted", Str8Expand(files.v[i].path));
         }
     }
-    return build_tree(r, files, 0, files.count, 0);
+    Hash tree = build_tree(r, files, 0, files.count, 0);
+    if (files.v == r->index.v && files.count == r->index.count && !(r->index_tree_ok && HashMatch(tree, r->index_tree))) {
+        r->index_tree = tree;                     /* remembered in the index: status needn't read HEAD's tree */
+        r->index_tree_ok = b_true;
+        r->index_dirty = b_true;
+    }
+    return tree;
 }
 
 internal void flatten_into(Repo *r, Hash tree, String8 prefix, WalkList *out) {

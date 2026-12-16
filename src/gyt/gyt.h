@@ -193,6 +193,8 @@ typedef struct {
     FileList   index;      /* the staging area */
     u64        index_cap;
     b32        index_loaded, index_dirty;
+    Hash       index_tree;     /* the tree the index equals, if index_tree_ok (saved in the index header) */
+    b32        index_tree_ok;
     struct RuleCache *rules;   /* ignore/attribute files, parsed on demand */
 
     /* machine profile */

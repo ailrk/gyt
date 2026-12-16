@@ -516,6 +516,7 @@ i32 Cmd_Reset(Arena *arena, String8 *args, u32 count) {
         FileList old = r->index;
         r->index.v = PushArrayNoZero(arena, FileRef, tf.count + 1);
         r->index.count = 0;
+        r->index_tree_ok = b_false;
         for (u64 i = 0; i < tf.count; i++) {
             FileRef e = tf.v[i];
             FileRef *o = FileList_Find(old, e.path);

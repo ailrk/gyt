@@ -542,7 +542,10 @@ void Index_Load(Repo *r) {
     r->index_cap = lines + 64;
     r->index.v = PushArray(r->arena, FileRef, r->index_cap);
     r->index.count = 0;
-    if (s.size && !Str8Match(header, Str8Lit(INDEX_MAGIC))) OS_Die(Str8Lit("index file is from another version of gyt"));
+    /* "gytindex2" or "gytindex2 <tree>": the tree the entries equal (written by a commit) */
+    String8 magic = Str8Eat(&header, ' ');
+    if (s.size && !Str8Match(magic, Str8Lit(INDEX_MAGIC))) OS_Die(Str8Lit("index file is from another version of gyt"));
+    r->index_tree_ok = header.size && HashFromHex(header, &r->index_tree);
     while (s.size) {
         String8 line = Str8Eat(&s, '\n');
         FileRef *f = &r->index.v[r->index.count];
@@ -568,10 +571,12 @@ void Index_Save(Repo *r) {
     if (!r->index_dirty) return;
     Store_Durable(r);                             /* what the index names is on disk first */
     ArenaTemp scratch = ScratchGet(0, 0);
-    usize cap = 32;
+    usize cap = 32 + HASH_HEX_LEN;
     for (u64 i = 0; i < r->index.count; i++) cap += 20 + 1 + 20 + 3 + 2 * (HASH_HEX_LEN + 1) + r->index.v[i].path.size + 1;
     u8 *buf = (u8*)ArenaPushAligned(scratch.arena, cap, 1), *p = buf;
-    p = PutBytes(p, Str8Lit(INDEX_MAGIC "\n"));
+    p = PutBytes(p, Str8Lit(INDEX_MAGIC));
+    if (r->index_tree_ok) { *p++ = ' '; p = PutHashHex(p, r->index_tree); }
+    *p++ = '\n';
     for (u64 i = 0; i < r->index.count; i++) {
         FileRef *f = &r->index.v[i];
         p = PutU64(p, f->size);      *p++ = ' ';
@@ -593,6 +598,7 @@ void Index_Put(Repo *r, FileRef f) {
     f.ignored = b_false;
     u64 i = lower_bound(r->index, f.path);
     r->index_dirty = b_true;
+    r->index_tree_ok = b_false;
     if (i < r->index.count && Str8Match(r->index.v[i].path, f.path)) { r->index.v[i] = f; return; }
     if (r->index.count == r->index_cap) {
         u64 cap = r->index_cap * 2 + 64;
@@ -613,6 +619,7 @@ void Index_Remove(Repo *r, String8 path) {
     MemMove(&r->index.v[i], &r->index.v[i + 1], sizeof(FileRef) * (r->index.count - i - 1));
     r->index.count--;
     r->index_dirty = b_true;
+    r->index_tree_ok = b_false;
 }
 
 /* ------------------------------------------------------------------ */
@@ -707,8 +714,24 @@ WorkState Repo_State(Repo *r, ScanOpts opts) {
     WorkState ws = {0};
     ws.r = r;
     Head h = Repo_Head(r);
-    if (h.has_commit) { ws.head = Repo_CommitFiles(r, h.commit); ws.has_head = b_true; }
     Index_Load(r);
+    if (h.has_commit) {
+        /* right after a commit the index is HEAD's tree: no need to read it */
+        ArenaTemp t = ScratchGet(&r->arena, 1);
+        Hash tree = Repo_ReadCommit(t.arena, r, h.commit).tree;
+        ScratchRelease(t);
+        if (r->index_tree_ok && HashMatch(tree, r->index_tree)) {
+            ws.head.v = PushArrayNoZero(r->arena, FileRef, r->index.count + 1);
+            for (u64 i = 0; i < r->index.count; i++) {
+                FileRef f = r->index.v[i];
+                f.mtime_ns = 0; f.tracked = b_false; f.ignored = b_false;
+                ws.head.v[ws.head.count++] = f;
+            }
+        } else {
+            ws.head = Repo_FlattenTree(r, tree);
+        }
+        ws.has_head = b_true;
+    }
     ws.work = Repo_ScanWorktree(r, opts);
 
     /* tracked files whose stat changed: hash them, and if the content is
