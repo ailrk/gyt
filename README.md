@@ -95,7 +95,6 @@ to the machine. `gyt sysinfo` shows what it detected.
 
 - [docs/design.md](docs/design.md): how gyt works, in detail
 - [docs/cdc-benchmark.md](docs/cdc-benchmark.md): the chunking algorithms compared
-- [NOTE.md](NOTE.md): the original motivation
 
 ## Status
 

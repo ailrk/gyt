@@ -776,11 +776,11 @@ What is missing, roughly in order:
    500 MB/s on one core today).
 3. **Content merges** with conflict markers for text, and similarity-based
    rename detection.
-4. **Compression** and the delta layer from `NOTE.md`, for data that
+4. **Compression** and a delta layer (store XOR deltas against a base), for data that
    deduplicates poorly.
 5. **Chunking:** a rule for long zero runs (FastCDC's weak spot, see the
    benchmark), and format-aware chunkers as plugins (tensor boundaries in
    model files, entries in archives).
 6. **Reflog, stash, rebase, annotated tags.**
 7. **Windows** (`os_win32.c`), garbage collection and `fsck`, and the CRDT
-   mode described in `NOTE.md`.
+   mode (syncing application state between peers, local-first style).

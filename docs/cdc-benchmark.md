@@ -123,4 +123,4 @@ in many small places benefit from smaller chunks.
 2. Packfiles, so that smaller average chunk sizes stop costing an object
    file each (finding 5).
 3. Format-aware chunking as plugins (cut at tensor boundaries in model files,
-   at entries in zip/pak archives), the plugin idea from `NOTE.md`.
+   at entries in zip/pak archives), through a plugin interface.
