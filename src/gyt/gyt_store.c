@@ -163,14 +163,33 @@ void Store_Durable(Repo *r) {
 internal void sync_batch_hook(void *ctx) { Store_Durable((Repo*)ctx); }
 void Repo_SyncBatchBegin(Repo *r) { OS_SyncBatchBegin(sync_batch_hook, r); }
 
+/* A write that finds its object already stored freshens it: an old
+ * unreachable object may be about to be pruned by a gc that walked the refs
+ * before this write's caller pointed the index or a ref at it. A fresh
+ * mtime puts it in gc's grace period, and gc checks mtimes again right
+ * before deleting. Only objects older than this are touched (a syscall). */
+#define FRESHEN_AFTER_NS (3600ull * 1000000000ull)
+
+internal void freshen_loose(String8 path, u64 mtime_ns) {
+    u64 now = OS_TimeUnixNs();
+    if (mtime_ns + FRESHEN_AFTER_NS < now) OS_Touch(path);
+}
+
+internal b32 have_packed(Repo *r, Hash id) {
+    if (!Pack_Has(r, id)) return b_false;
+    Pack_Freshen(r, id, OS_TimeUnixNs() - FRESHEN_AFTER_NS);
+    return b_true;
+}
+
 /* a record whose id is known (and checked by the caller): loose, or into
  * the open pack. True if it was new. */
 internal b32 put_record(Repo *r, Hash id, ObjKind kind, String8 rec) {
     ArenaTemp scratch = ScratchGet(0, 0);
     String8 path = Store_ObjPath(scratch.arena, r, id);
     b32 fresh = b_false;
-    if (OS_StatPath(path).kind == OS_Kind_File) {
-        /* already loose */
+    OS_Stat st = OS_StatPath(path);
+    if (st.kind == OS_Kind_File) {
+        freshen_loose(path, st.mtime_ns);          /* already loose */
     } else if (r->packs.w) {
         fresh = Pack_Put(r, id, rec) == 1;
     } else {
@@ -192,11 +211,12 @@ internal b32 put_record(Repo *r, Hash id, ObjKind kind, String8 rec) {
 Hash Store_Put(Repo *r, ObjKind kind, String8 payload) {
     Hash id = obj_id(kind, payload);
     if (r->dry_store) return id;
-    if (Pack_Has(r, id)) return id;
+    if (have_packed(r, id)) return id;
     ArenaTemp scratch = ScratchGet(0, 0);
-    if (OS_StatPath(Store_ObjPath(scratch.arena, r, id)).kind != OS_Kind_File) {
-        put_record(r, id, kind, Store_EncodeRecord(scratch.arena, r, kind, payload));
-    }
+    String8 path = Store_ObjPath(scratch.arena, r, id);
+    OS_Stat st = OS_StatPath(path);
+    if (st.kind == OS_Kind_File) freshen_loose(path, st.mtime_ns);
+    else put_record(r, id, kind, Store_EncodeRecord(scratch.arena, r, kind, payload));
     ScratchRelease(scratch);
     return id;
 }
@@ -210,7 +230,7 @@ Hash Store_PutRecord(Repo *r, String8 rec) {
     String8 payload;
     if (!Store_DecodeRecord(scratch.arena, rec, &kind, &payload)) { ScratchRelease(scratch); return zero; }
     Hash id = obj_id(kind, payload);
-    if (!r->dry_store && !Pack_Has(r, id)) put_record(r, id, kind, rec);
+    if (!r->dry_store && !have_packed(r, id)) put_record(r, id, kind, rec);
     ScratchRelease(scratch);
     return id;
 }

@@ -267,10 +267,14 @@ Packs are never rewritten in place; `gc` replaces them.
   listed at the start is deleted; packs and loose objects that other
   processes write meanwhile are left alone. `.gyt/gc.pid` keeps two
   gcs from running at once (a lock left by a dead process is taken over).
-  One race remains, as in git: `--prune=now` while another command is
-  writing can delete an unreachable object that command just decided it
-  didn't need to write, because it was already stored. The default grace
-  period makes that practically impossible; automatic gc never prunes.
+- **Freshening.** A write that finds its object already stored (an `add`
+  of content that was there before, unreachable and old) touches the loose
+  file, or the pack holding it, if it is more than an hour old. gc reads
+  the mtimes again right before deleting, and keeps anything that is now
+  inside the grace period. Without this, a gc whose walk ran before the
+  `add` updated the index would delete an object the index now names. As
+  in git, a window of microseconds remains between that last check and the
+  deletion. Automatic gc never prunes.
 
 ### 3.2 Chunking
 

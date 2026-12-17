@@ -72,6 +72,7 @@ void    OS_SyncPaths(String8 *paths, u64 count, u32 threads);   /* flush each, s
 b32     OS_FileAppend(String8 path, String8 data);                /* creates it; one write (O_APPEND) */
 i32     OS_FileCreate(String8 path, u32 mode);     /* O_TRUNC; -1 on error */
 i32     OS_FileCreateExclusive(String8 path, u32 mode); /* fails if it exists (lock files); -1 on error */
+void    OS_Touch(String8 path);                 /* mtime := now */
 i32     OS_FileOpenRead(String8 path);          /* -1 on error */
 void    OS_Close(i32 fd);
 b32     OS_FileWriteAt(i32 fd, String8 data, u64 offset);   /* pwrite, safe across threads */

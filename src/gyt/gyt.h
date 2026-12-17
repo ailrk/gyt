@@ -287,6 +287,7 @@ b32       Pack_Wanted(Repo *r, u64 objects);    /* by GYT_PACK and size */
 b32       Pack_Begin(Repo *r);                  /* false if one is already open */
 String8   Pack_End(Repo *r);                    /* seal it, make it visible; its name ("pack-<hex>"), empty if nothing was written */
 b32       Pack_Has(Repo *r, Hash id);           /* sealed packs and the open one */
+void      Pack_Freshen(Repo *r, Hash id, u64 older_than_ns);   /* touch the pack holding id if older (gc's grace period) */
 i32       Pack_Put(Repo *r, Hash id, String8 record);  /* 1 written, 0 already there, -1 no open pack */
 b32       Pack_ReadRaw(Arena *arena, Repo *r, Hash id, String8 *out, u64 max); /* "gy1"+kind+payload, first `max` bytes */
 void      Pack_Reload(Repo *r);                 /* pick up packs other processes sealed */

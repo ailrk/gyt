@@ -354,14 +354,24 @@ internal void gc_full(Arena *arena, Repo *r, u64 expire, b32 quiet) {
 
     String8 sealed = repack(r, ids, n);
 
-    /* everything listed at the start is now either in the new pack or expired */
-    u64 removed_packs = 0;
+    /* everything listed at the start is now either in the new pack or
+     * expired -- unless a write freshened it since (an add found it already
+     * stored and pointed the index at it after the walk): look at the
+     * mtimes again, as git's prune does, and keep what's recent now */
+    u64 removed_packs = 0, removed_loose = 0;
+    String8 pdir = Str8PathJoin(arena, r->dir, Str8Lit("objects/pack"));
     for (u32 i = 0; i < npacks; i++) {
         if (Str8Match(packs[i].name, sealed)) continue;     /* identical contents: it is the new pack */
+        b32 was_old = packs[i].mtime_ns < expire;           /* then its unreachable objects weren't kept */
+        if (was_old && OS_StatPath(Str8F(arena, "%.*s/%.*s.pack", Str8Expand(pdir), Str8Expand(packs[i].name))).mtime_ns >= expire) continue;
         Pack_Delete(r, packs[i].name);
         removed_packs++;
     }
-    for (u64 i = 0; i < loose.count; i++) loose_delete(r, loose.v[i].id);
+    for (u64 i = 0; i < loose.count; i++) {
+        if (!HashSetHas(&keep, loose.v[i].id) && OS_StatPath(Store_ObjPath(arena, r, loose.v[i].id)).mtime_ns >= expire) continue;
+        loose_delete(r, loose.v[i].id);
+        removed_loose++;
+    }
 
     PackStats after = Pack_Stats(r);
     if (quiet) return;
@@ -370,7 +380,7 @@ internal void gc_full(Arena *arena, Repo *r, u64 expire, b32 quiet) {
     if (sealed.size) OS_EPrintF("Packed %llu objects into %.*s\n", (unsigned long long)n, Str8Expand(sealed));
     OS_EPrintF("Removed %llu pack%s and %llu loose object%s; %.*s -> %.*s\n",
                (unsigned long long)removed_packs, removed_packs == 1 ? "" : "s",
-               (unsigned long long)loose.count, loose.count == 1 ? "" : "s",
+               (unsigned long long)removed_loose, removed_loose == 1 ? "" : "s",
                Str8Expand(Fmt_Bytes(arena, before)), Str8Expand(Fmt_Bytes(arena, after.bytes)));
 }
 

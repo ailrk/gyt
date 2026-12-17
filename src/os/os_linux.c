@@ -430,6 +430,7 @@ b32 OS_FileWriteAtomic(String8 path, String8 data, u32 mode) {
 }
 
 void OS_FileDelete(String8 path) { WithCPath(p, path, unlink(p)); }
+void OS_Touch(String8 path) { WithCPath(p, path, utimensat(AT_FDCWD, p, 0, 0)); }
 void OS_Chmod(String8 path, u32 mode) { WithCPath(p, path, chmod(p, mode)); }
 void OS_MkDir(String8 path) { WithCPath(p, path, mkdir(p, 0755)); }
 

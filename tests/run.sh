@@ -656,6 +656,17 @@ echo $holder > .gyt/gc.pid
 if gyt gc -q 2>/dev/null; then kill $holder; fail "second gc should refuse"; fi
 kill $holder 2>/dev/null; rm -f .gyt/gc.pid
 gyt gc --prune=bogus 2>/dev/null && fail "bad --prune value"
+# a write that finds an old object already stored freshens it, so a gc that
+# walked the refs before the writer pointed at it doesn't prune it
+cd "$T" && mkdir fr && cd fr && gyt init -q && echo a > a && gyt add a && gyt commit -qm one
+echo orphan > o && id=$(gyt hash-object -w o)
+obj=.gyt/objects/$(echo "$id" | cut -c1-2)/$(echo "$id" | cut -c3-)
+touch -d '30 days ago' "$obj" && gyt hash-object -w o >/dev/null
+[ "$(find "$obj" -mmin -5)" ] || fail "a loose object written again is freshened"
+gyt gc -q --prune=1.hour.ago && gyt cat-file -p "$id" | grep -q orphan || fail "gc keeps a freshened object"
+touch -d '30 days ago' .gyt/objects/pack/*.pack && gyt hash-object -w o >/dev/null
+[ "$(find .gyt/objects/pack -name '*.pack' -mmin -5)" ] || fail "a pack holding an object written again is freshened"
+gyt gc -q --prune=1.hour.ago && gyt cat-file -p "$id" | grep -q orphan || fail "gc keeps an object in a freshened pack"
 ok "gc"
 
 # --- several gyt processes at once: index.lock and ref compare-and-swap

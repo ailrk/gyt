@@ -356,6 +356,19 @@ String8 Pack_End(Repo *r) {
 /* ------------------------------------------------------------------ */
 /* reading */
 
+/* an object a write found already packed: touch its pack if old, so a gc
+ * running meanwhile sees it as recent and keeps it (git freshens the same
+ * way). Racing threads may both touch it; that's harmless. */
+void Pack_Freshen(Repo *r, Hash id, u64 older_than_ns) {
+    u64 off, len;
+    PackFile *p = sealed_find(r, id, &off, &len);
+    if (!p || __atomic_load_n(&p->mtime_ns, __ATOMIC_RELAXED) >= older_than_ns) return;
+    ArenaTemp t = ScratchGet(0, 0);
+    OS_Touch(Str8F(t.arena, "%.*s/%.*s.pack", Str8Expand(pack_dir(t.arena, r)), Str8Expand(p->name)));
+    __atomic_store_n(&p->mtime_ns, OS_TimeUnixNs(), __ATOMIC_RELAXED);
+    ScratchRelease(t);
+}
+
 b32 Pack_Has(Repo *r, Hash id) {
     u64 off, len;
     if (sealed_find(r, id, &off, &len)) return b_true;
