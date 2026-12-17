@@ -418,6 +418,34 @@ OS_NameList OS_DirList(Arena *arena, String8 dir) {
     return result;
 }
 
+OS_DirEntries OS_DirListKinds(Arena *arena, String8 dir) {
+    OS_DirEntries result = {0};
+    DIR *d;
+    WithCPath(p, dir, d = opendir(p));
+    if (!d) return result;
+    u32 cap = 64;
+    result.names = PushArrayNoZero(arena, String8, cap);
+    result.kinds = PushArrayNoZero(arena, u8, cap);
+    struct dirent *e;
+    while ((e = readdir(d)) != 0) {
+        String8 name = Str8C(e->d_name);
+        if (Str8Match(name, Str8Lit(".")) || Str8Match(name, Str8Lit(".."))) continue;
+        if (result.count == cap) {
+            String8 *nn = PushArrayNoZero(arena, String8, cap * 2);
+            u8 *nk = PushArrayNoZero(arena, u8, cap * 2);
+            MemCopy(nn, result.names, sizeof(String8) * cap);
+            MemCopy(nk, result.kinds, cap);
+            result.names = nn; result.kinds = nk; cap *= 2;
+        }
+        u8 k = e->d_type == DT_REG ? OS_Kind_File : e->d_type == DT_DIR ? OS_Kind_Dir
+             : e->d_type == DT_UNKNOWN ? OS_Kind_None : OS_Kind_Other;
+        result.names[result.count] = Str8Copy(arena, name);
+        result.kinds[result.count++] = k;
+    }
+    closedir(d);
+    return result;
+}
+
 void *OS_MemReserve(usize size) {
     void *mem = mmap(0, size, PROT_READ | PROT_WRITE,
                      MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);

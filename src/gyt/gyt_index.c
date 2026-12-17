@@ -774,63 +774,66 @@ void Index_Remove(Repo *r, String8 path) {
 /* working tree scan */
 
 typedef struct ScanNode ScanNode;
-struct ScanNode { ScanNode *next; FileRef f; };
+struct ScanNode { ScanNode *next; FileRef f; FileRef *ix; };
 typedef struct { ScanNode *first, *last; u64 count; b32 warned; } ScanList;
 
-typedef struct { String8 name, key; OS_Stat st; } ScanEntry;
+typedef struct { String8 name, key; OS_Kind kind; } ScanEntry;
 
 internal int scanentry_cmp(void const *a, void const *b) {
     return Str8Cmp(((ScanEntry const*)a)->key, ((ScanEntry const*)b)->key);
 }
 
-/* Entries are visited in the order their full paths sort in (a directory
+/* The scan is two passes, like git's (whose "preload-index" stats on
+ * several threads):
+ *
+ *   1. walk: read each directory, taking every entry's kind from the
+ *      directory itself (no stat), and decide what to visit and keep;
+ *   2. stat the files kept, on all cores.
+ *
+ * A single-threaded stat of each of 20,000 files was most of a `status`.
+ * Entries are visited in the order their full paths sort in (a directory
  * sorts as "name/"), so the output is sorted with no global sort. */
 internal void scan_dir(Repo *r, String8 rel, b32 parent_ignored, ScanOpts *o, ScanList *out) {
     ArenaTemp scratch = ScratchGet(&r->arena, 1);
     String8 abs = Str8PathJoin(scratch.arena, r->root, rel);
-    OS_NameList names = OS_DirList(scratch.arena, abs);
-    ScanEntry *e = PushArrayNoZero(scratch.arena, ScanEntry, names.count + 1);
+    OS_DirEntries de = OS_DirListKinds(scratch.arena, abs);
+    ScanEntry *e = PushArrayNoZero(scratch.arena, ScanEntry, de.count + 1);
     u32 n = 0;
-    for (u32 i = 0; i < names.count; i++) {
-        String8 name = names.names[i];
+    for (u32 i = 0; i < de.count; i++) {
+        String8 name = de.names[i];
         if (Str8Match(name, Str8Lit(".gyt")) || Str8Match(name, Str8Lit(".git"))) continue;
         if (Str8FindByte(name, '\n') != STR8_NOT_FOUND) continue;
+        OS_Kind kind = (OS_Kind)de.kinds[i];
+        if (kind == OS_Kind_None) kind = OS_StatPath(Str8PathJoin(scratch.arena, abs, name)).kind;   /* the filesystem didn't say */
+        if (kind == OS_Kind_None) continue;
         e[n].name = name;
-        e[n].st   = OS_StatPath(Str8PathJoin(scratch.arena, abs, name));
-        e[n].key  = e[n].st.kind == OS_Kind_Dir ? Str8Cat2(scratch.arena, name, Str8Lit("/")) : name;
+        e[n].kind = kind;
+        e[n].key  = kind == OS_Kind_Dir ? Str8Cat2(scratch.arena, name, Str8Lit("/")) : name;
         n++;
     }
     qsort(e, n, sizeof(ScanEntry), scanentry_cmp);
 
     for (u32 i = 0; i < n; i++) {
         String8 child = Str8PathJoin(r->arena, rel, e[i].name);
-        OS_Stat st = e[i].st;
-        if (st.kind == OS_Kind_Dir) {
+        if (e[i].kind == OS_Kind_Dir) {
             b32 ign = parent_ignored || ignored_single(r, child, b_true);
             b32 tracked_inside = FileList_HasPrefix(r->index, Str8Cat2(scratch.arena, child, Str8Lit("/")));
             b32 wanted = !o->ps || Pathspec_MayMatchUnder(o->ps, child);
             if (!wanted) continue;
             if (tracked_inside || (o->untracked && (!ign || o->include_ignored))) scan_dir(r, child, ign, o, out);
-        } else if (st.kind == OS_Kind_File) {
+        } else if (e[i].kind == OS_Kind_File) {
             FileRef *ix = FileList_Find(r->index, child);
             b32 ign = !ix && (parent_ignored || ignored_single(r, child, b_false));
             if (!ix && (!o->untracked || (ign && !o->include_ignored))) continue;
             if (o->ps && !Pathspec_Match(o->ps, child)) continue;
             ScanNode *sn = PushStruct(r->arena, ScanNode);
-            sn->f.path     = child;
-            sn->f.size     = st.size;
-            sn->f.mtime_ns = st.mtime_ns;
-            sn->f.exec     = (st.mode & 0100) != 0;
-            sn->f.tracked  = ix != 0;
-            sn->f.ignored  = ign;
-            /* the index doubles as the stat cache */
-            if (ix && !r->no_stat_cache && ix->mtime_ns && ix->size == st.size && ix->mtime_ns == st.mtime_ns) {
-                sn->f.content  = ix->content;
-                sn->f.manifest = ix->manifest;
-            }
+            sn->f.path    = child;
+            sn->f.tracked = ix != 0;
+            sn->f.ignored = ign;
+            sn->ix        = ix;
             SLLQueuePush(out->first, out->last, sn);
             out->count++;
-        } else if (st.kind == OS_Kind_Other && !out->warned) {
+        } else if (!out->warned) {
             OS_EPrintF("warning: skipping '%.*s' (symlinks and special files are not tracked yet)\n", Str8Expand(child));
             out->warned = b_true;
         }
@@ -845,13 +848,65 @@ FileList FileList_Tracked(Arena *arena, FileList work) {
     return l;
 }
 
+typedef struct { Repo *r; ScanNode **v; OS_Stat *st; u64 count, next; } StatJobs;
+
+#define STAT_BATCH 64
+
+internal void stat_worker(void *p) {
+    StatJobs *j = (StatJobs*)p;
+    u8 buf[4096];
+    String8 root = j->r->root;
+    for (;;) {
+        u64 lo = __atomic_fetch_add(&j->next, STAT_BATCH, __ATOMIC_RELAXED);
+        if (lo >= j->count) break;
+        u64 hi = Min(lo + STAT_BATCH, j->count);
+        for (u64 i = lo; i < hi; i++) {
+            String8 rel = j->v[i]->f.path;
+            if (root.size + 1 + rel.size <= sizeof(buf)) {
+                MemCopy(buf, root.str, root.size);
+                buf[root.size] = '/';
+                MemCopy(buf + root.size + 1, rel.str, rel.size);
+                j->st[i] = OS_StatPath(Str8(buf, root.size + 1 + rel.size));
+            } else {
+                ArenaTemp t = ScratchGet(0, 0);
+                j->st[i] = OS_StatPath(Str8PathJoin(t.arena, root, rel));
+                ScratchRelease(t);
+            }
+        }
+    }
+}
+
 FileList Repo_ScanWorktree(Repo *r, ScanOpts opts) {
     Index_Load(r);
     ScanList sl = {0};
     scan_dir(r, Str8(0, 0), b_false, &opts, &sl);
+
+    /* pass 2: stat what was kept */
+    ArenaTemp t = ScratchGet(&r->arena, 1);
+    StatJobs j = { r, PushArrayNoZero(t.arena, ScanNode*, sl.count + 1), PushArrayNoZero(t.arena, OS_Stat, sl.count + 1), 0, 0 };
+    for (ScanNode *n = sl.first; n; n = n->next) j.v[j.count++] = n;
+    u32 threads = (u32)Clamp(1, Min((u64)r->threads, j.count / 1024), 16);   /* threads only pay off on many files */
+    if (threads > 1) OS_ParallelRun(threads, stat_worker, &j);
+    else stat_worker(&j);
+
     FileList l = {0};
     l.v = PushArrayNoZero(r->arena, FileRef, sl.count + 1);
-    for (ScanNode *n = sl.first; n; n = n->next) l.v[l.count++] = n->f;
+    for (u64 i = 0; i < j.count; i++) {
+        OS_Stat st = j.st[i];
+        if (st.kind != OS_Kind_File) continue;    /* gone, or changed kind, since it was listed */
+        FileRef f = j.v[i]->f;
+        FileRef *ix = j.v[i]->ix;
+        f.size     = st.size;
+        f.mtime_ns = st.mtime_ns;
+        f.exec     = (st.mode & 0100) != 0;
+        /* the index doubles as the stat cache */
+        if (ix && !r->no_stat_cache && ix->mtime_ns && ix->size == st.size && ix->mtime_ns == st.mtime_ns) {
+            f.content  = ix->content;
+            f.manifest = ix->manifest;
+        }
+        l.v[l.count++] = f;
+    }
+    ScratchRelease(t);
     for (u64 i = 1; i < l.count; i++) {
         if (Str8Cmp(l.v[i-1].path, l.v[i].path) > 0) { qsort(l.v, l.count, sizeof(FileRef), fileref_cmp); break; }
     }

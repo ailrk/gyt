@@ -209,8 +209,14 @@ Writing new objects costs more because each is flushed:
    durability for one flush.
 2. **The index.** Done: binary, with raw hashes and git's cache-tree
    (`ls-files` 17 -> 11 ms, a one-file commit 93 -> 56 ms on 20,000 files).
-   What remains of `status`'s gap on many small files is elsewhere, most
-   likely the working-tree scan; it needs a profile.
+   The rest of `status`'s gap was the working-tree scan: one `stat` per
+   file, all on one thread (40 ms on 20,000 files, three quarters of it in
+   the kernel). The scan now takes each entry's kind from the directory
+   listing and stats only the files, on several threads, as git's
+   preload-index does: `status` 40 -> 15 ms, `add -u` -> 28 ms.
+   `commit` (about 50 ms against git's 35) still decompresses and decodes
+   every tree of HEAD to list what changed; comparing the old and new trees
+   and skipping identical subtrees would read only the changed ones.
 3. **No deltas for text.** Delta-compressing similar chunks when packing
    would close the storage gap on large text files.
 4. **Rebase, cherry-pick and revert scan the working tree on every step.**

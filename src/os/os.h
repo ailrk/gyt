@@ -85,6 +85,10 @@ b32     OS_RmDir(String8 path);                    /* only if empty */
 /* direct children names (not paths), excluding . and .. */
 typedef struct { String8 *names; u32 count; } OS_NameList;
 OS_NameList OS_DirList(Arena *arena, String8 dir);
+/* names with their kind as the directory reports it (d_type; no stat per
+ * entry). OS_Kind_None where the filesystem doesn't say: stat those. */
+typedef struct { String8 *names; u8 *kinds; u32 count; } OS_DirEntries;
+OS_DirEntries OS_DirListKinds(Arena *arena, String8 dir);
 
 /* memory */
 void   *OS_MemReserve(usize size);

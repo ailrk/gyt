@@ -564,6 +564,15 @@ gyt status 2>&1 | grep -q "index file is corrupt" || fail "index: damage is dete
 rm .gyt/index && gyt reset -q && [ -z "$(gyt status --short)" ] || fail "index: rebuilt by reset"
 ok "binary index and cache-tree"
 
+# --- the working-tree scan stats on several threads past 1024 files
+cd "$T" && rm -rf sc && mkdir sc && cd sc && gyt init -q
+for d in 0 1 2 3 4 5 6 7 8 9; do mkdir d$d; for f in $(seq 1 300); do echo "$d $f" > d$d/f$f; done; done
+gyt add -A && gyt commit -qm many && [ -z "$(gyt status --short)" ] || fail "scan: a clean tree of 3000 files"
+echo changed > d3/f7 && rm d8/f200 && echo new > d5/new && mkdir -p d9/sub && echo n > d9/sub/x
+[ "$(gyt status --short | tr '\n' ' ')" = " M d3/f7  D d8/f200 ?? d5/new ?? d9/sub/ " ] || fail "scan: changes among 3000 files"
+ln -s d0/f1 link && gyt status 2>&1 | grep -q "skipping 'link'" || fail "scan: a symlink is reported"
+ok "parallel working-tree scan"
+
 # --- packs: an operation writing many objects puts them in one pack file
 cd "$T" && rm -rf pk && mkdir pk && cd pk && gyt init -q
 loose() { find .gyt/objects -type f ! -path '*/pack/*' | wc -l; }
