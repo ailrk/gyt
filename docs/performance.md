@@ -34,10 +34,10 @@ Five setups, each modelled on a kind of repository:
 
 The reference machine is an AMD Ryzen 9 5900X (12 cores, 24 threads, 32
 GiB) running git 2.56.1. The repositories sit on ext4 on a Samsung 980 NVMe
-that wrote 766 MB/s (synced) at the start of the run. The machine was busy
-with other work, and earlier the same day the same disk managed only 70
-MB/s, so a step that writes a gigabyte can vary a lot between runs, in both
-tools. `PERF_DIR` on a tmpfs gives a CPU-only view.
+used only for data, which wrote about 600-770 MB/s (synced) during the
+runs; every step runs at idle CPU and I/O priority while the machine is
+used for other work. A run in memory (`PERF_DIR` on a tmpfs) shows CPU cost
+alone.
 
 Git runs with its defaults. That matters in two ways:
 
@@ -53,43 +53,51 @@ Git runs with its defaults. That matters in two ways:
 
 | step (1 GiB file) | gyt | git |
 |---|---:|---:|
-| status after a 1-byte edit | 50 ms | 2.0 s |
-| stage that edit (`add`) | 137 ms | 21.2 s |
+| add it (new) | 0.84 s | 17.6 s |
+| status after a 1-byte edit | 36 ms | 2.0 s |
+| stage that edit (`add`) | 97 ms | 17.7 s |
 | repository growth from it | about 90 KiB | 1.0 GiB |
-| push it | 170 ms | 87 s |
-| pull it into a clone | 0.93 s | 37 s |
-| `fsck` | 0.62 s | 16.7 s |
-| `gc` | 57 s | ran out of memory at the 3 GB cap after 114 s |
+| push it | 39 ms | 12.6 s |
+| pull it into a clone | 0.97 s | 16.9 s |
+| `stash` | 0.81 s | 28.3 s |
+| `fsck` | 55 ms | 15.9 s |
+| clone (same machine) | 2.1 s | 5.9 s |
+| `gc` | 0.91 s | failed after 8.5 s (exit 128) |
 
 Git hashes, compresses, stores and sends the whole file again for every
-version. gyt finds the one changed chunk (see the design document, 3.2) and
-handles about 64 KiB. Clones of a single large version are close: 17.8 s
-for gyt against 24.3 s for git, with the disk as the limit for both.
+version. gyt finds the one changed chunk (design document, 3.2) and handles
+about 64 KiB of it.
 
-**Where gyt is faster on text: big merges and diffs.**
+**Where gyt is faster on text: big merges.**
 
 | step (64 MiB text file) | gyt | git |
 |---|---:|---:|
-| merge, each side edits different lines | 4.8 s | 31.2 s |
-| merge, both sides edit the same lines | 2.7 s | 27.8 s |
-| merge, edits interleaved line by line | 2.9 s | over 600 s (timeout) |
-| full diff, 1,775 scattered lines | 0.65 s | 0.61 s |
-| `gc` | 0.43 s | 58.5 s |
+| merge, each side edits different lines | 3.0 s | 31.1 s |
+| merge, both sides edit the same lines | 1.6 s | 35.4 s |
+| merge, edits interleaved line by line | 3.4 s | over 600 s (timeout) |
+| full diff, 1,775 scattered lines | 0.62 s | 0.59 s |
+| `gc` | 0.29 s | 63 s |
 
-**Where gyt is slower: many small operations.** On 20,000 files most
-commands take 2-5x git's time. In absolute terms that is still milliseconds:
-`status` takes 52 ms against 17 ms, `diff` 81 ms against 22 ms. A few gaps
-are bigger and have known causes:
+**Close to git: everyday commands on many files and a long history.**
 
-- **Flushing to disk.** `add -u` and `commit` take 0.6-0.75 s against git's
-  30-40 ms, mostly waiting for the disk to flush every new object, which
-  git doesn't do.
-- **The index format.** gyt's index was text, parsed on every command. It
-  is now binary, with a cache-tree (design.md 4.1).
-- **Local clones.** These are 2-10x slower than git's: git copies packs
-  as they are, gyt re-verifies every object.
+| step | gyt | git |
+|---|---:|---:|
+| status, 20,000 files | 19 ms | 15 ms |
+| `add -u`, 200 of 20,000 files changed | 35 ms | 29 ms |
+| commit, 20,000 files | 71 ms | 47 ms |
+| switch, 10% of 20,000 files changed | 215 ms | 187 ms |
+| clone, 20,000 files | 1.03 s | 1.03 s |
+| push, 20,000 files | 0.23 s | 2.05 s |
+| log, 1,000 commits | 10 ms | 9 ms |
+| rebase of 100 commits | 0.39 s | 0.43 s |
+| fetch of 50 commits | 40 ms | 35 ms |
+| clone, 1,000 commits | 0.35 s | 0.14 s |
+| gc, 1,000 commits | 0.14 s | 0.10 s |
 
-The list at the end covers each gap.
+**Still slower:** commands that walk a long history and look into trees
+(`log -- <path>` 63 ms against 7, `fsck` 0.57 s against 0.13, `log --stat`
+76 ms against 13) and `ls-tree -r` (39 ms against 10). The list at the end
+says why and what would fix each.
 
 ## Problems found, and what was done
 
@@ -99,19 +107,25 @@ found, with the numbers before and after the fix.
 | problem | before | after | fix |
 |---|---|---|---|
 | merging a text file that both sides rewrote | out of memory at 3 GB for 200,000 lines (it needed about 17 GB) | 51 ms, 92 MB | linear-space diff with a cost limit; lines unique to one side are set aside first, as git's xdiff does |
-| merging edits that alternate line by line | memory grew with the square of the file: 1.6 GB at 10,000 lines, about 600 GB estimated at 200,000 | 2.9 s for 1.5M lines | merging adjacent conflicts appended to a copy of the growing conflict; now it grows in place |
+| merging edits that alternate line by line | memory grew with the square of the file: 1.6 GB at 10,000 lines, about 600 GB estimated at 200,000 | 3.4 s for 1.5M lines | merging adjacent conflicts appended to a copy of the growing conflict; now it grows in place |
 | a crash in `add` on some compressible data | read past the end of a buffer (segfault) | fixed, with a property test that catches it | the second ("lazy") match search didn't stop at the end of the input |
 | text files over 8 MiB | diffed and merged as binary | text up to 512 MiB | the limit is git's `core.bigFileThreshold` |
-| `rebase` of 100 commits, `cherry-pick` of 50 | 4-16 s and 2-7 s on disk | 0.5 s and 0.3 s on a quiet disk | every step flushed 8-10 files; now one flush at the end (design document, 3.1) |
-| `fetch` of 50 commits | 1-4 s | 0.15-0.3 s | received objects go into one pack, which is two files to flush, from 16 objects up |
+| `rebase` of 100 commits, `cherry-pick` of 50 | 4-16 s and 2-7 s on disk | 0.39 s and 0.22 s | every step flushed 8-10 files; now one flush at the end (design document, 3.1) |
+| `fetch` of 50 commits | 1-4 s | 40 ms | received objects go into one pack, which is two files to flush, from 16 objects up |
 | `commit` right after copying in many files | 8.6 s | 0.29 s | `syncfs` waited for every dirty page on the filesystem; now each file gyt wrote is flushed, from several threads |
-| `switch`, `reset --hard` over an existing 1 GiB file | 34-38 s | 0.55 s | renaming over the old file made ext4 write the whole new one out before the index could be flushed; gyt now removes the old file first, like git |
+| `add -u` and `commit` of a few hundred files | 0.75 s and 0.58 s | 35 ms and 71 ms | new objects go into a pack from 16 on while objects are flushed: two flushes instead of one per object |
+| `switch`, `reset --hard` over an existing 1 GiB file | 34-38 s | about 1 s | renaming over the old file made ext4 write the whole new one out before the index could be flushed; gyt now removes the old file first, like git |
+| writing big files out (checkout, clone) | each file was mapped back and hashed again after writing | half the I/O and mapped memory | the content hash is computed from the 4 MiB windows as they are written, one `pwrite` each |
 | any command right after another | everything the previous command wrote was hashed again for 2 s; a cherry-pick re-read a 256 MiB file it hadn't touched | 7 ms | stat info is distrusted only when newer than the index file itself, as in git |
-| `log -- <path>` over 1,000 commits | 527 ms, 515 MB | 60 ms, 39 MB | compares the two trees directly, skipping identical subtrees, instead of listing every file of both commits |
-| `ls-files` | 217 ms | 16 ms | reads the index only, unless `-m`, `-d` or `-o` ask about the working tree |
-| `status`, 20,000 files | 80 ms | 52 ms | the index records the tree it equals, so status doesn't re-read HEAD's tree after a commit |
-| `switch`, 20,000 files, 200 of them changed | 85 ms | 39 ms (git 24 ms) | reads only the subtrees that differ; the index then records the new tree, and the list of carried changes reuses the state the switch just made instead of scanning again |
-| clone, 20,000 small objects | 0.91 s, a million context switches | 0.49 s | 24 transfer threads spent their time waking each other; now at most 6 |
+| `status`, 20,000 files | 80 ms | 19 ms | a binary index with a cache-tree, and the working tree is stat'ed on several threads, as git's preload-index does |
+| `log -- <path>` over 1,000 commits | 527 ms, 515 MB | 63 ms, 38 MB | compares the two trees directly, skipping identical subtrees, instead of listing every file of both commits |
+| `log --stat`, `diff --stat` across commits | 89 ms, 104 ms | 76 ms, 68 ms | the same tree comparison; small files are read once instead of twice (once to see if they are text) |
+| `ls-files` | 217 ms | 11 ms | reads the index only, unless `-m`, `-d` or `-o` ask about the working tree |
+| `switch`, 20,000 files, 2,000 of them changed | 678 ms | 215 ms | reads only the subtrees that differ, and doesn't scan again afterwards |
+| clone of a 1,000-commit history | 2.7 s | 0.35 s | the sender's object walk and the receiver's connectivity check read every tree on one thread; they now run on several (and a latent bug in the thread helper, which could free memory a worker had just allocated, was found and fixed on the way) |
+| `gc` of the same history | 1.48 s | 0.14 s | its reachability walk runs on several threads too |
+| clone, 20,000 small objects | 0.91 s, a million context switches | 0.49 s | transfer threads woke each other for every object; now at most 6, woken only when someone waits |
+| status with a 1,000-line `.gitignore` | +30 ms | +0 ms | plain names and `*.ext` patterns are compared directly instead of going through wildmatch, as git does |
 | re-reading the same trees | a rebase step read and verified the whole tree about five times | once per process | decoded trees and file lists are cached by id |
 
 The benchmark also found two compatibility bugs, both fixed: `commit -a`
@@ -122,64 +136,52 @@ rejected.
 
 ### One big binary file (1 GiB)
 
-- **Hashing and status.** Re-reading the file after a `touch` takes 59 ms:
+- **Hashing and status.** Re-reading the file after a `touch` takes 39 ms:
   SHA-256 in hardware on all cores, from page cache. Git needs 2 s. A
-  1-byte edit costs gyt 137 ms to stage and about 90 KiB of storage.
-- **Commands that write the whole file out** are `switch`, `restore` and
-  `reset --hard`. They take about 0.5 s, as git's do, when the data fits
-  in the page cache. Two of these steps took 14 s for gyt and not for git:
-  gyt flushes the index afterwards, and on ext4 that flush can wait until
-  the kernel has written the new 1 GiB file to disk. Git doesn't flush the
-  index by default (item 1 at the end).
-- **Peak memory** of about 2 GB on those steps is mostly mapped file pages,
-  not allocations: the pack being read, plus the new file mapped again to
-  check its content hash after writing (design document, 4.5). The kernel
-  can reclaim these pages at any time.
-- **`stash`** is fast because it only records manifests: 0.77 s against
-  git's 30 s.
+  1-byte edit costs gyt 97 ms to stage and about 90 KiB of storage.
+- **Commands that write the whole file out** (`switch`, `restore`,
+  `reset --hard`) take 0.6-1.3 s, about what git takes: the 1 GiB has to be
+  written either way.
+- **Peak memory** of about 1 GB on those steps is mapped file pages (the
+  pack being read), not allocations; the kernel can reclaim them at any
+  time.
+- **`stash`** only records manifests: 0.81 s against git's 28 s.
 - **`merge`, `cherry-pick`, `revert`, `rebase`** move only what changed:
-  0.02-0.1 s. One run of `merge` took 3 s, re-reading the 1 GiB file from
-  disk after the page cache had been emptied.
+  15-50 ms.
 
 ### Many files (20,000 x 4 KiB)
 
-Each command has a fixed cost of 30-50 ms that git doesn't pay:
-
-- **Parsing the index.** It is text: one line per file, with two hex hashes.
-- **The scan.** It stats every file, like git, but from one thread.
-
-Writing new objects costs more because each is flushed:
-
-- `add -u` of 200 changed files takes 0.75 s, against 41 ms for git.
-- `commit` takes 0.58 s against 30 ms, since it writes about 100 trees.
-
-`stash` and `sparse-checkout` take 2-5x git's time, `switch` about 1.5x. `gc` and
-`fsck` are as fast as git's or faster.
+Most commands are within 1-2x of git and a few milliseconds of it. The
+largest relative gaps left are `log --stat -1` (78 ms against 18: tree
+reading, see below), `ls-tree -r` (39 ms against 10) and `stash pop`
+(119 ms against 54). `add -A`, `push`, `gc` and `fsck` are 3-9x faster
+than git's.
 
 ### Long history (1,000 commits)
 
 - **On par with git:** `log`, `log --oneline`, `rev-parse HEAD~999`,
-  `status` and `reflog`.
-- **`log --stat` and `diff --stat` across many commits** take 3-5x git's
-  time, because each file version's size and line counts are computed from
-  its manifest and content.
-- **`rebase` of 100 commits** takes 1.6 s against 0.43 s for git. Each step
-  still scans the working tree and builds every tree. Peak memory is 206 MB
-  because per-step allocations aren't freed until the command ends.
-- **`clone`** takes 2.7 s against 0.26 s. Git hands over its pack as it is;
-  gyt walks the history and verifies and sends each object.
+  `status`, `reflog`, `merge`, `rebase`, `fetch`, `pull`.
+- **Clone and `gc`** now walk the history on several threads: 0.35 s and
+  0.14 s, against git's 0.14 s and 0.10 s.
+- **Commands that read many trees one after another** remain 3-9x slower:
+  `log -- <path>`, `log --stat`, `diff --stat` across the whole history,
+  `fsck` (its connectivity walk is still serial). gyt's trees are text,
+  with two 64-character hashes per entry, compressed; reading one costs a
+  decompression, a hash check and a parse, several times what git pays
+  for its binary trees.
+- **Peak memory of `rebase`** (208 MB for 100 commits) is per-step
+  allocations kept until the command ends.
 
 ### Big text file (64 MiB)
 
 - **Storage.** The file stores in 19.7 MiB, against 28.1 MiB for git,
   thanks to gyt's codec (design document, 3.1.0).
 - **Diff** is as fast as git's.
-- **Merge** is 6-10x faster than git's. The interleaved case, where git
-  gives up after 600 s, takes 2.9 s.
-- **Two diffs are about 2x git's time.** When both sides rewrite every line,
-  the merge takes 6.2 s against 2.7 s. When 10% of lines move, the diff
-  takes 4.3 s against 2.0 s. Both hit the diff's cost limit, which cuts
-  the search off, and the recursion repeats the work.
+- **Merge** is 10-20x faster than git's. The interleaved case, where git
+  gives up after 600 s, takes 3.4 s.
+- **A diff where 10% of lines move** takes 4.7 s against 2.2 s: it hits
+  the diff's cost limit, which cuts the search off, and the recursion
+  repeats the work.
 - **Memory** for a text merge is 10-25x the file size: line tables for
   three versions, plus the pieces of the result.
 - **After `gc` the repository is bigger than git's:** 200 MiB against 121
@@ -190,50 +192,39 @@ Writing new objects costs more because each is flushed:
 
 ### Remotes
 
-- **First push and clone** run at disk speed, as git's do: 17-19 s for a
-  1 GiB file. Over the daemon's TCP and HTTP transports it takes 31-33 s.
-- **Incremental work** is the point:
-  - a 1-byte edit to the 1 GiB file pushes about 90 KiB in 170 ms;
-  - git pushes 1.1 GiB in 87 s;
-  - pulling the edit takes 0.93 s against 37 s.
-- **A partial clone** (`--filter=chunks`) fetches the whole history in
-  0.5 s, without file contents. A checkout then downloads the contents of
-  the files it needs.
-- **Locks** take 60-160 ms per command, which is one round trip.
+- **First push and clone** of the 1 GiB file: 1.0 s and 2.1 s, against
+  12.9 s and 5.9 s for git. Over the daemon's TCP and HTTP transports a
+  clone takes about 2 s.
+- **Incremental work** is the point: a 1-byte edit to the 1 GiB file
+  pushes about 90 KiB in 39 ms (git: 1.1 GiB in 12.6 s), and pulling it
+  takes 0.97 s against 16.9 s.
+- **A partial clone** (`--filter=chunks`) fetches the whole history
+  without file contents; a checkout then downloads what it needs.
+- **Locks** take about 10 ms per command, one round trip.
 
 ## What is still slow, and what would fix it
 
-1. **Flushing.** Flushing every new object costs 0.3-0.7 s per small
-   commit on a slow disk. Flushing the index after writing a big file
-   can wait for that file to reach the disk (14 s for 1 GiB). `core.fsync=false` (or `GYT_FSYNC=0`) matches git's default
-   behaviour. Writing small commits' objects into a pack would keep the
-   durability for one flush.
-2. **The index.** Done: binary, with raw hashes and git's cache-tree
-   (`ls-files` 17 -> 11 ms, a one-file commit 93 -> 56 ms on 20,000 files).
-   The rest of `status`'s gap was the working-tree scan: one `stat` per
-   file, all on one thread (40 ms on 20,000 files, three quarters of it in
-   the kernel). The scan now takes each entry's kind from the directory
-   listing and stats only the files, on several threads, as git's
-   preload-index does: `status` 40 -> 15 ms, `add -u` -> 28 ms.
-   `commit` then spent three quarters of its time decompressing and
-   decoding every tree of HEAD to list what changed. It now compares the
-   old and new trees as git's diff-tree does, skipping subtrees with the
-   same id, and reads HEAD's whole file list only when it prints a status:
-   a one-file commit 50 -> 26 ms (15 ms with `-q`), against git's 35.
-   Small files are now one object each instead of two (design.md 3.2):
-   `add -A` of 20,000 files 407 -> 314 ms, a clone 870 -> 724 ms.
-3. **No deltas for text.** Delta-compressing similar chunks when packing
+1. **Text trees.** Commands that read many trees (`log -- <path>`,
+   `log --stat`, `fsck`, a first clone of a long history) pay for
+   decompressing, hashing and parsing text trees with two hex hashes per
+   entry. A binary tree encoding, or caching decoded trees between
+   commands, would close most of the gap.
+2. **`fsck`'s connectivity walk** is serial (its error handling uses one
+   global jump buffer); it could use the same parallel walk as `gc` and
+   clone, with errors collected per thread.
+3. **Flushing.** gyt flushes what it writes, which git does not by
+   default. With packs for anything over 16 objects this costs a few
+   milliseconds per command on this disk; `core.fsync=false` (or
+   `GYT_FSYNC=0`) matches git.
+4. **No deltas for text.** Delta-compressing similar chunks when packing
    would close the storage gap on large text files.
-4. **Rebase, cherry-pick and revert scan the working tree on every step.**
+5. **Rebase, cherry-pick and revert scan the working tree on every step.**
    They could scan once and then trust the index and the paths they wrote
    themselves.
-5. **Local clone re-verifies every object.** A local clone could copy
-   packs and verify them in parallel.
-6. **Checkout reads the written file back to check it.** That doubles the
-   I/O and the mapped memory for big files. The content hash could be
-   computed from the chunks as they are written.
-7. **Text merge memory** could drop by sharing line tables between the two
+6. **Text merge memory** could drop by sharing line tables between the two
    diffs against the base.
+7. **`ls-tree -r`** formats each line separately; most of its 39 ms is
+   building 20,000 small strings and hex ids.
 
 ## Reproducing
 

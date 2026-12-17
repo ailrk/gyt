@@ -248,7 +248,8 @@ Packs are never rewritten in place; `gc` replaces them.
 #### 3.1.2 gc
 
 - **`gyt gc`** walks everything reachable from refs, HEAD and the index
-  (commits, trees, manifests and nodes are read; chunks are leaves), and
+  (commits, trees, manifests and nodes are read, on several threads as in
+  7.3; chunks are leaves), and
   copies it into one new pack, verifying every object's hash on the way.
   Then the packs and loose objects that existed when it started are
   deleted. Unreachable objects younger than `gc.pruneExpire` (default
@@ -995,6 +996,14 @@ The sender builds the candidate list by walking the commits being sent:
 - commits reachable from what the receiver has are skipped;
 - trees and manifests that appear in the receiver's tips are skipped;
 - for everything else, every tree, manifest, node and chunk id is listed.
+
+The commits are walked on one thread (they are small); the trees,
+manifests and nodes under them, thousands in a long history, are read by
+several threads sharing a work stack, a seen set and the result lists under
+one lock (`WorkStack`, gyt.h). Reading an object (decompress, hash check,
+decode) happens outside the lock. The receiver's connectivity check (7.5)
+is the same walk. With one thread each side spent half a second per 1,000
+commits; a clone of that history went from 1.15 s to 0.29 s.
 
 The receiver answers by checking its own store. This step is what makes
 transfers chunk-level: a chunk the receiver already has, from any branch,

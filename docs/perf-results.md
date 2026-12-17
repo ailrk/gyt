@@ -11,129 +11,129 @@ Machine: AMD Ryzen 9 5900X 12-Core Processor, 24 threads, ext4; git 2.56.1. Big 
 
 | step | gyt | peak | git | peak | git / gyt | note |
 |---|---:|---:|---:|---:|---:|---|
-| add (new file) | 16.95 s | 1089 MB | 20.07 s | 5.8 MB | 1.2x |  |
-| commit | 27 ms | 5.3 MB | 6 ms | 6.1 MB | 0.2x |  |
+| add (new file) | 840 ms | 1035 MB | 17.61 s | 5.7 MB | 21.0x |  |
+| commit | 10 ms | 5.4 MB | 7 ms | 5.7 MB | 0.7x |  |
 | repository size | 1.0 GiB | | 1.0 GiB | | |  |
-| status, nothing changed | 4 ms | 5.1 MB | 5 ms | 5.6 MB | 1.2x |  |
-| status after touch (content re-read) | 59 ms | 1030 MB | 2.04 s | 5.4 MB | 34.6x |  |
-| status after a 1-byte edit | 50 ms | 1029 MB | 2.01 s | 5.4 MB | 40.3x |  |
-| diff --stat (worktree) | 50 ms | 1029 MB | 2.46 s | 2565 MB | 49.3x |  |
-| add the edit | 137 ms | 1051 MB | 21.16 s | 5.7 MB | 154.4x |  |
-| commit the edit | 40 ms | 5.4 MB | 8 ms | 5.6 MB | 0.2x |  |
+| status, nothing changed | 3 ms | 5.1 MB | 4 ms | 5.5 MB | 1.3x |  |
+| status after touch (content re-read) | 39 ms | 1027 MB | 2.00 s | 5.4 MB | 51.3x |  |
+| status after a 1-byte edit | 36 ms | 1025 MB | 2.02 s | 5.5 MB | 56.1x |  |
+| diff --stat (worktree) | 40 ms | 1025 MB | 2.49 s | 2564 MB | 62.3x |  |
+| add the edit | 97 ms | 1034 MB | 17.66 s | 5.9 MB | 182.1x |  |
+| commit the edit | 10 ms | 5.5 MB | 7 ms | 6.2 MB | 0.7x |  |
 | repository size after the edit | 1.0 GiB | | 2.0 GiB | | | git stores the file again |
-| diff --stat HEAD~1 HEAD | 5 ms | 7.7 MB | 4 ms | 5.5 MB | 0.8x |  |
-| diff HEAD~1 HEAD | 6 ms | 12 MB | 4 ms | 5.5 MB | 0.7x | gyt: binary change report |
-| log -p -1 | 7 ms | 12 MB | 4 ms | 5.8 MB | 0.6x |  |
-| switch to the previous commit's branch | 554 ms | 2054 MB | 484 ms | 1029 MB | 0.9x | 1024 MiB file rewritten |
-| switch back | 14.16 s | 2055 MB | 2.78 s | 1029 MB | 0.2x |  |
-| restore a deleted file | 13.75 s | 2054 MB | 459 ms | 1029 MB | 0.0x |  |
-| reset --hard HEAD~1 | 577 ms | 2057 MB | 505 ms | 1029 MB | 0.9x |  |
-| stash | 769 ms | 2074 MB | 30.08 s | 1029 MB | 39.1x |  |
-| stash pop | 529 ms | 2056 MB | 2.50 s | 1029 MB | 4.7x |  |
-| merge (each side changed different files) | 3.08 s | 38 MB | 51 ms | 22 MB | 0.0x |  |
-| cherry-pick (adds an 8 MiB file) | 105 ms | 25 MB | 94 ms | 22 MB | 0.9x |  |
-| revert HEAD | 18 ms | 9.2 MB | 59 ms | 22 MB | 3.3x |  |
-| rebase 3 small commits onto master | 96 ms | 36 MB | 358 ms | 38 MB | 3.7x |  |
-| gc | 56.69 s | 1018 MB | 114.03 s (exit 128) | 3078 MB |  |  |
-| fsck | 622 ms | 1035 MB | 16.71 s | 4046 MB | 26.9x |  |
+| diff --stat HEAD~1 HEAD | 5 ms | 6.9 MB | 4 ms | 5.5 MB | 0.8x |  |
+| diff HEAD~1 HEAD | 6 ms | 8.3 MB | 4 ms | 5.5 MB | 0.7x | gyt: binary change report |
+| log -p -1 | 7 ms | 8.5 MB | 4 ms | 5.5 MB | 0.6x |  |
+| switch to the previous commit's branch | 1.03 s | 1075 MB | 513 ms | 1029 MB | 0.5x | 1024 MiB file rewritten |
+| switch back | 1.27 s | 999 MB | 3.06 s | 1029 MB | 2.4x |  |
+| restore a deleted file | 619 ms | 915 MB | 434 ms | 1029 MB | 0.7x |  |
+| reset --hard HEAD~1 | 989 ms | 698 MB | 804 ms | 1028 MB | 0.8x |  |
+| stash | 809 ms | 1051 MB | 28.31 s | 1029 MB | 35.0x |  |
+| stash pop | 498 ms | 1003 MB | 2.49 s | 1029 MB | 5.0x |  |
+| merge (each side changed different files) | 28 ms | 52 MB | 52 ms | 22 MB | 1.9x |  |
+| cherry-pick (adds an 8 MiB file) | 24 ms | 29 MB | 92 ms | 21 MB | 3.8x |  |
+| revert HEAD | 13 ms | 9.3 MB | 60 ms | 22 MB | 4.6x |  |
+| rebase 3 small commits onto master | 46 ms | 53 MB | 146 ms | 22 MB | 3.2x |  |
+| gc | 909 ms | 1070 MB | 8.47 s (exit 128) | 2976 MB |  |  |
+| fsck | 55 ms | 1036 MB | 15.91 s | 4118 MB | 289.3x |  |
 | repository size after gc | 1.0 GiB | | 4.0 GiB | | |  |
-| clone (local, through the transport) | 30.00 s | 2077 MB | 120.16 s | 2934 MB | 4.0x |  |
+| clone (local, through the transport) | 1.92 s | 1046 MB | 14.55 s | 3092 MB | 7.6x |  |
 
 ### Many files (20000 x 4 KiB text in 100 directories)
 
 | step | gyt | peak | git | peak | git / gyt | note |
 |---|---:|---:|---:|---:|---:|---|
-| add -A | 1.74 s | 35 MB | 1.32 s | 9.1 MB | 0.8x |  |
-| commit | 290 ms | 22 MB | 50 ms | 9.0 MB | 0.2x |  |
-| repository size | 39.4 MiB | | 39.4 MiB | | | data: 78.1 MiB |
-| status, nothing changed | 52 ms | 23 MB | 17 ms | 9.0 MB | 0.3x |  |
-| status --porcelain | 51 ms | 23 MB | 17 ms | 9.2 MB | 0.3x |  |
-| status after touching every file | 710 ms | 26 MB | 283 ms | 11 MB | 0.4x |  |
-| status, 1% of files modified | 56 ms | 23 MB | 22 ms | 9.1 MB | 0.4x |  |
-| diff (1% of files) | 81 ms | 36 MB | 22 ms | 34 MB | 0.3x |  |
-| diff --stat | 82 ms | 37 MB | 18 ms | 34 MB | 0.2x |  |
-| add -u | 754 ms | 37 MB | 41 ms | 9.0 MB | 0.1x |  |
-| commit | 581 ms | 32 MB | 30 ms | 10.0 MB | 0.1x |  |
-| ls-files | 16 ms | 10 MB | 6 ms | 8.7 MB | 0.4x |  |
-| ls-tree -r HEAD | 46 ms | 18 MB | 11 ms | 6.1 MB | 0.2x |  |
-| log --stat -1 | 89 ms | 44 MB | 20 ms | 31 MB | 0.2x |  |
-| switch to a branch with 10% of files changed | 678 ms | 43 MB | 171 ms | 11 MB | 0.3x |  |
-| switch back | 584 ms | 70 MB | 150 ms | 37 MB | 0.3x |  |
-| diff --stat master ten (10% of files) | 257 ms | 64 MB | 93 ms | 33 MB | 0.4x |  |
-| mv a directory (1% of files) | 120 ms | 14 MB | 38 ms | 8.7 MB | 0.3x |  |
-| status with renames | 82 ms | 34 MB | 17 ms | 9.0 MB | 0.2x |  |
-| diff --cached --stat, 1% renamed+edited | 114 ms | 38 MB | 55 ms | 10 MB | 0.5x | similarity detection |
-| stash (1% modified) | 1.03 s | 33 MB | 197 ms | 12 MB | 0.2x |  |
-| stash pop | 467 ms | 54 MB | 74 ms | 11 MB | 0.2x |  |
-| reset --hard | 343 ms | 35 MB | 55 ms | 10 MB | 0.2x |  |
-| rm -r a directory | 202 ms | 26 MB | 25 ms | 9.1 MB | 0.1x |  |
-| sparse-checkout set one directory | 491 ms | 30 MB | 290 ms | 11 MB | 0.6x |  |
-| sparse-checkout disable | 1.42 s | 60 MB | 645 ms | 34 MB | 0.5x |  |
-| status with a 1000-line .gitignore | 82 ms | 34 MB | 16 ms | 9.1 MB | 0.2x |  |
-| gc | 1.65 s | 64 MB | 1.83 s | 51 MB | 1.1x |  |
-| fsck | 249 ms | 89 MB | 451 ms | 49 MB | 1.8x |  |
-| clone | 3.39 s | 79 MB | 1.88 s | 43 MB | 0.6x |  |
+| add -A | 281 ms | 31 MB | 1.24 s | 9.3 MB | 4.4x |  |
+| commit | 71 ms | 19 MB | 47 ms | 9.2 MB | 0.7x |  |
+| repository size | 33.7 MiB | | 39.4 MiB | | | data: 78.1 MiB |
+| status, nothing changed | 19 ms | 22 MB | 15 ms | 9.0 MB | 0.8x |  |
+| status --porcelain | 21 ms | 23 MB | 15 ms | 9.3 MB | 0.7x |  |
+| status after touching every file | 203 ms | 23 MB | 269 ms | 11 MB | 1.3x |  |
+| status, 1% of files modified | 21 ms | 22 MB | 14 ms | 9.6 MB | 0.7x |  |
+| diff (1% of files) | 35 ms | 32 MB | 20 ms | 33 MB | 0.6x |  |
+| diff --stat | 30 ms | 32 MB | 17 ms | 34 MB | 0.6x |  |
+| add -u | 35 ms | 17 MB | 29 ms | 9.0 MB | 0.8x |  |
+| commit | 73 ms | 19 MB | 31 ms | 10 MB | 0.4x |  |
+| ls-files | 7 ms | 8.1 MB | 5 ms | 8.9 MB | 0.7x |  |
+| ls-tree -r HEAD | 39 ms | 21 MB | 10 ms | 6.3 MB | 0.3x |  |
+| log --stat -1 | 78 ms | 26 MB | 18 ms | 31 MB | 0.2x |  |
+| switch to a branch with 10% of files changed | 215 ms | 31 MB | 187 ms | 11 MB | 0.9x |  |
+| switch back | 217 ms | 57 MB | 149 ms | 37 MB | 0.7x |  |
+| diff --stat master ten (10% of files) | 175 ms | 45 MB | 95 ms | 33 MB | 0.5x |  |
+| mv a directory (1% of files) | 19 ms | 14 MB | 35 ms | 8.6 MB | 1.8x |  |
+| status with renames | 48 ms | 31 MB | 15 ms | 9.1 MB | 0.3x |  |
+| diff --cached --stat, 1% renamed+edited | 90 ms | 38 MB | 54 ms | 10 MB | 0.6x | similarity detection |
+| stash (1% modified) | 111 ms | 30 MB | 112 ms | 12 MB | 1.0x |  |
+| stash pop | 119 ms | 51 MB | 54 ms | 11 MB | 0.5x |  |
+| reset --hard | 80 ms | 30 MB | 49 ms | 10 MB | 0.6x |  |
+| rm -r a directory | 50 ms | 23 MB | 24 ms | 8.9 MB | 0.5x |  |
+| sparse-checkout set one directory | 342 ms | 27 MB | 266 ms | 11 MB | 0.8x |  |
+| sparse-checkout disable | 848 ms | 56 MB | 607 ms | 34 MB | 0.7x |  |
+| status with a 1000-line .gitignore | 48 ms | 31 MB | 16 ms | 9.0 MB | 0.3x |  |
+| gc | 126 ms | 58 MB | 768 ms | 51 MB | 6.1x |  |
+| fsck | 155 ms | 72 MB | 445 ms | 48 MB | 2.9x |  |
+| clone | 1.11 s | 66 MB | 1.06 s | 43 MB | 1.0x |  |
 
 ### Long history (1000 commits, 1000 files)
 
 | step | gyt | peak | git | peak | git / gyt | note |
 |---|---:|---:|---:|---:|---:|---|
-| log | 11 ms | 29 MB | 8 ms | 6.7 MB | 0.7x |  |
-| log --oneline | 8 ms | 29 MB | 8 ms | 6.5 MB | 1.0x |  |
-| log -n 20 | 3 ms | 6.3 MB | 4 ms | 6.5 MB | 1.3x |  |
-| log -- one file | 60 ms | 39 MB | 7 ms | 8.2 MB | 0.1x |  |
-| log --stat -n 100 | 94 ms | 88 MB | 16 ms | 9.3 MB | 0.2x |  |
-| rev-parse HEAD~999 | 6 ms | 29 MB | 4 ms | 6.1 MB | 0.7x |  |
-| diff --stat first..last | 113 ms | 36 MB | 28 ms | 14 MB | 0.2x |  |
-| show HEAD~500 | 8 ms | 26 MB | 5 ms | 7.4 MB | 0.6x |  |
-| status | 6 ms | 7.1 MB | 8 ms | 6.7 MB | 1.3x |  |
-| reflog | 4 ms | 4.4 MB | 9 ms | 7.2 MB | 2.2x |  |
-| merge a branch from 500 commits back | 177 ms | 35 MB | 35 ms | 7.4 MB | 0.2x |  |
-| rebase 100 commits | 1.58 s | 206 MB | 426 ms | 9.9 MB | 0.3x |  |
-| cherry-pick 50 commits | 655 ms | 134 MB | 125 ms | 10 MB | 0.2x |  |
-| revert 10 commits | 160 ms | 50 MB | 34 ms | 9.6 MB | 0.2x |  |
-| gc | 1.48 s | 42 MB | 206 ms | 19 MB | 0.1x |  |
-| fsck | 773 ms | 61 MB | 131 ms | 21 MB | 0.2x |  |
-| clone | 2.73 s | 84 MB | 263 ms | 17 MB | 0.1x |  |
-| fetch 50 new commits | 297 ms | 45 MB | 63 ms | 7.4 MB | 0.2x |  |
-| pull (fast-forward) | 77 ms | 10 MB | 36 ms | 7.0 MB | 0.5x |  |
+| log | 10 ms | 29 MB | 9 ms | 6.6 MB | 0.9x |  |
+| log --oneline | 10 ms | 29 MB | 8 ms | 6.3 MB | 0.8x |  |
+| log -n 20 | 4 ms | 6.0 MB | 4 ms | 6.3 MB | 1.0x |  |
+| log -- one file | 63 ms | 38 MB | 7 ms | 8.3 MB | 0.1x |  |
+| log --stat -n 100 | 76 ms | 36 MB | 13 ms | 9.8 MB | 0.2x |  |
+| rev-parse HEAD~999 | 7 ms | 29 MB | 4 ms | 6.0 MB | 0.6x |  |
+| diff --stat first..last | 68 ms | 34 MB | 28 ms | 14 MB | 0.4x |  |
+| show HEAD~500 | 7 ms | 25 MB | 5 ms | 7.5 MB | 0.7x |  |
+| status | 6 ms | 6.9 MB | 9 ms | 6.8 MB | 1.5x |  |
+| reflog | 4 ms | 4.2 MB | 9 ms | 7.2 MB | 2.2x |  |
+| merge a branch from 500 commits back | 20 ms | 33 MB | 33 ms | 7.6 MB | 1.6x |  |
+| rebase 100 commits | 391 ms | 208 MB | 432 ms | 10 MB | 1.1x |  |
+| cherry-pick 50 commits | 223 ms | 133 MB | 119 ms | 10 MB | 0.5x |  |
+| revert 10 commits | 53 ms | 50 MB | 37 ms | 9.3 MB | 0.7x |  |
+| gc | 144 ms | 44 MB | 96 ms | 19 MB | 0.7x |  |
+| fsck | 570 ms | 59 MB | 133 ms | 21 MB | 0.2x |  |
+| clone | 347 ms | 46 MB | 141 ms | 16 MB | 0.4x |  |
+| fetch 50 new commits | 40 ms | 41 MB | 35 ms | 7.4 MB | 0.9x |  |
+| pull (fast-forward) | 19 ms | 10 MB | 33 ms | 6.9 MB | 1.7x |  |
 
 ### Big text file (64 MiB of source-like lines)
 
 | step | gyt | peak | git | peak | git / gyt | note |
 |---|---:|---:|---:|---:|---:|---|
-| add (compressible) | 480 ms | 152 MB | 437 ms | 69 MB | 0.9x |  |
-| commit | 41 ms | 4.8 MB | 7 ms | 5.7 MB | 0.2x |  |
+| add (compressible) | 65 ms | 148 MB | 422 ms | 69 MB | 6.5x |  |
+| commit | 10 ms | 4.9 MB | 7 ms | 5.8 MB | 0.7x |  |
 | repository size | 19.7 MiB | | 28.1 MiB | | | data: 64.0 MiB |
 | status, 1775 lines changed | 9 ms | 67 MB | 5 ms | 5.6 MB | 0.6x |  |
-| diff (1775 scattered lines) | 647 ms | 333 MB | 607 ms | 389 MB | 0.9x |  |
-| diff --stat | 622 ms | 333 MB | 619 ms | 389 MB | 1.0x |  |
-| commit -a | 432 ms | 134 MB | 430 ms | 69 MB | 1.0x |  |
-| merge, both sides edit different lines | 4.84 s | 848 MB | 31.22 s | 512 MB | 6.4x |  |
-| merge, both sides edit the same lines | 2.65 s (exit 1) | 641 MB | 27.81 s (exit 1) | 513 MB | 10.5x | conflicts expected (exit 1) |
-| merge, edits interleaved line by line | 2.93 s (exit 1) | 1586 MB | **timeout** (600 s) | 461 MB |  | adjacent edits conflict (exit 1) |
-| diff, every line changed | 787 ms | 334 MB | 623 ms | 475 MB | 0.8x |  |
-| merge, both sides rewrote every line | 6.20 s (exit 1) | 1031 MB | 2.74 s (exit 1) | 753 MB | 0.4x | conflicts expected (exit 1) |
-| diff, 10% of lines moved | 4.25 s | 381 MB | 2.03 s | 402 MB | 0.5x |  |
-| gc | 426 ms | 223 MB | 58.53 s | 1531 MB | 137.4x |  |
+| diff (1775 scattered lines) | 617 ms | 332 MB | 594 ms | 388 MB | 1.0x |  |
+| diff --stat | 614 ms | 333 MB | 612 ms | 389 MB | 1.0x |  |
+| commit -a | 78 ms | 142 MB | 431 ms | 69 MB | 5.5x |  |
+| merge, both sides edit different lines | 3.01 s | 842 MB | 31.08 s | 512 MB | 10.3x |  |
+| merge, both sides edit the same lines | 1.56 s (exit 1) | 639 MB | 35.39 s (exit 1) | 509 MB | 22.7x | conflicts expected (exit 1) |
+| merge, edits interleaved line by line | 3.41 s (exit 1) | 1569 MB | **timeout** (600 s) | 459 MB |  | adjacent edits conflict (exit 1) |
+| diff, every line changed | 847 ms | 334 MB | 653 ms | 475 MB | 0.8x |  |
+| merge, both sides rewrote every line | 1.69 s (exit 1) | 1027 MB | 2.84 s (exit 1) | 752 MB | 1.7x | conflicts expected (exit 1) |
+| diff, 10% of lines moved | 4.73 s | 381 MB | 2.16 s | 402 MB | 0.5x |  |
+| gc | 291 ms | 234 MB | 63.04 s | 1530 MB | 216.6x |  |
 | repository size after gc | 199.6 MiB | | 121.2 MiB | | |  |
 
 ### Remotes (1024 MiB binary + 20000 files, same machine)
 
 | step | gyt | peak | git | peak | git / gyt | note |
 |---|---:|---:|---:|---:|---:|---|
-| push to an empty bare repo | 19.04 s | 1050 MB | 16.00 s | 1029 MB | 0.8x |  |
-| clone | 17.82 s | 1852 MB | 24.32 s | 1028 MB | 1.4x |  |
-| push a 1-byte edit | 170 ms | 7.0 MB | 87.46 s | 977 MB | 514.5x |  |
+| push to an empty bare repo | 986 ms | 1014 MB | 12.95 s | 1025 MB | 13.1x |  |
+| clone | 2.12 s | 1034 MB | 5.93 s | 1029 MB | 2.8x |  |
+| push a 1-byte edit | 39 ms | 6.2 MB | 12.59 s | 772 MB | 322.9x |  |
 | bare repo growth from that push | 90.3 KiB | | 1.1 GiB | | |  |
-| pull it into the clone | 927 ms | 2062 MB | 36.82 s | 1085 MB | 39.7x |  |
-| fetch, nothing new | 36 ms | 5.6 MB | 11 ms | 5.5 MB | 0.3x |  |
-| clone over gyt daemon (TCP) | 30.70 s | 1833 MB | - | - |  |  |
-| clone over HTTP (gyt daemon --http) | 33.00 s | 1750 MB | - | - |  |  |
-| partial clone (--filter=chunks --no-checkout) | 522 ms | 4.7 MB | - | - |  |  |
-|   then checkout (fetches contents on demand) | 33.48 s | 1782 MB | - | - |  |  |
-| lock a file on the remote | 155 ms | 3.3 MB | - | - |  |  |
-| locks | 77 ms | 3.3 MB | - | - |  |  |
-| unlock | 62 ms | 3.3 MB | - | - |  |  |
-| push 20000 files to an empty bare repo | 1.57 s | 69 MB | 1.25 s | 37 MB | 0.8x |  |
-| clone 20000 files | 3.50 s | 68 MB | 1.73 s | 37 MB | 0.5x |  |
+| pull it into the clone | 967 ms | 660 MB | 16.93 s | 1085 MB | 17.5x |  |
+| fetch, nothing new | 9 ms | 7.4 MB | 11 ms | 5.4 MB | 1.2x |  |
+| clone over gyt daemon (TCP) | 2.25 s | 270 MB | - | - |  |  |
+| clone over HTTP (gyt daemon --http) | 1.89 s | 216 MB | - | - |  |  |
+| partial clone (--filter=chunks --no-checkout) | 46 ms | 4.8 MB | - | - |  |  |
+|   then checkout (fetches contents on demand) | 2.02 s | 867 MB | - | - |  |  |
+| lock a file on the remote | 9 ms | 2.9 MB | - | - |  |  |
+| locks | 6 ms | 3.2 MB | - | - |  |  |
+| unlock | 8 ms | 3.3 MB | - | - |  |  |
+| push 20000 files to an empty bare repo | 233 ms | 63 MB | 2.05 s | 18 MB | 8.8x |  |
+| clone 20000 files | 1.03 s | 61 MB | 1.03 s | 37 MB | 1.0x |  |

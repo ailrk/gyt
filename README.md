@@ -126,13 +126,16 @@ same commands on the same files:
 
 | task | gyt | git |
 |---|---|---|
-| status after a 1-byte edit to a 1 GiB file | 50 ms | 2.0 s |
-| stage that edit | 0.14 s, stores ~90 KiB | 21 s, stores 1 GiB |
-| push it | 0.17 s | 87 s |
-| pull it | 0.9 s | 37 s |
-| merge a 64 MiB text file, both sides edited | 4.8 s | 31 s |
-| status, 20,000 files, nothing changed | 52 ms | 17 ms |
-| log, 1,000 commits | 11 ms | 8 ms |
+| add a 1 GiB file | 0.84 s | 17.6 s |
+| status after a 1-byte edit to it | 36 ms | 2.0 s |
+| stage that edit | 0.1 s, stores ~90 KiB | 17.7 s, stores 1 GiB |
+| push it | 39 ms | 12.6 s |
+| pull it | 0.97 s | 16.9 s |
+| merge a 64 MiB text file, both sides edited | 3.0 s | 31 s |
+| status, 20,000 files, nothing changed | 19 ms | 15 ms |
+| commit, 20,000 files | 71 ms | 47 ms |
+| clone a 1,000-commit history | 0.35 s | 0.14 s |
+| log, 1,000 commits | 10 ms | 9 ms |
 
 Hashing uses SHA-256 CPU instructions when present (x86 and ARM), chunking
 runs on all cores, and the program adapts its thread count and batch sizes
