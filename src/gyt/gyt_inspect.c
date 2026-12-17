@@ -189,8 +189,11 @@ internal void print_commit(Out *o, Repo *r, Hash id, Commit *c, Decos *d, LogFmt
         }
     }
     if ((f->stat || f->name_only || f->name_status || f->patch) && c->parent_count <= 1) {
-        FileList before = c->parent_count ? Repo_CommitFiles(r, c->parents[0]) : (FileList){0};
-        FileList after  = Repo_FlattenTree(r, c->tree);
+        /* only the files that differ (identical subtrees aren't read) */
+        Hash parent_tree = {0};
+        if (c->parent_count) parent_tree = Repo_ReadCommit(arena, r, c->parents[0]).tree;
+        FileList before = {0}, after = {0};
+        Repo_TreeDiffFiles(r, parent_tree, c->tree, &before, &after);
         DiffOpts opts = { .patch = f->patch, .stat = f->stat, .name_only = f->name_only, .name_status = f->name_status };
         Changes ch = Changes_Compute(arena, before, after, b_true, 0);
         Changes_Similar(arena, r, &ch, b_false, b_false);

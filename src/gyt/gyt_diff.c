@@ -504,15 +504,29 @@ internal b32 sniff_text(Arena *arena, Repo *r, Blob *b) {
     return text;
 }
 
+/* what the attributes say: 1 text, 0 binary, -1 undecided (sniff) */
+internal i32 text_attr(Repo *r, String8 path) {
+    AttrValue dv = Attr_Get(r, path, Str8Lit("diff"));
+    if (dv.state == Attr_Unset) return 0;
+    if (dv.state == Attr_Set) return 1;
+    AttrValue tv = Attr_Get(r, path, Str8Lit("text"));
+    if (tv.state == Attr_Unset) return 0;
+    if (tv.state == Attr_Set) return 1;
+    return -1;
+}
+
 /* attributes first (diff, -diff, binary, text, -text), then a NUL sniff */
 internal b32 is_text(Arena *arena, Repo *r, String8 path, Blob *a, Blob *b) {
-    AttrValue dv = Attr_Get(r, path, Str8Lit("diff"));
-    if (dv.state == Attr_Unset) return b_false;
-    if (dv.state == Attr_Set) return b_true;
-    AttrValue tv = Attr_Get(r, path, Str8Lit("text"));
-    if (tv.state == Attr_Unset) return b_false;
-    if (tv.state == Attr_Set) return b_true;
+    i32 at = text_attr(r, path);
+    if (at >= 0) return at;
     return sniff_text(arena, r, a) && sniff_text(arena, r, b);
+}
+
+/* the sniff on bytes already read */
+internal b32 sniff_data(Repo *r, Blob *b, String8 data) {
+    if (!b->present) return b_true;
+    if (b->size > r->big_file) return b_false;
+    return Str8FindByte(Str8Prefix(data, Min(data.size, (usize)TEXT_SNIFF)), 0) == STR8_NOT_FOUND;
 }
 
 b32 Diff_IsText(Arena *arena, Repo *r, String8 path, Blob *a, Blob *b) { return is_text(arena, r, path, a, b); }
@@ -809,7 +823,15 @@ internal FileStat file_stat(Arena *arena, Repo *r, Change *c, DiffOpts *opts) {
     Blob ba = side_blob(t.arena, r, c->a, opts->a_work), bb = side_blob(t.arena, r, c->b, opts->b_work);
     fs.a_size = ba.size; fs.b_size = bb.size;
     if (c->kind == Ch_Ren && HashMatch(c->a->content, c->b->content)) { ScratchRelease(t); return fs; }
-    if (is_text(t.arena, r, Change_Path(c), &ba, &bb)) {
+    i32 at = text_attr(r, Change_Path(c));
+    if (at < 0 && ba.size <= MB(1) && bb.size <= MB(1)) {
+        /* small files: read each side once and sniff what was read (sniffing
+         * first read every small file twice). Bigger ones are sniffed first,
+         * so a binary isn't read whole for nothing. */
+        String8 da = Blob_Read(t.arena, r, &ba, 0, ba.size), db = Blob_Read(t.arena, r, &bb, 0, bb.size);
+        if (sniff_data(r, &ba, da) && sniff_data(r, &bb, db)) text_diff(0, t.arena, da, db, &fs.ins, &fs.del);
+        else fs.binary = b_true;
+    } else if (at == 1 || (at < 0 && is_text(t.arena, r, Change_Path(c), &ba, &bb))) {
         text_diff(0, t.arena, Blob_Read(t.arena, r, &ba, 0, ba.size), Blob_Read(t.arena, r, &bb, 0, bb.size), &fs.ins, &fs.del);
     } else {
         fs.binary = b_true;
@@ -992,8 +1014,10 @@ i32 Cmd_Diff(Arena *arena, String8 *args, u32 count) {
         Index_Load(r);
         b = r->index;
     } else if (nrevs == 2) {
-        a = Repo_CommitFiles(r, Repo_Resolve(r, revs[0]));
-        b = Repo_CommitFiles(r, Repo_Resolve(r, revs[1]));
+        /* only the files that differ: identical subtrees aren't read */
+        Hash ta = Repo_ReadCommit(arena, r, Repo_Resolve(r, revs[0])).tree;
+        Hash tb = Repo_ReadCommit(arena, r, Repo_Resolve(r, revs[1])).tree;
+        Repo_TreeDiffFiles(r, ta, tb, &a, &b);
     } else {
         if (r->bare) OS_Die(Str8Lit("this operation must be run in a work tree"));
         ScanOpts so = { .untracked = b_false };
