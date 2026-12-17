@@ -382,6 +382,17 @@ internal i32 finish(Arena *arena, Repo *r, b32 quiet) {
     return 0;
 }
 
+internal i32 run(Arena *arena, Repo *r, b32 quiet);
+
+/* The steps run as a sync batch (one flush at the end, not 8-10 per step).
+ * It starts only here, once the state files (where the rebase started, the
+ * todo list) and anything finished before have been flushed the normal way,
+ * so a crash during the steps can't take away what --abort needs. */
+internal i32 run_steps(Arena *arena, Repo *r, b32 quiet) {
+    Repo_SyncBatchBegin(r);                       /* (main ends it) */
+    return run(arena, r, quiet);
+}
+
 internal i32 run(Arena *arena, Repo *r, b32 quiet) {
     for (;;) {
         TodoList todo = todo_load(arena, r, "todo");
@@ -529,7 +540,6 @@ i32 Cmd_Rebase(Arena *arena, String8 *args, u32 count) {
         else OS_Die(Str8Lit("too many arguments"));
     }
     Repo *r = Repo_OpenWork(arena);
-    Repo_SyncBatchBegin(r);                       /* one flush for all the commits (main ends it) */
     b32 active = rb_active(arena, r);
 
     if (abort) {
@@ -564,7 +574,7 @@ i32 Cmd_Rebase(Arena *arena, String8 *args, u32 count) {
         reset_to_head(arena, r);
         rb_drop(arena, r, "stopped");
         rb_drop(arena, r, "edit");
-        return run(arena, r, quiet);
+        return run_steps(arena, r, quiet);
     }
     if (cont) {
         if (!active) OS_Die(Str8Lit("No rebase in progress?"));
@@ -591,7 +601,7 @@ i32 Cmd_Rebase(Arena *arena, String8 *args, u32 count) {
             if (!index_matches_head(arena, r)) amend_head(arena, r, Str8(0, 0), "edit");
         }
         Merge_Clear(r);
-        return run(arena, r, quiet);
+        return run_steps(arena, r, quiet);
     }
 
     if (active) OS_Die(Str8Lit("It seems that there is already a rebase-merge directory, and you are in the middle\n"
@@ -653,5 +663,5 @@ i32 Cmd_Rebase(Arena *arena, String8 *args, u32 count) {
     if (!Worktree_MoveTo(r, &ws, Repo_CommitFiles(r, onto), b_false, Move_Checkout)) { rb_clear(arena, r); return 1; }
     Repo_SetReflogMsg(r, Str8F(arena, "rebase (start): checkout %.*s", Str8Expand(onto_arg.size ? onto_arg : pos[0])));
     Repo_SetHeadDetached(r, onto);
-    return run(arena, r, quiet);
+    return run_steps(arena, r, quiet);
 }

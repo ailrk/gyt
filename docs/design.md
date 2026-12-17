@@ -134,12 +134,23 @@ Rules the store follows:
 - **One flush per multi-step command.** `rebase`, `cherry-pick` and
   `revert` write a commit, the index, a ref and the todo file for every
   step: 8-10 flushes each, which made a 100-commit rebase take 4-16 s on
-  a disk instead of 1 s. They run as a *sync batch*: nothing is flushed
+  a disk instead of 1 s. The steps run as a *sync batch*: nothing is flushed
   per step; the files written are remembered (each once) and flushed
   together at the end, objects first, also when the command stops on a
-  conflict or dies. A crash in the middle can lose the steps since the
-  start, which `--continue`/`--abort` then see as not done; it can't lose
-  anything from before the command.
+  conflict or dies. The batch starts only once the state files (where the
+  command started, its todo list) and anything finished before (a resolved
+  step committed by `--continue`) have been flushed the normal way.
+
+  What a crash during the steps can do: the steps since the batch began
+  may be lost, and since refs are written per step without their objects
+  being flushed first, the branch (or HEAD, in a rebase) can be left
+  naming a commit that never reached the disk. `fsck` then reports it
+  missing. What it can't do is lose the starting point: `--abort` reads it
+  from the state files, which were flushed before the first step, and
+  moves the branch back to a commit that was already on disk (the reflog
+  also has it). A crash-proof variant would update the branch only at the end, or
+  flush each step's objects before its ref (one flush per step instead of
+  one per command).
   Reflog appends and working-tree files are not flushed, as in git.
 - **Verified reads.** Every read recomputes the hash and compares it with the
   id. Corruption is detected the moment the object is used, and

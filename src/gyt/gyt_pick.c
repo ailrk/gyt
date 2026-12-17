@@ -162,7 +162,12 @@ internal ApplyResult apply_one(Arena *arena, Repo *r, SeqCmd cmd, Hash id, SeqOp
 /* ------------------------------------------------------------------ */
 /* the list */
 
+/* The commits run as a sync batch (one flush at the end, not one per
+ * commit). It starts only here, after the state files (where it started,
+ * the list) and anything finished before were flushed the normal way, so a
+ * crash during the commits can't take away what --abort needs. */
 internal i32 seq_run(Arena *arena, Repo *r, SeqOpts *o) {
+    Repo_SyncBatchBegin(r);                       /* (main ends it) */
     for (;;) {
         String8 todo = OS_FileRead(arena, sq_file(arena, r, "todo"));
         String8 line = Str8Trim(Str8Eat(&todo, '\n'));
@@ -260,7 +265,6 @@ internal i32 seq_command(Arena *arena, String8 *args, u32 count, SeqCmd cmd) {
         else Str8ListPush(arena, &revs, a);
     }
     Repo *r = Repo_OpenWork(arena);
-    Repo_SyncBatchBegin(r);                       /* one flush for all the commits (main ends it) */
     char const *name = seq_cmd_name(cmd);
     b32 active = sq_active(arena, r);
 
