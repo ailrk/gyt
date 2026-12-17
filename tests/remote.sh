@@ -14,6 +14,12 @@ export GYT_AUTHOR_NAME=T GYT_AUTHOR_EMAIL=t@x GYT_COMMITTER_NAME=T GYT_COMMITTER
 pass=0
 ok()   { pass=$((pass + 1)); printf '  ok   %s\n' "$1"; }
 fail() { printf '  FAIL %s\n' "$1"; exit 1; }
+# flip one byte of a file (always a change: writing a fixed byte is a no-op
+# when the file already has it there, 1 time in 256 on random data)
+flip() {
+    b=$(od -An -tu1 -j "$2" -N1 "$1" | tr -d ' ')
+    printf "\\$(printf %03o $(( b ^ 255 )))" | dd of="$1" bs=1 seek="$2" conv=notrunc 2>/dev/null
+}
 gyt()  { "$GYT" "$@"; }
 sum_tree() { find . -path ./.gyt -prune -o -type f -print | LC_ALL=C sort | xargs -d '\n' sha256sum; }
 cd "$T"
@@ -62,7 +68,7 @@ ok "non-fast-forward rejected, merge, push"
 cd ../alice && gyt pull -q >/dev/null
 head -c 50000000 /dev/urandom > huge.bin && gyt add huge.bin && gyt commit -qm huge && gyt push -q
 before=$(du -sb ../server.gyt/objects | cut -f1)
-printf 'X' | dd of=huge.bin bs=1 seek=25000000 conv=notrunc 2>/dev/null
+flip huge.bin 25000000
 gyt commit -qam "edit huge" && gyt push 2>"$T/push.out"
 grew=$(( $(du -sb ../server.gyt/objects | cut -f1) - before ))
 [ "$grew" -lt 2000000 ] || fail "a 1-byte edit to a 50 MB file grew the server by $grew bytes"
@@ -132,7 +138,7 @@ cd "$T/bob" && gyt remote add web "$H/server.gyt" && gyt pull -q web master >/de
 [ -f http.txt ] || fail "http pull brought the file"
 # a 1-byte edit to a big file sends little over HTTP too
 cd "$T/hc" && head -c 8000000 /dev/urandom > big2.bin && gyt add big2.bin && gyt commit -qm big2 && gyt push -q origin master
-printf 'X' | dd of=big2.bin bs=1 seek=4000000 conv=notrunc 2>/dev/null && gyt commit -qam edit
+flip big2.bin 4000000 && gyt commit -qam edit
 before=$(du -sb ../server.gyt/objects | cut -f1)
 gyt push -q origin master
 grew=$(( $(du -sb ../server.gyt/objects | cut -f1) - before ))

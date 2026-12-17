@@ -158,6 +158,7 @@ typedef struct {
 } FileRef;
 
 typedef struct { FileRef *v; u64 count; } FileList;   /* sorted by path */
+typedef struct { String8 prefix; Hash id; } IndexDir; /* cache-tree: "dir/" and its tree (zero: changed) */
 struct TreeCacheNode { TreeCacheNode *next; Hash id; Tree tree; FileList flat; b32 has_flat; };
 
 typedef struct {
@@ -195,6 +196,8 @@ typedef struct {
     b32        index_loaded, index_dirty;
     Hash       index_tree;     /* the tree the index equals, if index_tree_ok (saved in the index header) */
     b32        index_tree_ok;
+    IndexDir  *index_dirs;     /* the same per directory, sorted by prefix (git's cache-tree) */
+    u64        index_dir_count, index_dir_cap;
     struct RuleCache *rules;   /* ignore/attribute files, parsed on demand */
 
     /* machine profile */
@@ -412,6 +415,9 @@ Chunker  Repo_ChunkerFor(Repo *r, String8 path);             /* default or gyt-c
 
 void     Index_Load(Repo *r);
 void     Index_Save(Repo *r);                                  /* if dirty */
+void     Index_ForgetTrees(Repo *r);                          /* the entries were replaced wholesale */
+b32      Index_DirTree(Repo *r, String8 prefix, Hash *out);   /* cached tree of "dir/", if unchanged */
+u64      Index_DirsUnder(Repo *r, String8 prefix, IndexDir **first);   /* cached dirs under it, itself included */
 void     Index_Put(Repo *r, FileRef f);                        /* add or replace */
 void     Index_Remove(Repo *r, String8 path);
 b32      FileList_HasPrefix(FileList l, String8 dir_slash);    /* any path starting with "dir/" */

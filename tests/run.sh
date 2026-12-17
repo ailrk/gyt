@@ -13,6 +13,12 @@ ok()   { pass=$((pass + 1)); printf '  ok   %s\n' "$1"; }
 fail() { printf '  FAIL %s\n' "$1"; exit 1; }
 gyt()  { "$GYT" "$@"; }
 expect_fail() { if "$GYT" "$@" >/dev/null 2>&1; then fail "expected failure: gyt $*"; fi; }
+# flip one byte of a file (always a change: writing a fixed byte is a no-op
+# when the file already has it there, 1 time in 256 on random data)
+flip() {
+    b=$(od -An -tu1 -j "$2" -N1 "$1" | tr -d ' ')
+    printf "\\$(printf %03o $(( b ^ 255 )))" | dd of="$1" bs=1 seek="$2" conv=notrunc 2>/dev/null
+}
 sum_tree() { find . -path ./.gyt -prune -o -type f -print | LC_ALL=C sort | xargs -d '\n' sha256sum; }
 
 cd "$T"
@@ -238,7 +244,7 @@ cd "$T" && rm -rf rn && mkdir rn && cd rn && gyt init -q
 seq 1 100 > a.txt && head -c 20000000 /dev/urandom > big.bin && mkdir d && seq 200 300 > d/n.txt
 gyt add -A && gyt commit -qm base
 gyt mv a.txt b.txt && printf 'one more\n' >> b.txt && gyt add b.txt
-mv big.bin moved.bin && printf 'X' | dd of=moved.bin bs=1 seek=100 conv=notrunc 2>/dev/null && gyt add -A
+mv big.bin moved.bin && flip moved.bin 100 && gyt add -A
 gyt status --short | grep -q "^R  a.txt -> b.txt" || fail "status: rename with an edit"
 gyt status --short | grep -q "^R  big.bin -> moved.bin" || fail "status: big file renamed and edited (by chunks)"
 gyt diff --cached --name-status | grep -q "^R09[0-9]	a.txt	b.txt" || fail "name-status shows the similarity"
@@ -469,7 +475,7 @@ c2=$(gyt cat-file -p "$m2" | awk 'NR > 5 { print $1; exit }')
 sum=$(sum_tree); rm text.txt noise.bin && gyt restore . && [ "$(sum_tree)" = "$sum" ] || fail "compressed objects read back"
 echo more >> text.txt && GYT_COMPRESS=0 gyt commit -qam raw
 [ -z "$(gyt status --short)" ] && gyt show --stat HEAD | grep -q "text.txt" || fail "GYT_COMPRESS=0 mixes with compressed objects"
-chmod u+w "$f" && printf 'X' | dd of="$f" bs=1 seek=20 conv=notrunc 2>/dev/null
+chmod u+w "$f" && flip "$f" 20
 if gyt cat-file -p "$c" >/dev/null 2>&1; then fail "a damaged compressed object is caught"; fi
 ok "compression"
 
@@ -480,9 +486,9 @@ GYT_PACK=always gyt add -A && gyt commit -qm one && echo x >> t.txt && gyt commi
 gyt fsck 2>&1 | grep -q "no problems" || fail "fsck: a whole repository"
 gyt fsck --deep -q || fail "fsck --deep"
 copy() { rm -rf ../fkc && mkdir ../fkc && cp -a .gyt ../fkc/ && chmod -R u+w ../fkc/.gyt && cd ../fkc; }
-copy; f=$(find .gyt/objects -type f ! -path '*/pack/*' | head -1); printf X | dd of="$f" bs=1 seek=10 conv=notrunc 2>/dev/null
+copy; f=$(find .gyt/objects -type f ! -path '*/pack/*' | head -1); flip "$f" 10
 gyt fsck -q > out.txt && fail "fsck: corrupt loose object exits 1"; grep -Eq "corrupt \(hash mismatch\)|is malformed" out.txt || fail "fsck: corrupt loose object"
-cd ../fk; copy; p=$(ls .gyt/objects/pack/*.pack); printf X | dd of="$p" bs=1 seek=1500000 conv=notrunc 2>/dev/null
+cd ../fk; copy; p=$(ls .gyt/objects/pack/*.pack); flip "$p" 1500000
 gyt fsck -q > out.txt && fail "fsck: corrupt pack exits 1"; grep -Eq "entry [0-9]*: object .* is (corrupt|malformed)" out.txt || fail "fsck: corrupt pack entry"
 cd ../fk; copy; tree=$(gyt cat-file -p HEAD | sed -n 's/^tree //p'); rm -f ".gyt/objects/$(echo "$tree" | cut -c1-2)/$(echo "$tree" | cut -c3-)"
 gyt fsck -q | grep -q "^missing tree $tree" || fail "fsck: missing object"
@@ -534,6 +540,30 @@ ok "diff"
 gyt chunk "$T/repo/big.bin" | grep -q chunks || fail "chunk"
 ok "chunk tool"
 
+# --- the index: binary, checksummed; commits reuse the trees of unchanged directories
+cd "$T" && rm -rf ix && mkdir ix && cd ix && gyt init -q
+mkdir -p a/b/c a/d e && for f in a/1 a/b/2 a/b/c/3 a/d/4 e/5 top; do echo "$f" > $f; done
+gyt add -A && gyt commit -qm one
+head -c 9 .gyt/index | grep -q '^gytindex3' || fail "index: binary format"
+treeof() { gyt cat-file -p "$1" | sed -n 's/^tree //p'; }
+fulltree() {                                   # the same commit built with no cached trees
+    t1=$(treeof HEAD); rm .gyt/index && gyt reset -q && gyt commit -q --allow-empty -m ref && t2=$(treeof HEAD)
+    gyt reset -q --soft HEAD~1; [ "$t1" = "$t2" ]
+}
+echo x >> a/b/c/3 && gyt commit -qam deep && fulltree || fail "cache-tree: a deep edit"
+echo new > a/d/new && gyt add a/d/new && gyt commit -qm add && fulltree || fail "cache-tree: an added file"
+gyt rm -q a/b/2 && gyt commit -qm rm && fulltree || fail "cache-tree: a removed file"
+gyt mv a/d f && gyt commit -qm mv && fulltree || fail "cache-tree: a moved directory"
+gyt rm -q top && mkdir top && echo t > top/t && gyt add top && gyt commit -qm type && fulltree || fail "cache-tree: a file became a directory"
+gyt rm -rq a/b && gyt commit -qm rmdir && fulltree || fail "cache-tree: a removed directory"
+gyt checkout -q HEAD~3 -- a && gyt commit -qm restore && fulltree || fail "cache-tree: checkout of a path"
+gyt switch -q -c other HEAD~2 && echo y >> e/5 && gyt commit -qam other && fulltree || fail "cache-tree: after switch"
+gyt fsck -q || fail "cache-tree: fsck"
+flip .gyt/index 70
+gyt status 2>&1 | grep -q "index file is corrupt" || fail "index: damage is detected"
+rm .gyt/index && gyt reset -q && [ -z "$(gyt status --short)" ] || fail "index: rebuilt by reset"
+ok "binary index and cache-tree"
+
 # --- packs: an operation writing many objects puts them in one pack file
 cd "$T" && rm -rf pk && mkdir pk && cd pk && gyt init -q
 loose() { find .gyt/objects -type f ! -path '*/pack/*' | wc -l; }
@@ -564,7 +594,7 @@ GYT_PACK=always sh -c 'printf z > n3 && "$0" add n3' "$GYT"
 # flip a byte in the middle of the pack: reads notice
 pack=$(ls -S .gyt/objects/pack/*.pack | head -n 1)
 chmod u+w "$pack"
-printf 'X' | dd of="$pack" bs=1 seek=$(( $(wc -c < "$pack") / 2 )) conv=notrunc 2>/dev/null
+flip "$pack" $(( $(wc -c < "$pack") / 2 ))
 rm big.bin
 if gyt restore big.bin 2>/dev/null; then fail "corrupt pack went unnoticed"; fi
 ok "packs"

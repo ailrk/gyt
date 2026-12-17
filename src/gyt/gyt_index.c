@@ -15,7 +15,6 @@
  *   index       the staging area; also the stat cache (size + mtime)
  */
 
-#define INDEX_MAGIC "gytindex2"
 
 /* ------------------------------------------------------------------ */
 /* paths */
@@ -527,24 +526,54 @@ b32 FileList_HasPrefix(FileList l, String8 dir_slash) {
 
 internal String8 index_path(Arena *arena, Repo *r) { return Str8PathJoin(arena, r->dir, Str8Lit("index")); }
 
-void Index_Load(Repo *r) {
-    if (r->index_loaded) return;
-    r->index_loaded = b_true;
-    String8 path = index_path(r->arena, r);
-    /* racy entries, as in git: a file changed in the same timestamp tick
-     * as the index was written can't be told apart by its stat info, so
-     * stat info at or after the index file's own mtime isn't trusted */
-    u64 index_mtime = OS_StatPath(path).mtime_ns;
-    String8 s = OS_FileRead(r->arena, path);
+/*
+ * The index file, "gytindex3" (binary, little-endian):
+ *
+ *   header   "gytindex3\0\0\0" | u32 flags (1: root tree valid) | u32 entries
+ *            | u32 dirs | u32 path bytes | root tree (32)
+ *   entries  96 bytes each, sorted by path: u64 size | u64 mtime_ns
+ *            | u32 flags (1: exec) | u32 path offset | u32 path length | u32 0
+ *            | manifest (32) | content (32)
+ *   dirs     40 bytes each, sorted: u32 path offset | u32 path length | tree (32)
+ *   paths    the strings, back to back
+ *   trailer  SHA-256 of everything before it
+ *
+ * Loading is a checksum and a pass over fixed-size records: no parsing.
+ * "dirs" is git's cache-tree: the tree id of each directory whose entries
+ * haven't changed since the index was last turned into a tree (a "dir/"
+ * prefix with every path under it). Changing an entry forgets its
+ * directories and the root; a commit then re-hashes only those. The old
+ * text format ("gytindex2") is still read; the next write upgrades it.
+ */
+#define INDEX_MAGIC3   "gytindex3\0\0\0"
+#define INDEX_HDR      (12 + 4 * 4 + 32)
+#define INDEX_ENT      96
+#define INDEX_DIR      40
+
+internal u32 get32(u8 const *p) { return (u32)p[0] | (u32)p[1] << 8 | (u32)p[2] << 16 | (u32)p[3] << 24; }
+internal u64 get64(u8 const *p) { return (u64)get32(p) | (u64)get32(p + 4) << 32; }
+internal u8 *put32(u8 *p, u32 v) { p[0] = (u8)v; p[1] = (u8)(v >> 8); p[2] = (u8)(v >> 16); p[3] = (u8)(v >> 24); return p + 4; }
+internal u8 *put64(u8 *p, u64 v) { return put32(put32(p, (u32)v), (u32)(v >> 32)); }
+
+internal void index_sort_check(Repo *r) {
+    for (u64 i = 1; i < r->index.count; i++) {
+        if (Str8Cmp(r->index.v[i-1].path, r->index.v[i].path) >= 0) {
+            qsort(r->index.v, r->index.count, sizeof(FileRef), fileref_cmp);
+            r->index_dir_count = 0;              /* (never happens with files gyt wrote) */
+            r->index_tree_ok = b_false;
+            break;
+        }
+    }
+}
+
+internal void index_load_text(Repo *r, String8 s, u64 index_mtime) {
     String8 header = Str8Eat(&s, '\n');
     u64 lines = 0;
     for (usize i = 0; i < s.size; i++) lines += s.str[i] == '\n';
     r->index_cap = lines + 64;
     r->index.v = PushArray(r->arena, FileRef, r->index_cap);
-    r->index.count = 0;
-    /* "gytindex2" or "gytindex2 <tree>": the tree the entries equal (written by a commit) */
     String8 magic = Str8Eat(&header, ' ');
-    if (s.size && !Str8Match(magic, Str8Lit(INDEX_MAGIC))) OS_Die(Str8Lit("index file is from another version of gyt"));
+    if (s.size && !Str8Match(magic, Str8Lit("gytindex2"))) OS_Die(Str8Lit("index file is from another version of gyt"));
     r->index_tree_ok = header.size && HashFromHex(header, &r->index_tree);
     while (s.size) {
         String8 line = Str8Eat(&s, '\n');
@@ -559,36 +588,155 @@ void Index_Load(Repo *r) {
         f->tracked = b_true;
         r->index.count++;
     }
-    for (u64 i = 1; i < r->index.count; i++) {
-        if (Str8Cmp(r->index.v[i-1].path, r->index.v[i].path) >= 0) {
-            qsort(r->index.v, r->index.count, sizeof(FileRef), fileref_cmp);
-            break;
-        }
+    r->index_dirty = r->index.count > 0;          /* rewrite it in the new format */
+}
+
+internal void index_load_binary(Repo *r, String8 s, u64 index_mtime) {
+    if (s.size < INDEX_HDR + 32) OS_Die(Str8Lit("index file is corrupt (truncated)"));
+    Hash sum = HashBytes(Str8Prefix(s, s.size - 32));
+    if (!MemMatch(sum.b, s.str + s.size - 32, 32)) OS_Die(Str8Lit("index file is corrupt (checksum mismatch)"));
+    u8 const *h = s.str + 12;
+    u32 flags = get32(h), n = get32(h + 4), nd = get32(h + 8), pbytes = get32(h + 12);
+    u64 need = INDEX_HDR + (u64)n * INDEX_ENT + (u64)nd * INDEX_DIR + pbytes + 32;
+    if (need != s.size) OS_Die(Str8Lit("index file is corrupt (bad size)"));
+    r->index_tree_ok = (flags & 1) != 0;
+    MemCopy(r->index_tree.b, h + 16, 32);
+    u8 const *ent = s.str + INDEX_HDR, *dir = ent + (u64)n * INDEX_ENT, *paths = dir + (u64)nd * INDEX_DIR;
+    r->index_cap = (u64)n + 64;
+    r->index.v = PushArray(r->arena, FileRef, r->index_cap);
+    for (u32 i = 0; i < n; i++, ent += INDEX_ENT) {
+        FileRef *f = &r->index.v[i];
+        u32 off = get32(ent + 20), len = get32(ent + 24);
+        if ((u64)off + len > pbytes || !len) OS_Die(Str8Lit("index file is corrupt (bad path)"));
+        f->size     = get64(ent);
+        f->mtime_ns = get64(ent + 8);
+        if (f->mtime_ns >= index_mtime) f->mtime_ns = 0;
+        f->exec     = (get32(ent + 16) & 1) != 0;
+        MemCopy(f->manifest.b, ent + 32, 32);
+        MemCopy(f->content.b, ent + 64, 32);
+        f->path     = Str8((u8*)paths + off, len);
+        f->tracked  = b_true;
     }
+    r->index.count = n;
+    r->index_dirs = PushArrayNoZero(r->arena, IndexDir, (u64)nd + 1);
+    r->index_dir_cap = (u64)nd + 1;
+    for (u32 i = 0; i < nd; i++, dir += INDEX_DIR) {
+        u32 off = get32(dir), len = get32(dir + 4);
+        if ((u64)off + len > pbytes || !len) OS_Die(Str8Lit("index file is corrupt (bad path)"));
+        r->index_dirs[i].prefix = Str8((u8*)paths + off, len);
+        MemCopy(r->index_dirs[i].id.b, dir + 8, 32);
+    }
+    r->index_dir_count = nd;
+}
+
+void Index_Load(Repo *r) {
+    if (r->index_loaded) return;
+    r->index_loaded = b_true;
+    String8 path = index_path(r->arena, r);
+    /* racy entries, as in git: a file changed in the same timestamp tick
+     * as the index was written can't be told apart by its stat info, so
+     * stat info at or after the index file's own mtime isn't trusted */
+    u64 index_mtime = OS_StatPath(path).mtime_ns;
+    String8 s = OS_FileRead(r->arena, path);
+    r->index.count = 0;
+    r->index_dir_count = 0;
+    if (s.size >= 12 && MemMatch(s.str, INDEX_MAGIC3, 12)) index_load_binary(r, s, index_mtime);
+    else index_load_text(r, s, index_mtime);
+    if (!r->index.v) { r->index_cap = 64; r->index.v = PushArray(r->arena, FileRef, r->index_cap); }
+    index_sort_check(r);
 }
 
 void Index_Save(Repo *r) {
     if (!r->index_dirty) return;
     Store_Durable(r);                             /* what the index names is on disk first */
     ArenaTemp scratch = ScratchGet(0, 0);
-    usize cap = 32 + HASH_HEX_LEN;
-    for (u64 i = 0; i < r->index.count; i++) cap += 20 + 1 + 20 + 3 + 2 * (HASH_HEX_LEN + 1) + r->index.v[i].path.size + 1;
-    u8 *buf = (u8*)ArenaPushAligned(scratch.arena, cap, 1), *p = buf;
-    p = PutBytes(p, Str8Lit(INDEX_MAGIC));
-    if (r->index_tree_ok) { *p++ = ' '; p = PutHashHex(p, r->index_tree); }
-    *p++ = '\n';
-    for (u64 i = 0; i < r->index.count; i++) {
-        FileRef *f = &r->index.v[i];
-        p = PutU64(p, f->size);      *p++ = ' ';
-        p = PutU64(p, f->mtime_ns);  *p++ = ' ';
-        *p++ = f->exec ? '1' : '0';  *p++ = ' ';
-        p = PutHashHex(p, f->manifest); *p++ = ' ';
-        p = PutHashHex(p, f->content);  *p++ = ' ';
-        p = PutBytes(p, f->path);    *p++ = '\n';
+    u64 n = r->index.count, nd = 0, pbytes = 0;
+    for (u64 i = 0; i < n; i++) pbytes += r->index.v[i].path.size;
+    for (u64 i = 0; i < r->index_dir_count; i++) {
+        if (!HashIsZero(r->index_dirs[i].id)) { nd++; pbytes += r->index_dirs[i].prefix.size; }
     }
-    if (!OS_FileWriteAtomic(index_path(scratch.arena, r), Str8Range(buf, p), 0644)) OS_Die(Str8Lit("unable to write index file"));
+    if (pbytes > 0xffffffffull || n > 0xffffffffull) OS_Die(Str8Lit("index too large"));
+    u64 size = INDEX_HDR + n * INDEX_ENT + nd * INDEX_DIR + pbytes + 32;
+    u8 *buf = (u8*)ArenaPushAligned(scratch.arena, size, 8);
+    MemZero(buf, INDEX_HDR + n * INDEX_ENT + nd * INDEX_DIR);
+    MemCopy(buf, INDEX_MAGIC3, 12);
+    u8 *h = buf + 12;
+    put32(h, r->index_tree_ok ? 1 : 0); put32(h + 4, (u32)n); put32(h + 8, (u32)nd); put32(h + 12, (u32)pbytes);
+    if (r->index_tree_ok) MemCopy(h + 16, r->index_tree.b, 32);
+    u8 *ent = buf + INDEX_HDR, *dir = ent + n * INDEX_ENT, *paths = dir + nd * INDEX_DIR;
+    u32 off = 0;
+    for (u64 i = 0; i < n; i++, ent += INDEX_ENT) {
+        FileRef *f = &r->index.v[i];
+        put64(ent, f->size);
+        put64(ent + 8, f->mtime_ns);
+        put32(ent + 16, f->exec ? 1 : 0);
+        put32(ent + 20, off);
+        put32(ent + 24, (u32)f->path.size);
+        MemCopy(ent + 32, f->manifest.b, 32);
+        MemCopy(ent + 64, f->content.b, 32);
+        MemCopy(paths + off, f->path.str, f->path.size);
+        off += (u32)f->path.size;
+    }
+    for (u64 i = 0; i < r->index_dir_count; i++) {
+        IndexDir *d = &r->index_dirs[i];
+        if (HashIsZero(d->id)) continue;
+        put32(dir, off);
+        put32(dir + 4, (u32)d->prefix.size);
+        MemCopy(dir + 8, d->id.b, 32);
+        MemCopy(paths + off, d->prefix.str, d->prefix.size);
+        off += (u32)d->prefix.size;
+        dir += INDEX_DIR;
+    }
+    Hash sum = HashBytes(Str8(buf, size - 32));
+    MemCopy(buf + size - 32, sum.b, 32);
+    if (!OS_FileWriteAtomic(index_path(scratch.arena, r), Str8(buf, size), 0644)) OS_Die(Str8Lit("unable to write index file"));
     ScratchRelease(scratch);
     r->index_dirty = b_false;
+}
+
+/* ------------------------------------------------------------------ */
+/* the cache-tree: tree ids of unchanged directories */
+
+internal u64 dir_lower_bound(Repo *r, String8 prefix) {
+    u64 lo = 0, hi = r->index_dir_count;
+    while (lo < hi) {
+        u64 mid = lo + (hi - lo) / 2;
+        if (Str8Cmp(r->index_dirs[mid].prefix, prefix) < 0) lo = mid + 1; else hi = mid;
+    }
+    return lo;
+}
+
+/* an entry under `path` changed: its directories (and the root) no longer match a tree */
+internal void dirs_invalidate(Repo *r, String8 path) {
+    r->index_tree_ok = b_false;
+    if (!r->index_dir_count) return;
+    for (usize k = 0; k < path.size; k++) {
+        if (path.str[k] != '/') continue;
+        String8 prefix = Str8Prefix(path, k + 1);
+        u64 i = dir_lower_bound(r, prefix);
+        if (i < r->index_dir_count && Str8Match(r->index_dirs[i].prefix, prefix)) r->index_dirs[i].id = (Hash){0};
+    }
+}
+
+void Index_ForgetTrees(Repo *r) {
+    r->index_tree_ok = b_false;
+    r->index_dir_count = 0;
+    r->index_dirty = b_true;
+}
+
+b32 Index_DirTree(Repo *r, String8 prefix, Hash *out) {
+    u64 i = dir_lower_bound(r, prefix);
+    if (i >= r->index_dir_count || !Str8Match(r->index_dirs[i].prefix, prefix) || HashIsZero(r->index_dirs[i].id)) return b_false;
+    *out = r->index_dirs[i].id;
+    return b_true;
+}
+
+/* the still-valid cached directories under `prefix` (itself included), in order */
+u64 Index_DirsUnder(Repo *r, String8 prefix, IndexDir **first) {
+    u64 i = dir_lower_bound(r, prefix), j = i;
+    while (j < r->index_dir_count && Str8HasPrefix(r->index_dirs[j].prefix, prefix)) j++;
+    *first = r->index_dirs + i;
+    return j - i;
 }
 
 void Index_Put(Repo *r, FileRef f) {
@@ -598,7 +746,7 @@ void Index_Put(Repo *r, FileRef f) {
     f.ignored = b_false;
     u64 i = lower_bound(r->index, f.path);
     r->index_dirty = b_true;
-    r->index_tree_ok = b_false;
+    dirs_invalidate(r, f.path);
     if (i < r->index.count && Str8Match(r->index.v[i].path, f.path)) { r->index.v[i] = f; return; }
     if (r->index.count == r->index_cap) {
         u64 cap = r->index_cap * 2 + 64;
@@ -619,7 +767,7 @@ void Index_Remove(Repo *r, String8 path) {
     MemMove(&r->index.v[i], &r->index.v[i + 1], sizeof(FileRef) * (r->index.count - i - 1));
     r->index.count--;
     r->index_dirty = b_true;
-    r->index_tree_ok = b_false;
+    dirs_invalidate(r, path);
 }
 
 /* ------------------------------------------------------------------ */

@@ -931,7 +931,23 @@ typedef struct { WalkNode *first, *last; u64 count; } WalkList;
 
 /* files[lo..hi) all share the first `skip` bytes of path; sorted, so each
  * subdirectory's files are contiguous */
-internal Hash build_tree(Repo *r, FileList files, u64 lo, u64 hi, usize skip) {
+/* With `dirs` (building the index's own tree), directories the index
+ * remembers a tree for are taken as they are, and every directory's tree
+ * is collected into `dirs` for the next time. */
+typedef struct { IndexDir *v; u64 count, cap; u64 built; } DirOut;
+
+internal u64 dirout_push(Repo *r, DirOut *d, String8 prefix, Hash id) {
+    if (d->count == d->cap) {
+        u64 cap = d->cap ? d->cap * 2 : 64;
+        IndexDir *v = PushArrayNoZero(r->arena, IndexDir, cap);
+        if (d->count) MemCopy(v, d->v, sizeof(IndexDir) * d->count);
+        d->v = v; d->cap = cap;
+    }
+    d->v[d->count] = (IndexDir){ prefix, id };
+    return d->count++;
+}
+
+internal Hash build_tree(Repo *r, FileList files, u64 lo, u64 hi, usize skip, DirOut *dirs) {
     ArenaTemp scratch = ScratchGet(&r->arena, 1);
     Tree t = {0};
     t.entries = PushArray(scratch.arena, TreeEntry, hi - lo);
@@ -953,8 +969,21 @@ internal Hash build_tree(Repo *r, FileList files, u64 lo, u64 hi, usize skip) {
             u64 j = i;
             while (j < hi && Str8HasPrefix(files.v[j].path, prefix)) j++;
             e->kind = Entry_Dir;
-            e->id   = build_tree(r, files, i, j, prefix.size);
             e->name = Str8Prefix(rest, slash);
+            Hash cached;
+            if (dirs && Index_DirTree(r, prefix, &cached) && Store_Exists(r, cached)) {
+                e->id = cached;                   /* unchanged since the last commit: keep it and what's under it */
+                IndexDir *under;
+                u64 nu = Index_DirsUnder(r, prefix, &under);
+                for (u64 k = 0; k < nu; k++) if (!HashIsZero(under[k].id)) dirout_push(r, dirs, under[k].prefix, under[k].id);
+            } else if (dirs) {
+                u64 slot = dirout_push(r, dirs, Str8Copy(r->arena, prefix), (Hash){0});
+                e->id = build_tree(r, files, i, j, prefix.size, dirs);
+                dirs->v[slot].id = e->id;
+                dirs->built++;
+            } else {
+                e->id = build_tree(r, files, i, j, prefix.size, 0);
+            }
             i = j;
         }
     }
@@ -969,12 +998,18 @@ Hash Repo_BuildTree(Repo *r, FileList files) {
             OS_DieF("internal: %.*s was not snapshotted", Str8Expand(files.v[i].path));
         }
     }
-    Hash tree = build_tree(r, files, 0, files.count, 0);
-    if (files.v == r->index.v && files.count == r->index.count && !(r->index_tree_ok && HashMatch(tree, r->index_tree))) {
-        r->index_tree = tree;                     /* remembered in the index: status needn't read HEAD's tree */
-        r->index_tree_ok = b_true;
-        r->index_dirty = b_true;
-    }
+    b32 own = files.v == r->index.v && files.count == r->index.count;
+    if (!own) return build_tree(r, files, 0, files.count, 0, 0);
+    if (r->index_tree_ok && Store_Exists(r, r->index_tree)) return r->index_tree;
+    /* the index's own tree: only directories that changed are hashed again */
+    DirOut dirs = {0};
+    Hash tree = build_tree(r, files, 0, files.count, 0, &dirs);
+    r->index_dirs = dirs.v;
+    r->index_dir_count = dirs.count;
+    r->index_dir_cap = dirs.cap;
+    r->index_tree = tree;                         /* remembered in the index: status needn't read HEAD's tree */
+    r->index_tree_ok = b_true;
+    r->index_dirty = b_true;
     return tree;
 }
 

@@ -430,6 +430,27 @@ commit will contain, sorted by path. For each file it records the manifest,
 the content hash, the size, the executable bit, and the file's modification
 time.
 
+**Format.** The file is binary ("gytindex3", little-endian): a header, one
+fixed 96-byte record per file (size, modification time, flags, the path's
+place in a string table, the manifest and content hashes as raw bytes),
+the cache-tree records, the paths, and a SHA-256 of everything before it.
+Loading it is a checksum and a pass over the records, with no parsing:
+`ls-files` on 20,000 files went from 17 ms to 11 ms, and the file from
+3.4 MB to 2.1 MB. A damaged index is reported as corrupt rather than
+misread. The earlier text format ("gytindex2") is still read, and the next
+write upgrades it.
+
+**Cache-tree.** As in git, the index remembers the tree id of every
+directory whose entries haven't changed since the index was last turned
+into a tree, and the root's. Adding or removing a path forgets the
+directories above it; `reset`, which replaces the whole index, forgets
+them all. A commit then takes the remembered trees as they are and hashes
+only the directories on the way to what changed: a one-file commit in a
+20,000-file tree went from 93 ms to 56 ms. A remembered tree is used only
+if its object exists, and `gc` keeps them, as git keeps the cache-tree's.
+`status` uses the root: when HEAD's tree is the one the index remembers,
+it compares against the index instead of reading HEAD's tree.
+
 The size and modification time make it a **stat cache** too: if a file on
 disk has the same size and modification time as its index entry, gyt
 assumes it is unchanged and doesn't read it. That is why `status` on 10,000

@@ -84,7 +84,8 @@ are bigger and have known causes:
 - **Flushing to disk.** `add -u` and `commit` take 0.6-0.75 s against git's
   30-40 ms, mostly waiting for the disk to flush every new object, which
   git doesn't do.
-- **The index format.** gyt's index is text, parsed on every command.
+- **The index format.** gyt's index was text, parsed on every command. It
+  is now binary, with a cache-tree (design.md 4.1).
 - **Local clones.** These are 2-10x slower than git's: git copies packs
   as they are, gyt re-verifies every object.
 
@@ -206,9 +207,10 @@ Writing new objects costs more because each is flushed:
    can wait for that file to reach the disk (14 s for 1 GiB). `core.fsync=false` (or `GYT_FSYNC=0`) matches git's default
    behaviour. Writing small commits' objects into a pack would keep the
    durability for one flush.
-2. **The text index.** A binary index, read with `mmap`, with the content
-   hashes stored as bytes, would cut most of the fixed 30-50 ms per command
-   on large trees.
+2. **The index.** Done: binary, with raw hashes and git's cache-tree
+   (`ls-files` 17 -> 11 ms, a one-file commit 93 -> 56 ms on 20,000 files).
+   What remains of `status`'s gap on many small files is elsewhere, most
+   likely the working-tree scan; it needs a profile.
 3. **No deltas for text.** Delta-compressing similar chunks when packing
    would close the storage gap on large text files.
 4. **Rebase, cherry-pick and revert scan the working tree on every step.**

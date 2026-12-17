@@ -206,6 +206,12 @@ internal HashSet reachable(Arena *arena, Repo *r, u64 *roots_out) {
         for (u64 i = 0; i < r->index.count; i++) {
             if (!HashIsZero(r->index.v[i].manifest)) { walk_push(arena, &stack, &top, &cap, r->index.v[i].manifest); roots++; }
         }
+        /* and the trees it remembers, which the next commit reuses (as git keeps the cache-tree's) */
+        if (r->index_tree_ok && Store_Exists(r, r->index_tree)) { walk_push(arena, &stack, &top, &cap, r->index_tree); roots++; }
+        for (u64 i = 0; i < r->index_dir_count; i++) {
+            Hash d = r->index_dirs[i].id;
+            if (!HashIsZero(d) && Store_Exists(r, d)) { walk_push(arena, &stack, &top, &cap, d); roots++; }
+        }
     }
 
     while (top) {
