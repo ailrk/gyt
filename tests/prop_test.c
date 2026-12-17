@@ -376,7 +376,7 @@ PROP(tree_roundtrip) {
         e->name = rand_name(ctx->rng, ctx->arena);
     }
     String8 enc = Tree_Encode(ctx->arena, &t);
-    Tree d = Tree_Decode(ctx->arena, enc);
+    Tree d = Tree_DecodeRaw(ctx->arena, enc);         /* the encoding; names are checked below */
     Check(d.count == t.count);
     for (u64 i = 0; i < t.count; i++) {
         TreeEntry *a = &t.entries[i], *b = &d.entries[i];
@@ -384,6 +384,26 @@ PROP(tree_roundtrip) {
                a->size == b->size && Str8Match(a->name, b->name),
                "entry %llu ('%.*s') differs", (unsigned long long)i, Str8Expand(a->name));
     }
+}
+
+/* a tree is refused exactly when a name is unsafe or repeated */
+PROP(tree_names_checked) {
+    static char const *names[] = { "a", "b", "a.b", "a-b", "", ".", "..", "x/y", ".git", ".GYT", ".git. ", "git~1",
+                                   ".gitx", "..a", "...", "git", ".gy" };
+    static b32 const safe[]    = { 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1 };
+    Tree t = {0};
+    t.count   = RngRange(ctx->rng, 1, 6);
+    t.entries = PushArray(ctx->arena, TreeEntry, t.count);
+    b32 ok = b_true;
+    for (u64 i = 0; i < t.count; i++) {
+        u32 k = (u32)(RngNext(ctx->rng) % ArrayCount(names));
+        t.entries[i].kind = RngChance(ctx->rng, 50) ? Entry_Dir : Entry_File;
+        t.entries[i].name = Str8C(names[k]);
+        ok &= safe[k];
+        for (u64 j = 0; j < i; j++) ok &= !Str8Match(t.entries[j].name, t.entries[i].name);
+    }
+    String8 bad = {0};
+    CheckF(!Tree_Problem(&t, &bad) == ok, "names judged %s", ok ? "bad" : "fine");
 }
 
 internal Ident rand_ident(Rng *rng, Arena *a) {
@@ -1218,6 +1238,7 @@ int main(void) {
         PROP_ENTRY(manifest_tree_roundtrip, 40),
         PROP_ENTRY(manifest_tree_edit_is_local, 40),
         PROP_ENTRY(tree_roundtrip, 0),
+        PROP_ENTRY(tree_names_checked, 0),
         PROP_ENTRY(commit_roundtrip, 0),
         PROP_ENTRY(str8_eat_join_roundtrip, 0),
         PROP_ENTRY(str8_cmp_is_total_order, 0),

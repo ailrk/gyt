@@ -207,7 +207,13 @@ internal void visit(Fsck *f, WalkItem *it) {
         push(f, (WalkItem){ .id = c.tree, .want = Obj_Tree, .from = it->id });
         for (u32 i = 0; i < c.parent_count; i++) push(f, (WalkItem){ .id = c.parents[i], .want = Obj_Commit, .from = it->id });
     } else if (it->want == Obj_Tree) {
-        Tree tr = Tree_Decode(t.arena, payload);
+        Tree tr = Tree_DecodeRaw(t.arena, payload);
+        String8 bad = {0};
+        char const *why = Tree_Problem(&tr, &bad);
+        if (why) {                                         /* checkout refuses it: so does fsck, without descending */
+            report(f, "error: tree %.*s: %s '%.*s'%.*s", Str8Expand(hex), why, Str8Expand(Path_Quote(t.arena, bad)), Str8Expand(who(f, it)));
+            tr.count = 0;
+        }
         for (u64 i = 0; i < tr.count; i++) {
             TreeEntry *e = &tr.entries[i];
             if (e->kind == Entry_Dir) push(f, (WalkItem){ .id = e->id, .want = Obj_Tree, .from = it->id });

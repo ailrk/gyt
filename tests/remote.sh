@@ -291,4 +291,31 @@ gyt checkout -q master 2>/dev/null || gyt switch -q -c master origin/master
 [ "$(gyt rev-parse HEAD)" = "$(cd ../server.gyt && gyt rev-parse master)" ] || fail "resumed clone is complete"
 ok "interrupted clone resumes ($partial objects kept)"
 
+# --- a hostile repository: tree entries that would write outside the clone
+cd "$T" && gyt init -q evil && cd evil && echo x > a && gyt add a && gyt commit -qm one
+put() {   # kind, payload file -> id (a loose object written by hand)
+    id=$({ printf '%s' "$1"; cat "$2"; } | sha256sum | cut -c1-64)
+    mkdir -p ".gyt/objects/$(echo "$id" | cut -c1-2)"
+    { printf 'gy1%s' "$1"; cat "$2"; } > ".gyt/objects/$(echo "$id" | cut -c1-2)/$(echo "$id" | cut -c3-)"
+    echo "$id"
+}
+Z=0000000000000000000000000000000000000000000000000000000000000000
+gyt cat-file -p HEAD > commit.txt
+for bad in .. .gyt .GIT. "a/b"; do
+    printf 'f %s %s 6 config\n' $Z $Z > t1; inner=$(put T t1)
+    printf 'd %s %s 0 %s\n' "$inner" $Z "$bad" > t2; top=$(put T t2)
+    sed "1s/.*/tree $top/" commit.txt > c1; echo "$(put K c1)" > .gyt/refs/heads/master
+    gyt fsck 2>&1 | grep -q "unsafe entry name" || fail "fsck reports a tree entry named '$bad'"
+    rm -rf ../victim && mkdir ../victim
+    if (cd ../victim && gyt clone -q ../evil w 2>/dev/null); then fail "clone refuses a tree entry named '$bad'"; fi
+    [ "$(ls -A ../victim)" = w ] && ! grep -q "$Z" ../victim/w/.gyt/config || fail "nothing written outside for '$bad'"
+done
+printf 'f %s %s 1 x\nf %s %s 1 x\n' $Z $Z $Z $Z > t3; dup=$(put T t3)
+sed "1s/.*/tree $dup/" commit.txt > c1; echo "$(put K c1)" > .gyt/refs/heads/master
+gyt fsck 2>&1 | grep -q "duplicate entry name" || fail "fsck reports duplicate names"
+printf 'f %s %s 1 x' $Z $Z > t4; nonl=$(put T t4)          # no final newline: decoded, not overflowed
+sed "1s/.*/tree $nonl/" commit.txt > c1; echo "$(put K c1)" > .gyt/refs/heads/master
+gyt ls-tree HEAD | grep -q "	x$" || fail "a tree without its last newline"
+ok "hostile trees refused"
+
 printf '%d passed\n' "$pass"

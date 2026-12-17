@@ -1,6 +1,7 @@
 #include "gyt.h"
 
 #include <math.h>    /* log2 */
+#include <stdlib.h>  /* qsort */
 
 /* on-disk object: "gy1" kind payload */
 #define OBJ_MAGIC     "gy1"
@@ -390,6 +391,14 @@ internal Hash eat_hash(String8 *line, u8 sep) {
     return h;
 }
 
+/* lines in s, the last one counted even without its '\n' (the decoders'
+ * loops run once per line, so their arrays must have this many slots) */
+internal u64 count_lines(String8 s) {
+    u64 n = 0;
+    for (usize i = 0; i < s.size; i++) n += s.str[i] == '\n';
+    return n + (s.size && s.str[s.size - 1] != '\n');
+}
+
 /* "key value" -> value, dies if key differs */
 internal String8 expect_field(String8 *s, String8 key) {
     String8 line = Str8Eat(s, '\n');
@@ -444,8 +453,7 @@ Manifest Manifest_Decode(Arena *arena, String8 s) {
     m.content     = eat_hash(&c, ' ');
     u64 chunks    = Str8ToU64(expect_field(&s, Str8Lit("chunks")), 10);
     m.depth       = (u32)Str8ToU64(expect_field(&s, Str8Lit("depth")), 10);
-    u64 lines = 0;
-    for (usize i = 0; i < s.size; i++) lines += s.str[i] == '\n';
+    u64 lines = count_lines(s);
     if (m.depth == 0) {
         if (lines != chunks) OS_Die(Str8Lit("manifest chunk count mismatch"));
         m.chunks = PushArrayNoZero(arena, ChunkRef, lines);
@@ -581,11 +589,51 @@ String8 Tree_Encode(Arena *arena, Tree *t) {
     return Str8Range(buf, p);
 }
 
-Tree Tree_Decode(Arena *arena, String8 s) {
+internal b32 ascii_ieq(String8 a, char const *b) {
+    usize n = 0;
+    for (; b[n]; n++) if (n >= a.size || (a.str[n] | 0x20) != (u8)b[n]) return b_false;
+    return n == a.size;
+}
+
+/* a name a tree may hold: one path component, never "." or "..", never the
+ * repository's own directory (".git"/".gyt" in any case, with the trailing
+ * dots and spaces Windows ignores, or their 8.3 names), as git's
+ * verify_path. Checked out, anything else could write outside the working
+ * tree or over .gyt/config, so trees from anywhere are refused. */
+internal b32 tree_name_ok(String8 n) {
+    if (!n.size || Str8Match(n, Str8Lit(".")) || Str8Match(n, Str8Lit(".."))) return b_false;
+    for (usize i = 0; i < n.size; i++) if (n.str[i] == '/' || n.str[i] == 0) return b_false;
+    String8 t = n;
+    while (t.size && (t.str[t.size - 1] == '.' || t.str[t.size - 1] == ' ')) t.size--;
+    return !(ascii_ieq(t, ".git") || ascii_ieq(t, ".gyt") || ascii_ieq(t, "git~1") || ascii_ieq(t, "gyt~1"));
+}
+
+internal int str8_ptr_cmp(void const *a, void const *b) { return Str8Cmp(*(String8 const*)a, *(String8 const*)b); }
+
+/* what's wrong with a decoded tree, or 0 */
+char const *Tree_Problem(Tree *t, String8 *name) {
+    b32 increasing = b_true;
+    for (u64 i = 0; i < t->count; i++) {
+        TreeEntry *e = &t->entries[i];
+        *name = e->name;
+        if (e->kind != Entry_File && e->kind != Entry_Exec && e->kind != Entry_Dir) return "bad entry kind";
+        if (!tree_name_ok(e->name)) return "unsafe entry name";
+        if (i && Str8Cmp(t->entries[i - 1].name, e->name) >= 0) increasing = b_false;
+    }
+    if (increasing) return 0;                    /* names strictly increasing: no duplicates */
+    ArenaTemp s = ScratchGet(0, 0);
+    String8 *v = PushArrayNoZero(s.arena, String8, t->count);
+    for (u64 i = 0; i < t->count; i++) v[i] = t->entries[i].name;
+    qsort(v, t->count, sizeof(String8), str8_ptr_cmp);
+    char const *why = 0;
+    for (u64 i = 1; i < t->count && !why; i++) if (Str8Match(v[i - 1], v[i])) { why = "duplicate entry name"; *name = v[i]; }
+    ScratchRelease(s);                           /* the names themselves live with the tree */
+    return why;
+}
+
+Tree Tree_DecodeRaw(Arena *arena, String8 s) {
     Tree t = {0};
-    u64 lines = 0;
-    for (usize i = 0; i < s.size; i++) lines += s.str[i] == '\n';
-    t.entries = PushArray(arena, TreeEntry, lines);
+    t.entries = PushArray(arena, TreeEntry, count_lines(s));
     while (s.size) {
         String8 line = Str8Eat(&s, '\n');
         TreeEntry *e = &t.entries[t.count++];
@@ -595,10 +643,15 @@ Tree Tree_Decode(Arena *arena, String8 s) {
         e->content = eat_hash(&line, ' ');
         e->size    = Str8ToU64(Str8Eat(&line, ' '), 10);
         e->name    = Str8Copy(arena, line);
-        if (e->kind != Entry_File && e->kind != Entry_Exec && e->kind != Entry_Dir) {
-            OS_DieF("bad tree entry kind '%c'", (char)e->kind);
-        }
     }
+    return t;
+}
+
+Tree Tree_Decode(Arena *arena, String8 s) {
+    Tree t = Tree_DecodeRaw(arena, s);
+    String8 name = {0};
+    char const *why = Tree_Problem(&t, &name);
+    if (why) OS_DieF("refusing a tree: %s '%.*s'", why, Str8Expand(Path_Quote(arena, name)));
     return t;
 }
 

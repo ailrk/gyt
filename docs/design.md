@@ -425,6 +425,14 @@ Entries are written in the order their full paths sort, with a directory
 sorting as `name/`. That makes "flatten a tree into a path list" produce a
 sorted list for free.
 
+Every tree is checked when it is decoded, wherever it came from. An entry
+name must be one path component: not empty, `.` or `..`, with no `/` or
+NUL, and never `.git` or `.gyt` in any letter case (also with the trailing
+dots and spaces Windows ignores, and the 8.3 forms `git~1`/`gyt~1`). Names
+must be unique. A tree that breaks a rule is refused, so a clone or checkout
+of a hostile repository stops before it writes anything; `fsck` reports such
+trees. This follows git's `verify_path`.
+
 Commits use git's format, with SHA-256 ids:
 
 ```
@@ -979,6 +987,8 @@ repository).
 
 - **Every received object is hash-checked** before it is stored. A corrupt
   or forged object stops the transfer.
+- **Trees are checked for unsafe names** (3.5) during the connectivity
+  check, before any ref moves or any file is written.
 - **Connectivity check.** Refs move only after gyt verifies that everything
   reachable from the new commits is present. The walk stops at commits that
   existing refs already point to, so it only checks what is new.

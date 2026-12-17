@@ -310,7 +310,9 @@ void      Pick_Clear(Repo *r);                                          /* reset
 String8  Manifest_Encode(Arena *arena, Manifest *m);
 Manifest Manifest_Decode(Arena *arena, String8 s);
 String8  Tree_Encode(Arena *arena, Tree *t);
-Tree     Tree_Decode(Arena *arena, String8 s);
+Tree     Tree_Decode(Arena *arena, String8 s);                 /* dies on a bad entry (Tree_Problem) */
+Tree     Tree_DecodeRaw(Arena *arena, String8 s);              /* unchecked: fsck reports what's wrong */
+char const *Tree_Problem(Tree *t, String8 *name);              /* unsafe/duplicate name, bad kind; 0 if fine */
 String8  Commit_Encode(Arena *arena, Commit *c);
 Commit   Commit_Decode(Arena *arena, String8 s);
 String8  Ident_Format(Arena *arena, Ident id);                   /* "Name <email> 123 +0100" */
