@@ -34,6 +34,7 @@ typedef struct {
     OS_Map    map;      /* tmp file, mapped for verification */
     u32       mode;
     Hash     *blocks;
+    b32       placed;   /* renamed into place */
 } OutFile;
 
 typedef struct { u32 file; u64 lo, hi; } OutJob;   /* chunk range, or block range */
@@ -44,7 +45,15 @@ typedef struct {
     OutJob  *jobs;
     u64      job_count;
     u64      next;
+    u64      created;   /* tmp files made so far */
 } OutCtx;
+
+/* a batch that dies (a bad chunk, a full disk) leaves no tmp files behind;
+ * files already renamed into place stay, as with git */
+internal void out_cleanup(void *p) {
+    OutCtx *c = (OutCtx*)p;
+    for (u64 i = 0; i < c->created; i++) if (!c->files[i].placed) OS_FileDelete(c->files[i].tmp);
+}
 
 internal void out_write_worker(void *p) {
     OutCtx *c = (OutCtx*)p;
@@ -86,6 +95,7 @@ internal void materialize_batch(Repo *r, FileRef **files, u64 count) {
 
     u64 jobs = 0;
     String8 made = {0};                           /* files come sorted: their directory usually exists already */
+    OS_OnExit(out_cleanup, &c);
     for (u64 i = 0; i < count; i++) {
         OutFile *o = &c.files[i];
         o->f    = files[i];
@@ -102,6 +112,7 @@ internal void materialize_batch(Repo *r, FileRef **files, u64 count) {
         o->mode = Lock_FileMode(r, o->f->path, o->f->exec);    /* lockable files are read-only unless locked here */
         o->fd = OS_FileCreate(o->tmp, o->mode);
         if (o->fd < 0) OS_DieF("cannot write %.*s", Str8Expand(o->abs));
+        c.created = i + 1;
         OS_FileResize(o->fd, o->m.size);
         jobs += at / OUT_JOB_BYTES + 1;
     }
@@ -173,6 +184,7 @@ internal void materialize_batch(Repo *r, FileRef **files, u64 count) {
              * 1 GiB file to reach the disk */
             OS_FileDelete(o->abs);
             if (!OS_Rename(o->tmp, o->abs)) OS_DieF("cannot replace %.*s", Str8Expand(o->abs));
+            o->placed = b_true;
             OS_Stat st = OS_StatPath(o->abs);
             o->f->mtime_ns = st.mtime_ns;
             o->f->statfp = st.fp;
@@ -180,6 +192,7 @@ internal void materialize_batch(Repo *r, FileRef **files, u64 count) {
         }
         if (pass == 0 && attrs) r->rules = 0;          /* reread the rules */
     }
+    OS_OnExitCancel(out_cleanup, &c);
     ScratchRelease(temp);
 }
 

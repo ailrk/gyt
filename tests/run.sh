@@ -687,6 +687,16 @@ cp -p f keep && echo bbbb > f && touch -r keep f && rm keep
 gyt add f && [ "$(gyt status --short)" = "M  f" ] && [ "$(gyt status --short)" = "M  f" ] || fail "stat info settles after add"
 ok "stat info: ctime and inode"
 
+# --- a checkout that dies on a corrupt object leaves no tmp files
+cd "$T" && mkdir dc && cd dc && gyt init -q && for i in 1 2 3; do echo base$i > f$i; done && gyt add -A && gyt commit -qm base
+gyt switch -q -c other && for i in 1 2 3; do echo other$i > f$i; done && gyt commit -qam other
+id=$(gyt hash-object f2) && gyt switch -q master
+obj=.gyt/objects/$(echo "$id" | cut -c1-2)/$(echo "$id" | cut -c3-)
+chmod u+w "$obj" && printf 'gy1CXXXXXX\n' > "$obj"
+expect_fail switch other
+[ -z "$(find . -name '*gyt-tmp*')" ] && [ "$(cat f1)" = base1 ] || fail "nothing half-written after a failed checkout"
+ok "failed checkout cleans up"
+
 # --- several gyt processes at once: index.lock and ref compare-and-swap
 cd "$T" && mkdir lk && cd lk && gyt init -q && echo a > a && gyt add a && gyt commit -qm base
 : > .gyt/index.lock

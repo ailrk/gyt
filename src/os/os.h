@@ -44,6 +44,9 @@ void    OS_SetDieHook(OS_DieHook *hook);
 void    OS_RemoveOnExit(String8 path);   /* lock files: removed on exit, die or a fatal signal */
 void    OS_KeepOnExit(String8 path);     /* forget it (it was removed or renamed normally) */
 void    OS_ExitCleanup(void);            /* main, before returning */
+typedef void OS_ExitFn(void *ctx);
+void    OS_OnExit(OS_ExitFn *fn, void *ctx);        /* run on exit or die (not on signals); at most 8 */
+void    OS_OnExitCancel(OS_ExitFn *fn, void *ctx);
 void    OS_PrintF(char const *fmt, ...) __attribute__((format(printf, 1, 2)));
 
 /* files */

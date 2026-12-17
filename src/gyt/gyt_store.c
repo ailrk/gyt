@@ -311,9 +311,16 @@ internal String8 read_record_local(Arena *arena, Repo *r, Hash id) {
 internal String8 read_record(Arena *arena, Repo *r, Hash id) {
     String8 data = read_record_local(arena, r, id);
     if (data.size || !r->partial_remote.size || r->no_lazy_fetch) return data;
-    while (__atomic_exchange_n(&r->lazy_lock, 1, __ATOMIC_ACQUIRE)) {}
+    /* other threads missing objects sleep meanwhile instead of spinning */
+    OS_Sync *m = __atomic_load_n(&r->lazy_sync, __ATOMIC_ACQUIRE);
+    if (!m) {
+        OS_Sync *fresh = OS_SyncAlloc(), *none = 0;
+        if (__atomic_compare_exchange_n(&r->lazy_sync, &none, fresh, b_false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) m = fresh;
+        else { OS_SyncFree(fresh); m = none; }
+    }
+    OS_SyncLock(m);
     if (!Store_Exists(r, id)) Promisor_Fetch(r, &id, 1);
-    __atomic_store_n(&r->lazy_lock, 0, __ATOMIC_RELEASE);
+    OS_SyncUnlock(m);
     return read_record_local(arena, r, id);
 }
 

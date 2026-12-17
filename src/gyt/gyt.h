@@ -225,7 +225,7 @@ typedef struct {
     struct SparseSet *sparse; /* sparse checkout, loaded on demand (gyt_sparse.c) */
     struct TreeCache *tree_cache; /* decoded trees and flattened file lists by tree id (main thread) */
     b32        no_lazy_fetch; /* don't fetch missing objects on demand (fsck, gc) */
-    u32        lazy_lock;
+    struct OS_Sync *lazy_sync; /* one on-demand fetch at a time (a mutex: it waits on the network) */
     PackState  packs;
     String8    reflog_msg;    /* why refs are moving, for the reflog (Repo_SetReflogMsg) */
     struct RefSeen *refs_seen[64]; /* refs as this process read them: writes refuse if someone moved one since */

@@ -63,8 +63,28 @@ void OS_SetDieHook(OS_DieHook *hook) { g_die_hook = hook; }
 global char g_cleanup[CLEANUP_MAX][4096];
 global volatile sig_atomic_t g_cleanup_used[CLEANUP_MAX];
 
+/* and callbacks, for exit and die only (not signals: they allocate) */
+typedef struct { OS_ExitFn *fn; void *ctx; } ExitCall;
+global ExitCall g_exit_calls[8];
+global u32 g_exit_lock;
+
 internal void cleanup_run(void) {
     for (u32 i = 0; i < CLEANUP_MAX; i++) if (g_cleanup_used[i]) { unlink(g_cleanup[i]); g_cleanup_used[i] = 0; }
+    while (__atomic_exchange_n(&g_exit_lock, 1, __ATOMIC_ACQUIRE)) {}   /* one thread runs them, once */
+    for (u32 i = 0; i < ArrayCount(g_exit_calls); i++) {
+        ExitCall c = g_exit_calls[i];
+        g_exit_calls[i].fn = 0;
+        if (c.fn) c.fn(c.ctx);
+    }
+    __atomic_store_n(&g_exit_lock, 0, __ATOMIC_RELEASE);
+}
+
+void OS_OnExit(OS_ExitFn *fn, void *ctx) {
+    for (u32 i = 0; i < ArrayCount(g_exit_calls); i++) if (!g_exit_calls[i].fn) { g_exit_calls[i] = (ExitCall){ fn, ctx }; return; }
+}
+
+void OS_OnExitCancel(OS_ExitFn *fn, void *ctx) {
+    for (u32 i = 0; i < ArrayCount(g_exit_calls); i++) if (g_exit_calls[i].fn == fn && g_exit_calls[i].ctx == ctx) g_exit_calls[i].fn = 0;
 }
 
 internal void cleanup_signal(int sig) {
