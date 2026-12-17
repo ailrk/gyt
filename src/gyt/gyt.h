@@ -398,6 +398,31 @@ FileList Repo_CommitFiles(Repo *r, Hash commit);             /* flattened tree o
  * sorted lists; subtrees with the same id on both sides aren't read */
 void     Repo_TreeDiffFiles(Repo *r, Hash a, Hash b, FileList *out_a, FileList *out_b);
 Hash     Repo_BuildTree(Repo *r, FileList files);
+/* A stack of work items shared by several threads (object walks). Items
+ * are fixed-size and live on `arena`, which must not be a scratch arena:
+ * workers push under the lock while the calling thread, working too, uses
+ * its scratch. A worker:
+ *     while (WorkStack_Pop(ws, &item)) {       // waits; false when all is done
+ *         ...read the object, outside the lock...
+ *         WorkStack_Lock(ws);
+ *         ...WorkStack_Push children (and anything else shared)...
+ *         WorkStack_Finish(ws);                // unlock, wake who can go on
+ *     }
+ * Done means: nothing queued and nobody working (who might push more). */
+typedef struct {
+    Arena   *arena;
+    OS_Sync *sync;
+    u8      *v;
+    u64      count, cap, pushed_since;
+    u32      item, active, waiting;
+} WorkStack;
+void WorkStack_Init(WorkStack *ws, Arena *arena, u32 item_size);
+void WorkStack_Push(WorkStack *ws, void const *item);   /* with the lock held, or before the workers start */
+void WorkStack_Run(WorkStack *ws, u32 threads, OS_ThreadFn *worker, void *ctx);
+b32  WorkStack_Pop(WorkStack *ws, void *out);
+void WorkStack_Lock(WorkStack *ws);
+void WorkStack_Finish(WorkStack *ws);
+
 FileRef *FileList_Find(FileList l, String8 path);
 
 /* ------------------------------------------------------------------ */

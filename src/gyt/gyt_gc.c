@@ -177,30 +177,22 @@ internal void reflogs_expire(Arena *arena, Repo *r, u64 cutoff_unix) {
  * allocate on it while the calling thread uses its scratch); objects are
  * read outside the lock. */
 typedef struct {
-    Repo    *r;
-    Arena   *arena;
-    HashSet *seen;
-    Hash    *stack;
-    u64      top, cap;
-    u32      active, waiting;
-    OS_Sync *sync;
+    Repo     *r;
+    Arena    *arena;
+    HashSet  *seen;
+    WorkStack ws;                /* of Hash: objects seen for the first time, to read */
 } ReachCtx;
+
+/* with the lock held (or before the workers start): read it, if it's new */
+internal void reach_push(ReachCtx *x, Hash id) {
+    if (HashSetInsert(x->arena, x->seen, id)) WorkStack_Push(&x->ws, &id);
+}
 
 internal void reach_worker(void *p) {
     ReachCtx *x = (ReachCtx*)p;
     Repo *r = x->r;
-    for (;;) {
-        OS_SyncLock(x->sync);
-        Hash id;
-        for (;;) {
-            while (!x->top && x->active) { x->waiting++; OS_SyncWait(x->sync); x->waiting--; }
-            if (!x->top) { OS_SyncWakeAll(x->sync); OS_SyncUnlock(x->sync); return; }
-            id = x->stack[--x->top];
-            if (HashSetInsert(x->arena, x->seen, id)) break;     /* new: read it */
-        }
-        x->active++;
-        OS_SyncUnlock(x->sync);
-
+    Hash id;
+    while (WorkStack_Pop(&x->ws, &id)) {
         ArenaTemp t = ScratchGet(0, 0);
         ObjKind kind;
         String8 payload = Store_Get(t.arena, r, id, &kind);
@@ -232,13 +224,10 @@ internal void reach_worker(void *p) {
             for (u64 i = 0; i < nd.count; i++) dst[i] = nd.v[i].id;
             if (nd.level == 1) { mark = dst; nmark = nd.count; } else { push = dst; npush = nd.count; }
         }
-
-        OS_SyncLock(x->sync);
+        WorkStack_Lock(&x->ws);
         for (u64 i = 0; i < nmark; i++) HashSetInsert(x->arena, x->seen, mark[i]);
-        for (u64 i = 0; i < npush; i++) walk_push(x->arena, &x->stack, &x->top, &x->cap, push[i]);
-        x->active--;
-        if ((npush && x->waiting) || (!x->top && !x->active)) OS_SyncWakeAll(x->sync);
-        OS_SyncUnlock(x->sync);
+        for (u64 i = 0; i < npush; i++) reach_push(x, push[i]);
+        WorkStack_Finish(&x->ws);
         ScratchRelease(t);
     }
 }
@@ -291,10 +280,10 @@ internal HashSet reachable(Arena *arena, Repo *r, u64 *roots_out) {
         }
     }
 
-    ReachCtx x = { .r = r, .arena = arena, .seen = &seen, .stack = stack, .top = top, .cap = cap };
-    x.sync = OS_SyncAlloc();
-    OS_ParallelRun((u32)Clamp(1, (u64)r->threads, 8), reach_worker, &x);
-    OS_SyncFree(x.sync);
+    ReachCtx x = { .r = r, .arena = arena, .seen = &seen };
+    WorkStack_Init(&x.ws, arena, sizeof(Hash));
+    for (u64 i = 0; i < top; i++) reach_push(&x, stack[i]);
+    WorkStack_Run(&x.ws, (u32)Clamp(1, (u64)r->threads, 8), reach_worker, &x);
     *roots_out = roots;
     return seen;
 }

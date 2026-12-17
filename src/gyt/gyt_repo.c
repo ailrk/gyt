@@ -1260,3 +1260,59 @@ FileList Repo_CommitFiles(Repo *r, Hash commit) {
     ScratchRelease(t);
     return Repo_FlattenTree(r, tree);
 }
+
+/* ------------------------------------------------------------------ */
+/* shared work stack (see gyt.h) */
+
+void WorkStack_Init(WorkStack *ws, Arena *arena, u32 item_size) {
+    MemZero(ws, sizeof(*ws));
+    ws->arena = arena;
+    ws->item  = item_size;
+}
+
+void WorkStack_Push(WorkStack *ws, void const *item) {
+    if (ws->count == ws->cap) {
+        u64 cap = ws->cap ? ws->cap * 2 : 1024;
+        u8 *v = (u8*)ArenaPushAligned(ws->arena, cap * ws->item, 8);
+        if (ws->count) MemCopy(v, ws->v, ws->count * ws->item);
+        ws->v = v;
+        ws->cap = cap;
+    }
+    MemCopy(ws->v + ws->count * ws->item, item, ws->item);
+    ws->count++;
+    ws->pushed_since++;
+}
+
+void WorkStack_Run(WorkStack *ws, u32 threads, OS_ThreadFn *worker, void *ctx) {
+    if (!ws->count) return;
+    ws->sync = OS_SyncAlloc();
+    OS_ParallelRun(Max(threads, 1u), worker, ctx);
+    OS_SyncFree(ws->sync);
+    ws->sync = 0;
+}
+
+b32 WorkStack_Pop(WorkStack *ws, void *out) {
+    OS_SyncLock(ws->sync);
+    while (!ws->count && ws->active) { ws->waiting++; OS_SyncWait(ws->sync); ws->waiting--; }
+    if (!ws->count) {                                  /* nothing queued, nobody working: done */
+        OS_SyncWakeAll(ws->sync);
+        OS_SyncUnlock(ws->sync);
+        return b_false;
+    }
+    ws->count--;
+    MemCopy(out, ws->v + ws->count * ws->item, ws->item);
+    ws->active++;
+    OS_SyncUnlock(ws->sync);
+    return b_true;
+}
+
+void WorkStack_Lock(WorkStack *ws) {
+    OS_SyncLock(ws->sync);
+    ws->pushed_since = 0;
+}
+
+void WorkStack_Finish(WorkStack *ws) {
+    ws->active--;
+    if ((ws->pushed_since && ws->waiting) || (!ws->count && !ws->active)) OS_SyncWakeAll(ws->sync);
+    OS_SyncUnlock(ws->sync);
+}

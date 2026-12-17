@@ -267,22 +267,11 @@ typedef struct { Hash id; u64 size; u8 kind; u8 skip; } WalkItem;   /* kind: Obj
 
 typedef struct {
     Walk     *w;
-    OS_Sync  *sync;
-    WalkItem *q;
-    u64       count, cap;
-    u32       active, waiting;
+    WorkStack ws;               /* of WalkItem */
 } WalkPar;
 
-/* with the lock held */
-internal void wp_push(WalkPar *p, WalkItem it) {
-    if (p->count == p->cap) {
-        u64 cap = p->cap ? p->cap * 2 : 1024;
-        WalkItem *v = PushArrayNoZero(p->w->arena, WalkItem, cap);
-        if (p->count) MemCopy(v, p->q, sizeof(WalkItem) * p->count);
-        p->q = v; p->cap = cap;
-    }
-    p->q[p->count++] = it;
-}
+/* with the lock held (or before the workers start) */
+internal void wp_push(WalkPar *p, WalkItem it) { WorkStack_Push(&p->ws, &it); }
 
 /* with the lock held: a file entry (whole: a small file stored as its one chunk) */
 internal void wp_file(WalkPar *p, Hash id, u64 size, b32 whole) {
@@ -310,14 +299,8 @@ internal void wp_node(WalkPar *p, Hash id, b32 skip) {
 internal void walk_worker(void *arg) {
     WalkPar *p = (WalkPar*)arg;
     Walk *w = p->w;
-    for (;;) {
-        OS_SyncLock(p->sync);
-        while (!p->count && p->active) { p->waiting++; OS_SyncWait(p->sync); p->waiting--; }
-        if (!p->count) { OS_SyncWakeAll(p->sync); OS_SyncUnlock(p->sync); return; }   /* nothing queued, nobody working: done */
-        WalkItem it = p->q[--p->count];
-        p->active++;
-        OS_SyncUnlock(p->sync);
-
+    WalkItem it;
+    while (WorkStack_Pop(&p->ws, &it)) {
         ArenaTemp t = ScratchGet(0, 0);
         Tree tree = {0};
         Manifest m = {0};
@@ -329,12 +312,13 @@ internal void walk_worker(void *arg) {
             for (u64 i = 0; i < tree.count; i++) {
                 whole[i] = tree.entries[i].kind != Entry_Dir && Repo_IsWholeFile(w->r, tree.entries[i].id, tree.entries[i].size);
             }
+        } else if (it.kind == Obj_Manifest) {
+            m = Manifest_Decode(t.arena, Store_GetKind(t.arena, w->r, it.id, Obj_Manifest));
+        } else {
+            n = Node_Decode(t.arena, Store_GetKind(t.arena, w->r, it.id, Obj_Node));
         }
-        else if (it.kind == Obj_Manifest) m = Manifest_Decode(t.arena, Store_GetKind(t.arena, w->r, it.id, Obj_Manifest));
-        else n = Node_Decode(t.arena, Store_GetKind(t.arena, w->r, it.id, Obj_Node));
 
-        OS_SyncLock(p->sync);
-        u64 before = p->count;
+        WorkStack_Lock(&p->ws);
         if (it.kind == Obj_Tree) {
             for (u64 i = 0; i < tree.count; i++) {
                 if (tree.entries[i].kind == Entry_Dir) wp_tree(p, tree.entries[i].id);
@@ -350,20 +334,9 @@ internal void walk_worker(void *arg) {
                 else walk_chunk(w, n.v[i].id, it.skip);
             }
         }
-        p->active--;
-        if ((p->count > before && p->waiting) || (!p->count && !p->active)) OS_SyncWakeAll(p->sync);
-        OS_SyncUnlock(p->sync);
+        WorkStack_Finish(&p->ws);
         ScratchRelease(t);
     }
-}
-
-/* everything under the queued roots */
-internal void walk_content(WalkPar *p) {
-    if (!p->count) return;
-    p->sync = OS_SyncAlloc();
-    u32 threads = (u32)Clamp(1, (u64)p->w->r->threads, 8);
-    OS_ParallelRun(threads, walk_worker, p);
-    OS_SyncFree(p->sync);
 }
 
 /* tree and manifest ids under a tree we know the other side has: mark seen */
@@ -400,6 +373,7 @@ internal void walk_run(Walk *w, Hash *tips, u64 ntips, Hash *haves, u64 nhaves) 
         ScratchRelease(t);
     }
     WalkPar par = { .w = w };
+    WorkStack_Init(&par.ws, w->arena, sizeof(WalkItem));
     for (u64 i = 0; i < ntips; i++) if (!HashIsZero(tips[i])) hv_push(w->arena, &stack, tips[i]);
     while (stack.count) {
         Hash id = stack.v[--stack.count];
@@ -411,7 +385,7 @@ internal void walk_run(Walk *w, Hash *tips, u64 ntips, Hash *haves, u64 nhaves) 
         wp_tree(&par, c.tree);                    /* queued; walked below, in parallel */
         ScratchRelease(t);
     }
-    walk_content(&par);
+    WorkStack_Run(&par.ws, (u32)Clamp(1, (u64)r->threads, 8), walk_worker, &par);
 }
 
 ObjList Proto_Needed(Arena *arena, Repo *r, Hash *tips, u64 ntips, Hash *haves, u64 nhaves) {

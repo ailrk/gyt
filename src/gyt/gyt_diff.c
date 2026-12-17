@@ -823,18 +823,26 @@ internal FileStat file_stat(Arena *arena, Repo *r, Change *c, DiffOpts *opts) {
     Blob ba = side_blob(t.arena, r, c->a, opts->a_work), bb = side_blob(t.arena, r, c->b, opts->b_work);
     fs.a_size = ba.size; fs.b_size = bb.size;
     if (c->kind == Ch_Ren && HashMatch(c->a->content, c->b->content)) { ScratchRelease(t); return fs; }
-    i32 at = text_attr(r, Change_Path(c));
-    if (at < 0 && ba.size <= MB(1) && bb.size <= MB(1)) {
-        /* small files: read each side once and sniff what was read (sniffing
-         * first read every small file twice). Bigger ones are sniffed first,
-         * so a binary isn't read whole for nothing. */
-        String8 da = Blob_Read(t.arena, r, &ba, 0, ba.size), db = Blob_Read(t.arena, r, &bb, 0, bb.size);
-        if (sniff_data(r, &ba, da) && sniff_data(r, &bb, db)) text_diff(0, t.arena, da, db, &fs.ins, &fs.del);
-        else fs.binary = b_true;
-    } else if (at == 1 || (at < 0 && is_text(t.arena, r, Change_Path(c), &ba, &bb))) {
-        text_diff(0, t.arena, Blob_Read(t.arena, r, &ba, 0, ba.size), Blob_Read(t.arena, r, &bb, 0, bb.size), &fs.ins, &fs.del);
-    } else {
+    /* text or binary: the attributes, else a sniff. Small files are read
+     * once and sniffed from what was read (sniffing first read every small
+     * file twice); bigger ones are sniffed first, so a binary isn't read
+     * whole for nothing. */
+    i32 text = text_attr(r, Change_Path(c));
+    String8 da = {0}, db = {0};
+    b32 have = b_false;
+    if (text < 0 && ba.size <= MB(1) && bb.size <= MB(1)) {
+        da = Blob_Read(t.arena, r, &ba, 0, ba.size);
+        db = Blob_Read(t.arena, r, &bb, 0, bb.size);
+        have = b_true;
+        text = sniff_data(r, &ba, da) && sniff_data(r, &bb, db);
+    } else if (text < 0) {
+        text = sniff_text(t.arena, r, &ba) && sniff_text(t.arena, r, &bb);
+    }
+    if (!text) {
         fs.binary = b_true;
+    } else {
+        if (!have) { da = Blob_Read(t.arena, r, &ba, 0, ba.size); db = Blob_Read(t.arena, r, &bb, 0, bb.size); }
+        text_diff(0, t.arena, da, db, &fs.ins, &fs.del);
     }
     ScratchRelease(t);
     return fs;
