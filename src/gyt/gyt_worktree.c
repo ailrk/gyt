@@ -17,13 +17,18 @@
  *
  *   per batch (bounded by open fds and bytes):
  *     serial    expand manifest, create tmp file next to the target, size it
- *     parallel  jobs of ~4 MiB of chunks: read (hash-verified), pwrite at offset
- *     parallel  hash the written tmp files in 1 MiB blocks -> content hash
- *     serial    compare content, chmod, rename into place
+ *     parallel  jobs of 4 MiB windows, aligned to the content hash's 1 MiB
+ *               blocks: gather the window from its chunks (hash-verified),
+ *               one pwrite, then hash the window's blocks from the same buffer
+ *     serial    compare the content hash, chmod, rename into place
+ *
+ * The content hash is computed from the bytes handed to the kernel. (It
+ * used to map each file back and hash it again: twice the I/O and the
+ * mapped memory for a big file, and it only ever re-read the page cache.)
  */
 
 #define OUT_BATCH_FILES 256
-#define OUT_JOB_BYTES   MB(4)
+#define OUT_JOB_BYTES   MB(4)     /* a multiple of CONTENT_BLOCK */
 
 typedef struct {
     FileRef  *f;
@@ -31,13 +36,12 @@ typedef struct {
     i32       fd;
     Manifest  m;
     u64      *offs;
-    OS_Map    map;      /* tmp file, mapped for verification */
     u32       mode;
     Hash     *blocks;
     b32       placed;   /* renamed into place */
 } OutFile;
 
-typedef struct { u32 file; u64 lo, hi; } OutJob;   /* chunk range, or block range */
+typedef struct { u32 file; u64 lo, hi; } OutJob;   /* a byte window of one file */
 
 typedef struct {
     Repo    *r;
@@ -62,25 +66,24 @@ internal void out_write_worker(void *p) {
         if (i >= c->job_count) break;
         OutJob  *j = &c->jobs[i];
         OutFile *o = &c->files[j->file];
-        for (u64 k = j->lo; k < j->hi; k++) {
-            ArenaTemp t = ScratchGet(0, 0);
-            String8 data = Store_GetKind(t.arena, c->r, o->m.chunks[k].id, Obj_Chunk);
+        ArenaTemp t = ScratchGet(0, 0);
+        u8 *buf = PushArrayNoZero(t.arena, u8, j->hi - j->lo);
+        /* the first chunk ending past the window's start */
+        u64 lo = 0, hi = o->m.chunk_count;
+        while (lo < hi) { u64 mid = (lo + hi) / 2; if (o->offs[mid + 1] <= j->lo) lo = mid + 1; else hi = mid; }
+        for (u64 k = lo; k < o->m.chunk_count && o->offs[k] < j->hi; k++) {
+            ArenaTemp ct = ScratchGet(&t.arena, 1);
+            String8 data = Store_GetKind(ct.arena, c->r, o->m.chunks[k].id, Obj_Chunk);
             if (data.size != o->m.chunks[k].len) OS_DieF("chunk length mismatch in %.*s", Str8Expand(o->f->path));
-            if (!OS_FileWriteAt(o->fd, data, o->offs[k])) OS_DieF("cannot write %.*s", Str8Expand(o->tmp));
-            ScratchRelease(t);
+            u64 a = Max(o->offs[k], j->lo), b = Min(o->offs[k + 1], j->hi);
+            MemCopy(buf + (a - j->lo), data.str + (a - o->offs[k]), b - a);
+            ScratchRelease(ct);
         }
-    }
-}
-
-internal void out_hash_worker(void *p) {
-    OutCtx *c = (OutCtx*)p;
-    for (;;) {
-        u64 i = AtomicFetchAdd(&c->next, 1);
-        if (i >= c->job_count) break;
-        OutJob  *j = &c->jobs[i];
-        OutFile *o = &c->files[j->file];
-        String8 d = o->map.data;
-        o->blocks[j->lo] = HashBytes(Str8Substr(d, j->lo * CONTENT_BLOCK, Min(d.size, (j->lo + 1) * CONTENT_BLOCK)));
+        if (!OS_FileWriteAt(o->fd, Str8(buf, j->hi - j->lo), j->lo)) OS_DieF("cannot write %.*s", Str8Expand(o->tmp));
+        for (u64 at = j->lo; at < j->hi; at += CONTENT_BLOCK) {
+            o->blocks[at / CONTENT_BLOCK] = HashBytes(Str8(buf + (at - j->lo), Min((u64)CONTENT_BLOCK, j->hi - at)));
+        }
+        ScratchRelease(t);
     }
 }
 
@@ -127,38 +130,17 @@ internal void materialize_batch(Repo *r, FileRef **files, u64 count) {
         Store_Prefetch(r, ids, k);
     }
 
-    /* write */
-    c.jobs = PushArrayNoZero(ba, OutJob, jobs);
+    /* write and hash, window by window */
+    c.jobs = PushArrayNoZero(ba, OutJob, jobs + 1);
     for (u64 i = 0; i < count; i++) {
         OutFile *o = &c.files[i];
-        for (u64 lo = 0; lo < o->m.chunk_count;) {
-            u64 hi = lo, bytes = 0;
-            while (hi < o->m.chunk_count && (hi == lo || bytes < OUT_JOB_BYTES)) bytes += o->m.chunks[hi++].len;
-            c.jobs[c.job_count++] = (OutJob){ (u32)i, lo, hi };
-            lo = hi;
+        o->blocks = PushArrayNoZero(ba, Hash, o->m.size / CONTENT_BLOCK + 1);
+        for (u64 lo = 0; lo < o->m.size; lo += OUT_JOB_BYTES) {
+            c.jobs[c.job_count++] = (OutJob){ (u32)i, lo, Min(o->m.size, lo + OUT_JOB_BYTES) };
         }
     }
     OS_ParallelRun((u32)Min((u64)r->io_threads, Max(c.job_count, 1ull)), out_write_worker, &c);
-
-    /* verify: content hash of what landed on disk */
-    u64 blocks = 0;
-    for (u64 i = 0; i < count; i++) {
-        OutFile *o = &c.files[i];
-        OS_Close(o->fd);
-        o->map = OS_FileMap(o->tmp);
-        if (!o->map.ok) OS_DieF("cannot read back %.*s", Str8Expand(o->tmp));
-        u64 nb = (o->m.size + CONTENT_BLOCK - 1) / CONTENT_BLOCK;
-        o->blocks = PushArrayNoZero(ba, Hash, nb + 1);
-        blocks += nb;
-    }
-    c.jobs = PushArrayNoZero(ba, OutJob, blocks + 1);
-    c.job_count = 0;
-    c.next = 0;
-    for (u64 i = 0; i < count; i++) {
-        u64 nb = (c.files[i].m.size + CONTENT_BLOCK - 1) / CONTENT_BLOCK;
-        for (u64 b = 0; b < nb; b++) c.jobs[c.job_count++] = (OutJob){ (u32)i, b, b + 1 };
-    }
-    OS_ParallelRun((u32)Min((u64)r->threads, Max(c.job_count, 1ull)), out_hash_worker, &c);
+    for (u64 i = 0; i < count; i++) OS_Close(c.files[i].fd);
 
     /* attribute files go in first: they decide the modes of the rest (a
      * lockable file is checked out read-only) */
@@ -171,7 +153,6 @@ internal void materialize_batch(Repo *r, FileRef **files, u64 count) {
             b32 is_attr = Str8Match(base, Str8Lit(".gitattributes")) || Str8Match(base, Str8Lit(".gytattributes"));
             if (is_attr != (pass == 0)) continue;
             Hash got = ContentFromBlocks(o->m.size, o->blocks, (o->m.size + CONTENT_BLOCK - 1) / CONTENT_BLOCK);
-            OS_FileUnmap(o->map);
             if (!HashMatch(got, o->m.content)) {
                 OS_FileDelete(o->tmp);
                 OS_DieF("content hash mismatch rebuilding %.*s", Str8Expand(o->f->path));
