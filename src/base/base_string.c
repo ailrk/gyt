@@ -57,11 +57,11 @@ usize Str8FindSubstr(String8 hay, String8 needle) {
 }
 
 b32 Str8Match(String8 a, String8 b) {
-    return a.size == b.size && MemMatch(a.str, b.str, a.size);
+    return a.size == b.size && (!a.size || MemMatch(a.str, b.str, a.size));
 }
 
 b32 Str8HasPrefix(String8 s, String8 prefix) {
-    return prefix.size <= s.size && MemMatch(s.str, prefix.str, prefix.size);
+    return prefix.size <= s.size && (!prefix.size || MemMatch(s.str, prefix.str, prefix.size));
 }
 
 i32 Str8Cmp(String8 a, String8 b) {

@@ -451,6 +451,14 @@ Refs are files holding an id, like git's loose refs: `refs/heads/<branch>`,
 `ref: refs/heads/<branch>` or a commit id (detached). A ref may itself hold
 `ref: <other>`; `refs/remotes/origin/HEAD` uses this.
 
+Every ref write is a compare-and-swap, as in git's ref transactions. The
+writer takes `<ref>.lock` (waiting up to a second for another writer) and
+checks the ref still holds what this process read from it earlier; if
+another process moved it in between, the write is refused and nothing
+changes. Two commits racing on one branch can't drop each other: one of them
+fails with a message. Each process remembers the refs it read, so callers
+don't pass old values around.
+
 Revision syntax follows git: `HEAD`, `@`, branch, tag, remote branch, a
 unique hex prefix of at least four digits, then any chain of `~N`, `^`, and
 `^N`. Names are looked up in git's order (`refs/<name>`, then tags, heads,
@@ -507,6 +515,27 @@ it hadn't touched.)
 **Refresh.** Whenever gyt hashes a tracked file because its timestamp
 changed and finds the content unchanged (a `touch`, a copy that preserved
 bytes), it writes the new timestamp into the index. Git does the same.
+
+Several gyt processes may run in one repository at once (an editor polls
+`status`, the user runs `add`). The index is protected like git's, by
+`.gyt/index.lock`:
+
+- **Commands that change the index** (add, rm, mv, commit, restore, reset,
+  checkout, switch, merge, stash, rebase, cherry-pick, revert,
+  sparse-checkout, clone, pull) take the lock when they first read the
+  index and hold it to the end. Another such command waits up to a second,
+  then gives up with git's "index.lock: File exists" message.
+- **Other commands** (status, diff, ...) only refresh stat info. They save
+  it if they can take the lock and the index is still the one they read;
+  otherwise they skip the save. It is only a cache, and the next command
+  redoes it.
+- **A save of real changes** that finds the index changed under it is
+  refused, rather than overwriting the other process's work.
+- **Changing the working tree** takes the lock first. If the index changed
+  since it was read, the command stops before touching a file.
+- **Lock files are removed** when the process exits, dies or is
+  interrupted. A rebase `exec` step releases the lock while its command
+  runs, and reads the index and refs again afterwards.
 
 ### 4.2 Scanning and ignore rules
 

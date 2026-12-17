@@ -40,6 +40,9 @@ void    OS_EPrintF(char const *fmt, ...) __attribute__((format(printf, 1, 2))); 
  * into a failed case instead of killing the run */
 typedef void OS_DieHook(String8 msg);
 void    OS_SetDieHook(OS_DieHook *hook);
+void    OS_RemoveOnExit(String8 path);   /* lock files: removed on exit, die or a fatal signal */
+void    OS_KeepOnExit(String8 path);     /* forget it (it was removed or renamed normally) */
+void    OS_ExitCleanup(void);            /* main, before returning */
 void    OS_PrintF(char const *fmt, ...) __attribute__((format(printf, 1, 2)));
 
 /* files */

@@ -11,6 +11,7 @@
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <signal.h>
+#include <string.h>
 #include <sys/socket.h>
 #include <netdb.h>
 #include <netinet/in.h>
@@ -56,9 +57,58 @@ void OS_Print(String8 s) { OS_WriteAll(OS_STDOUT, s); }
 global OS_DieHook *g_die_hook;
 void OS_SetDieHook(OS_DieHook *hook) { g_die_hook = hook; }
 
+/* lock files to remove however the process ends: exit, die or a signal.
+ * Fixed C strings, so the signal handler only calls unlink(). */
+#define CLEANUP_MAX 16
+global char g_cleanup[CLEANUP_MAX][4096];
+global volatile sig_atomic_t g_cleanup_used[CLEANUP_MAX];
+
+internal void cleanup_run(void) {
+    for (u32 i = 0; i < CLEANUP_MAX; i++) if (g_cleanup_used[i]) { unlink(g_cleanup[i]); g_cleanup_used[i] = 0; }
+}
+
+internal void cleanup_signal(int sig) {
+    cleanup_run();
+    signal(sig, SIG_DFL);
+    raise(sig);
+}
+
+void OS_RemoveOnExit(String8 path) {
+    static b32 handlers;
+    if (!handlers) {
+        handlers = b_true;
+        int sigs[] = { SIGINT, SIGTERM, SIGHUP, SIGQUIT };
+        for (u32 k = 0; k < ArrayCount(sigs); k++) {
+            struct sigaction sa = {0}, old = {0};
+            sigaction(sigs[k], 0, &old);
+            if (old.sa_handler == SIG_IGN) continue;      /* stay ignored (nohup) */
+            sa.sa_handler = cleanup_signal;
+            sigemptyset(&sa.sa_mask);
+            sigaction(sigs[k], &sa, 0);
+        }
+    }
+    if (path.size >= sizeof(g_cleanup[0])) return;
+    for (u32 i = 0; i < CLEANUP_MAX; i++) {
+        if (g_cleanup_used[i]) continue;
+        MemCopy(g_cleanup[i], path.str, path.size);
+        g_cleanup[i][path.size] = 0;
+        g_cleanup_used[i] = 1;
+        return;
+    }
+}
+
+void OS_KeepOnExit(String8 path) {
+    for (u32 i = 0; i < CLEANUP_MAX; i++) {
+        if (g_cleanup_used[i] && strlen(g_cleanup[i]) == path.size && MemMatch(g_cleanup[i], path.str, path.size)) g_cleanup_used[i] = 0;
+    }
+}
+
+void OS_ExitCleanup(void) { cleanup_run(); }
+
 /* like git: "fatal: ..." on stderr, exit 128 */
 void OS_Die(String8 msg) {
     if (g_die_hook) g_die_hook(msg);
+    cleanup_run();
     OS_SyncBatchEnd();
     OS_WriteAll(OS_STDERR, Str8Lit("fatal: "));
     OS_WriteAll(OS_STDERR, msg);
@@ -495,7 +545,7 @@ void OS_SleepMs(u32 ms) {
 i32  OS_GetPid(void)     { return (i32)getpid(); }
 b32  OS_ProcessAlive(i32 pid) { return pid > 0 && (kill(pid, 0) == 0 || errno == EPERM); }
 b32  OS_IsTerminal(i32 fd) { return isatty(fd) == 1; }
-void OS_Exit(i32 code)   { _exit(code); }
+void OS_Exit(i32 code)   { cleanup_run(); _exit(code); }
 
 typedef struct { OS_ThreadFn *fn; void *ctx; } os_thread_start;
 

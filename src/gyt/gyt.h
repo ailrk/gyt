@@ -200,6 +200,9 @@ typedef struct {
     FileList   index;      /* the staging area */
     u64        index_cap;
     b32        index_loaded, index_dirty;
+    b32        index_modified; /* entries changed (not just stat info or cached trees): a save must not be dropped */
+    b32        index_locked;   /* this process holds .gyt/index.lock */
+    Hash       index_sum;      /* identity of the index file as read or last written (its trailer) */
     Hash       index_tree;     /* the tree the index equals, if index_tree_ok (saved in the index header) */
     b32        index_tree_ok;
     IndexDir  *index_dirs;     /* the same per directory, sorted by prefix (git's cache-tree) */
@@ -224,6 +227,7 @@ typedef struct {
     u32        lazy_lock;
     PackState  packs;
     String8    reflog_msg;    /* why refs are moving, for the reflog (Repo_SetReflogMsg) */
+    struct RefSeen *refs_seen[64]; /* refs as this process read them: writes refuse if someone moved one since */
     /* loose objects written but not yet flushed (Store_Durable) */
     u32        dur_lock;
     u64        dur_count, dur_cap;
@@ -431,6 +435,16 @@ Chunker  Repo_ChunkerFor(Repo *r, String8 path);             /* default or gyt-c
 void     Index_Load(Repo *r);
 void     Index_Save(Repo *r);                                  /* if dirty */
 void     Index_ForgetTrees(Repo *r);                          /* the entries were replaced wholesale */
+/* .gyt/index.lock, like git's. Commands take it before they change the
+ * working tree (Worktree_Write/Remove do), and die then, before touching
+ * anything, if another process changed the index since it was read. A save
+ * takes it too: a save of stat info only is skipped when the index changed
+ * meanwhile or is locked; a save of real changes dies instead. */
+void     Index_Lock(Repo *r);
+void     Index_HoldForCommand(void);                         /* main: this command changes the index; lock from its first read on */
+void     Index_Unlock(Repo *r);                               /* release without saving (before running a child) */
+void     Index_Reread(Repo *r);                               /* a child may have changed it: load again when needed */
+void     Repo_ForgetRefs(Repo *r);                            /* the same for refs (rebase's exec) */
 b32      Index_DirTree(Repo *r, String8 prefix, Hash *out);   /* cached tree of "dir/", if unchanged */
 u64      Index_DirsUnder(Repo *r, String8 prefix, IndexDir **first);   /* cached dirs under it, itself included */
 void     Index_Put(Repo *r, FileRef f);                        /* add or replace */

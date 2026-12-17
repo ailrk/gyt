@@ -658,4 +658,36 @@ kill $holder 2>/dev/null; rm -f .gyt/gc.pid
 gyt gc --prune=bogus 2>/dev/null && fail "bad --prune value"
 ok "gc"
 
+# --- several gyt processes at once: index.lock and ref compare-and-swap
+cd "$T" && mkdir lk && cd lk && gyt init -q && echo a > a && gyt add a && gyt commit -qm base
+: > .gyt/index.lock
+echo b > b
+gyt add b 2>err.txt && fail "add waits for index.lock, then refuses"
+grep -q "index.lock': File exists" err.txt || fail "index.lock message"
+touch a && gyt status --short >/dev/null || fail "status works while the index is locked"
+rm .gyt/index.lock && gyt add b && [ ! -e .gyt/index.lock ] || fail "add after the lock is gone"
+: > .gyt/refs/heads/master.lock
+gyt commit -qm b 2>err.txt && fail "commit refuses a locked branch"
+grep -q "cannot lock ref 'refs/heads/master'" err.txt || fail "ref lock message"
+rm .gyt/refs/heads/master.lock && gyt commit -qm b || fail "commit after the ref lock is gone"
+# a status that read the index before an add saved it doesn't undo the add
+( end=$(( $(date +%s) + 3 )); while [ "$(date +%s)" -lt "$end" ]; do touch a; gyt status >/dev/null 2>&1; done ) &
+for i in 1 2 3 4 5 6 7 8 9 10; do echo $i > r$i; gyt add r$i 2>/dev/null || true; done; wait
+for i in 1 2 3 4 5 6 7 8 9 10; do [ "$(gyt ls-files r$i)" = r$i ] || fail "staged r$i survives a concurrent status"; done
+# two commits at once: both land, or the loser says so; none is silently dropped
+before=$(gyt log --oneline | wc -l); okc=0
+for i in 1 2 3 4 5; do
+    gyt commit -q --allow-empty -m x$i 2>/dev/null & p1=$!
+    gyt commit -q --allow-empty -m y$i 2>/dev/null & p2=$!
+    wait $p1 && okc=$((okc + 1)); wait $p2 && okc=$((okc + 1))
+done
+[ "$(gyt log --oneline | wc -l)" = $((before + okc)) ] || fail "every successful commit is on the branch"
+# rebase exec: what the command commits stays
+printf '#!/bin/sh\nsed -i "/^pick/a exec echo e > e\\$\\$ \\&\\& %s add -A \\&\\& %s commit -qm exec" "$1"\n' "$GYT" "$GYT" > "$T/seqed"; chmod +x "$T/seqed"
+GYT_SEQUENCE_EDITOR="$T/seqed" gyt rebase -q -i HEAD~2 >/dev/null 2>&1 || fail "rebase with exec"
+[ "$(gyt log --oneline -4 | grep -c ' exec$')" = 2 ] && [ -z "$(gyt status --short)" ] || fail "exec's commits survive the rebase"
+ls .gyt/*.lock .gyt/refs/heads/*.lock 2>/dev/null && fail "no lock files left behind"
+rm -f err.txt
+ok "concurrent processes"
+
 printf '%d passed\n' "$pass"

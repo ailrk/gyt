@@ -217,6 +217,7 @@ i32 Cmd_Mv(Arena *arena, String8 *args, u32 count) {
         }
         if (dry) { OS_PrintF("Renaming %.*s to %.*s\n", Str8Expand(src), Str8Expand(to)); continue; }
         String8 to_abs = Str8PathJoin(arena, r->root, to);
+        Index_Lock(r);                            /* before the first file moves */
         if (!OS_Rename(Str8PathJoin(arena, r->root, src), to_abs)) OS_DieF("renaming '%.*s' failed", Str8Expand(src));
         /* move the index entries: collect first, the index reorders as we go */
         FileRef *moved = PushArrayNoZero(arena, FileRef, r->index.count + 1);

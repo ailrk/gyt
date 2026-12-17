@@ -182,6 +182,7 @@ internal void materialize_batch(Repo *r, FileRef **files, u64 count) {
 }
 
 void Worktree_Write(Repo *r, FileRef **files, u64 count) {
+    if (count) Index_Lock(r);                     /* the working tree is about to change */
     for (u64 lo = 0; lo < count;) {
         u64 hi = lo, bytes = 0;
         while (hi < count && hi - lo < OUT_BATCH_FILES && (hi == lo || bytes + files[hi]->size <= r->batch_bytes)) {
@@ -194,6 +195,7 @@ void Worktree_Write(Repo *r, FileRef **files, u64 count) {
 }
 
 void Worktree_Remove(Repo *r, String8 rel) {
+    Index_Lock(r);
     ArenaTemp scratch = ScratchGet(0, 0);
     OS_FileDelete(Str8PathJoin(scratch.arena, r->root, rel));
     for (String8 dir = Str8PathDir(rel); dir.size; dir = Str8PathDir(dir)) {

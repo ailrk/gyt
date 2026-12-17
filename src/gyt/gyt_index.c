@@ -629,8 +629,91 @@ internal void index_load_binary(Repo *r, String8 s, u64 index_mtime) {
     r->index_dir_count = nd;
 }
 
+/* the index file's identity: its trailer (a checksum of the rest), or a
+ * hash of the whole file in the old text format; zero if there is none */
+internal Hash index_id_of(String8 s) {
+    Hash h = {0};
+    if (s.size >= INDEX_HDR + 32 && MemMatch(s.str, INDEX_MAGIC3, 12)) MemCopy(h.b, s.str + s.size - 32, 32);
+    else if (s.size) h = HashBytes(s);
+    return h;
+}
+
+/* the same, of the file on disk now, reading only its ends when binary */
+internal Hash index_disk_id(Repo *r) {
+    ArenaTemp t = ScratchGet(0, 0);
+    String8 path = index_path(t.arena, r);
+    u64 size = OS_StatPath(path).size;
+    Hash h = {0};
+    u8 head[12];
+    i32 fd = size >= INDEX_HDR + 32 ? OS_FileOpenRead(path) : -1;
+    if (fd >= 0 && OS_FileReadAt(fd, head, 12, 0) && MemMatch(head, INDEX_MAGIC3, 12) && OS_FileReadAt(fd, h.b, 32, size - 32)) {
+        /* binary: the trailer */
+    } else {
+        h = index_id_of(OS_FileRead(t.arena, path));
+    }
+    if (fd >= 0) OS_Close(fd);
+    ScratchRelease(t);
+    return h;
+}
+
+global b32 g_index_hold;
+void Index_HoldForCommand(void) { g_index_hold = b_true; }
+
+internal String8 index_lock_path(Arena *arena, Repo *r) { return Str8PathJoin(arena, r->dir, Str8Lit("index.lock")); }
+
+/* .gyt/index.lock, waiting up to wait_ms for another process to finish */
+internal b32 index_lock_take(Repo *r, u32 wait_ms) {
+    if (r->index_locked) return b_true;
+    ArenaTemp t = ScratchGet(0, 0);
+    String8 path = index_lock_path(t.arena, r);
+    i32 fd = -1;
+    for (u32 waited = 0;; waited += 10) {
+        fd = OS_FileCreateExclusive(path, 0644);
+        if (fd >= 0 || waited >= wait_ms) break;
+        OS_SleepMs(10);
+    }
+    if (fd >= 0) { OS_Close(fd); OS_RemoveOnExit(path); r->index_locked = b_true; }
+    ScratchRelease(t);
+    return fd >= 0;
+}
+
+void Index_Unlock(Repo *r) {
+    if (!r->index_locked) return;
+    ArenaTemp t = ScratchGet(0, 0);
+    String8 path = index_lock_path(t.arena, r);
+    OS_FileDelete(path);
+    OS_KeepOnExit(path);
+    r->index_locked = b_false;
+    ScratchRelease(t);
+}
+
+internal void index_die_locked(Repo *r) {
+    ArenaTemp t = ScratchGet(0, 0);
+    OS_DieF("Unable to create '%.*s': File exists.\n\nAnother gyt process seems to be running in this repository. If it\n"
+            "died, remove the file and try again.", Str8Expand(index_lock_path(t.arena, r)));
+}
+
+internal void index_die_changed(Repo *r, char const *what) {
+    Index_Unlock(r);
+    OS_DieF("the index was changed by another gyt process while this one ran; %s", what);
+}
+
+void Index_Lock(Repo *r) {
+    if (r->index_locked) return;
+    if (!index_lock_take(r, 1000)) index_die_locked(r);
+    if (!r->index_loaded) Index_Load(r);
+    else if (!HashMatch(index_disk_id(r), r->index_sum)) index_die_changed(r, "nothing was changed, run the command again");
+}
+
+void Index_Reread(Repo *r) {
+    Index_Unlock(r);
+    r->index_loaded = b_false;
+    r->index_dirty = r->index_modified = b_false;
+}
+
 void Index_Load(Repo *r) {
     if (r->index_loaded) return;
+    if (g_index_hold && !r->bare && !index_lock_take(r, 1000)) index_die_locked(r);
     r->index_loaded = b_true;
     String8 path = index_path(r->arena, r);
     /* racy entries, as in git: a file changed in the same timestamp tick
@@ -640,6 +723,8 @@ void Index_Load(Repo *r) {
     String8 s = OS_FileRead(r->arena, path);
     r->index.count = 0;
     r->index_dir_count = 0;
+    r->index_tree_ok = b_false;
+    r->index_sum = index_id_of(s);
     if (s.size >= 12 && MemMatch(s.str, INDEX_MAGIC3, 12)) index_load_binary(r, s, index_mtime);
     else index_load_text(r, s, index_mtime);
     if (!r->index.v) { r->index_cap = 64; r->index.v = PushArray(r->arena, FileRef, r->index_cap); }
@@ -648,6 +733,19 @@ void Index_Load(Repo *r) {
 
 void Index_Save(Repo *r) {
     if (!r->index_dirty) return;
+    if (!r->index_locked) {
+        /* only stat info or cached trees changed: another process's
+         * write wins, ours can wait for the next command */
+        b32 refresh = !r->index_modified;
+        if (!index_lock_take(r, refresh ? 0 : 1000)) {
+            if (refresh) { r->index_dirty = b_false; return; }
+            index_die_locked(r);
+        }
+        if (!HashMatch(index_disk_id(r), r->index_sum)) {
+            if (refresh) { Index_Unlock(r); r->index_dirty = b_false; return; }
+            index_die_changed(r, "nothing was saved, run the command again");
+        }
+    }
     Store_Durable(r);                             /* what the index names is on disk first */
     ArenaTemp scratch = ScratchGet(0, 0);
     u64 n = r->index.count, nd = 0, pbytes = 0;
@@ -691,7 +789,9 @@ void Index_Save(Repo *r) {
     MemCopy(buf + size - 32, sum.b, 32);
     if (!OS_FileWriteAtomic(index_path(scratch.arena, r), Str8(buf, size), 0644)) OS_Die(Str8Lit("unable to write index file"));
     ScratchRelease(scratch);
-    r->index_dirty = b_false;
+    r->index_sum = sum;
+    r->index_dirty = r->index_modified = b_false;
+    if (!g_index_hold) Index_Unlock(r);           /* a command that changes the index keeps it to the end */
 }
 
 /* ------------------------------------------------------------------ */
@@ -719,6 +819,7 @@ internal void dirs_invalidate(Repo *r, String8 path) {
 }
 
 void Index_ForgetTrees(Repo *r) {
+    r->index_modified = b_true;
     r->index_tree_ok = b_false;
     r->index_dir_count = 0;
     r->index_dirty = b_true;
@@ -745,7 +846,7 @@ void Index_Put(Repo *r, FileRef f) {
     f.tracked = b_true;
     f.ignored = b_false;
     u64 i = lower_bound(r->index, f.path);
-    r->index_dirty = b_true;
+    r->index_dirty = r->index_modified = b_true;
     dirs_invalidate(r, f.path);
     if (i < r->index.count && Str8Match(r->index.v[i].path, f.path)) { r->index.v[i] = f; return; }
     if (r->index.count == r->index_cap) {
@@ -766,7 +867,7 @@ void Index_Remove(Repo *r, String8 path) {
     if (i >= r->index.count || !Str8Match(r->index.v[i].path, path)) return;
     MemMove(&r->index.v[i], &r->index.v[i + 1], sizeof(FileRef) * (r->index.count - i - 1));
     r->index.count--;
-    r->index_dirty = b_true;
+    r->index_dirty = r->index_modified = b_true;
     dirs_invalidate(r, path);
 }
 

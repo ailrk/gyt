@@ -249,9 +249,83 @@ void Repo_WriteReflog(Repo *r, String8 full, ReflogEntry *v, u64 n) {
     ScratchRelease(t);
 }
 
+/* Refs as this process read them. A write takes <ref>.lock and refuses if
+ * the ref no longer holds what was read: compare-and-swap, as git's ref
+ * transactions, without passing old values through every caller. A ref is
+ * remembered at its first read; writes update what's remembered. */
+typedef struct RefSeen { struct RefSeen *next; String8 name, raw; } RefSeen;
+
+internal RefSeen **ref_slot(Repo *r, String8 name) {
+    u64 h = 1469598103934665603ull;
+    for (usize i = 0; i < name.size; i++) h = (h ^ name.str[i]) * 1099511628211ull;
+    return &r->refs_seen[h % ArrayCount(r->refs_seen)];
+}
+
+internal RefSeen *ref_seen_find(Repo *r, String8 name) {
+    for (RefSeen *s = *ref_slot(r, name); s; s = s->next) if (Str8Match(s->name, name)) return s;
+    return 0;
+}
+
+internal void ref_seen(Repo *r, String8 name, String8 raw, b32 overwrite) {
+    RefSeen *s = ref_seen_find(r, name);
+    if (s) { if (overwrite) s->raw = Str8Copy(r->arena, raw); return; }
+    s = PushStruct(r->arena, RefSeen);
+    s->name = Str8Copy(r->arena, name);
+    s->raw  = Str8Copy(r->arena, raw);
+    RefSeen **slot = ref_slot(r, name);
+    s->next = *slot;
+    *slot = s;
+}
+
+void Repo_ForgetRefs(Repo *r) { MemZero(r->refs_seen, sizeof(r->refs_seen)); }
+
+/* a ref file's contents, trimmed ("" if missing), remembered as read */
+internal String8 ref_read_raw(Arena *arena, Repo *r, String8 name) {
+    String8 s = Str8Trim(OS_FileRead(arena, Str8PathJoin(arena, r->dir, name)));
+    ref_seen(r, name, s, b_false);
+    return s;
+}
+
+/* take <ref>.lock (waiting up to a second for another writer) and check the
+ * ref still holds what this process read; returns the lock's path */
+internal String8 ref_lock(Arena *arena, Repo *r, String8 name, String8 *cur) {
+    String8 path = Str8PathJoin(arena, r->dir, name);
+    String8 lock = Str8Cat2(arena, path, Str8Lit(".lock"));
+    OS_MkDirP(Str8PathDir(path));
+    i32 fd = -1;
+    for (u32 waited = 0;; waited += 10) {
+        fd = OS_FileCreateExclusive(lock, 0644);
+        if (fd >= 0 || waited >= 1000) break;
+        OS_SleepMs(10);
+    }
+    if (fd < 0) OS_DieF("cannot lock ref '%.*s': '%.*s' exists.\n\nAnother gyt process seems to be running in this repository. If it\n"
+                        "died, remove the file and try again.", Str8Expand(name), Str8Expand(lock));
+    OS_Close(fd);
+    OS_RemoveOnExit(lock);
+    *cur = Str8Trim(OS_FileRead(arena, path));
+    RefSeen *s = ref_seen_find(r, name);
+    if (s && !Str8Match(s->raw, *cur)) {
+        OS_FileDelete(lock);
+        OS_KeepOnExit(lock);
+        OS_DieF("cannot update '%.*s': another gyt process moved it while this one ran; nothing was written", Str8Expand(name));
+    }
+    return lock;
+}
+
+/* write the ref under its lock, then release it */
+internal void ref_write_locked(Repo *r, String8 name, String8 lock, String8 body) {
+    ArenaTemp t = ScratchGet(0, 0);
+    b32 ok = OS_FileWriteAtomic(Str8PathJoin(t.arena, r->dir, name), body, 0644);
+    OS_FileDelete(lock);
+    OS_KeepOnExit(lock);
+    if (!ok) OS_DieF("cannot write ref %.*s", Str8Expand(name));
+    ref_seen(r, name, Str8Trim(body), b_true);
+    ScratchRelease(t);
+}
+
 /* the ref HEAD points at ("refs/heads/x"), or empty when detached */
 internal String8 head_target(Arena *arena, Repo *r) {
-    String8 s = Str8Trim(OS_FileRead(arena, Str8PathJoin(arena, r->dir, Str8Lit("HEAD"))));
+    String8 s = ref_read_raw(arena, r, Str8Lit("HEAD"));
     return Str8HasPrefix(s, Str8Lit("ref: ")) ? Str8Skip(s, 5) : Str8(0, 0);
 }
 
@@ -266,9 +340,9 @@ internal void reflog_ref_moved(Repo *r, String8 full, Hash old, Hash neu) {
 
 b32 Repo_ReadRef(Repo *r, String8 full, Hash *out) {
     ArenaTemp scratch = ScratchGet(0, 0);
-    String8 s = Str8Trim(OS_FileRead(scratch.arena, Str8PathJoin(scratch.arena, r->dir, full)));
+    String8 s = ref_read_raw(scratch.arena, r, full);
     for (u32 depth = 0; depth < 5 && Str8HasPrefix(s, Str8Lit("ref: ")); depth++) {     /* symbolic ref */
-        s = Str8Trim(OS_FileRead(scratch.arena, Str8PathJoin(scratch.arena, r->dir, Str8Skip(s, 5))));
+        s = ref_read_raw(scratch.arena, r, Str8Skip(s, 5));
     }
     b32 ok = HashFromHex(s, out);
     ScratchRelease(scratch);
@@ -280,9 +354,8 @@ void Repo_WriteSymref(Repo *r, String8 full, String8 target) {
     ref_name_check(target);
     Store_Durable(r);
     ArenaTemp scratch = ScratchGet(0, 0);
-    String8 path = Str8PathJoin(scratch.arena, r->dir, full);
-    OS_MkDirP(Str8PathDir(path));
-    OS_FileWriteAtomic(path, Str8F(scratch.arena, "ref: %.*s\n", Str8Expand(target)), 0644);
+    String8 cur, lock = ref_lock(scratch.arena, r, full, &cur);
+    ref_write_locked(r, full, lock, Str8F(scratch.arena, "ref: %.*s\n", Str8Expand(target)));
     ScratchRelease(scratch);
 }
 
@@ -309,6 +382,7 @@ b32 Repo_UpdateRef(Repo *r, String8 full, Hash old, Hash neu, String8 *why) {
             OS_FileDelete(path);
             OS_FileDelete(lock);
             OS_FileDelete(Repo_ReflogPath(scratch.arena, r, full));
+            ref_seen(r, full, Str8Lit(""), b_true);
             ok = b_true;
         } else {
             OS_WriteAll(fd, Str8Cat2(scratch.arena, HashToHex(scratch.arena, neu), Str8Lit("\n")));
@@ -317,7 +391,7 @@ b32 Repo_UpdateRef(Repo *r, String8 full, Hash old, Hash neu, String8 *why) {
             ok = OS_Rename(lock, path);
             if (ok && OS_FsyncOn()) OS_PathSync(Str8PathDir(path));
             if (!ok) { *why = Str8Lit("failed to write"); OS_FileDelete(lock); }
-            else reflog_ref_moved(r, full, cur, neu);
+            else { ref_seen(r, full, HashToHex(scratch.arena, neu), b_true); reflog_ref_moved(r, full, cur, neu); }
         }
     }
     ScratchRelease(scratch);
@@ -328,13 +402,10 @@ void Repo_WriteRef(Repo *r, String8 full, Hash id) {
     ref_name_check(full);
     Store_Durable(r);
     ArenaTemp scratch = ScratchGet(0, 0);
-    String8 path = Str8PathJoin(scratch.arena, r->dir, full);
-    OS_MkDirP(Str8PathDir(path));
+    String8 cur, lock = ref_lock(scratch.arena, r, full, &cur);
     Hash old = {0};
-    String8 cur = Str8Trim(OS_FileRead(scratch.arena, path));
     if (!HashFromHex(cur, &old)) MemZero(&old, sizeof(old));
-    String8 body = Str8Cat2(scratch.arena, HashToHex(scratch.arena, id), Str8Lit("\n"));
-    if (!OS_FileWriteAtomic(path, body, 0644)) OS_DieF("cannot write ref %.*s", Str8Expand(full));
+    ref_write_locked(r, full, lock, Str8Cat2(scratch.arena, HashToHex(scratch.arena, id), Str8Lit("\n")));
     reflog_ref_moved(r, full, old, id);
     ScratchRelease(scratch);
 }
@@ -343,8 +414,12 @@ b32 Repo_DeleteRef(Repo *r, String8 full) {
     ref_name_check(full);
     ArenaTemp scratch = ScratchGet(0, 0);
     String8 path = Str8PathJoin(scratch.arena, r->dir, full);
+    String8 cur, lock = ref_lock(scratch.arena, r, full, &cur);
     b32 had = OS_StatPath(path).kind == OS_Kind_File;
     OS_FileDelete(path);
+    OS_FileDelete(lock);
+    OS_KeepOnExit(lock);
+    ref_seen(r, full, Str8Lit(""), b_true);
     OS_FileDelete(Repo_ReflogPath(scratch.arena, r, full));      /* git drops a deleted branch's log */
     /* prune empty parent dirs below refs/<kind> */
     for (String8 d = Str8PathDir(full); Str8FindByte(Str8Skip(d, 5), '/') != STR8_NOT_FOUND; d = Str8PathDir(d)) {
@@ -369,7 +444,7 @@ void Repo_WriteBranch(Repo *r, String8 name, Hash id) {
 
 Head Repo_Head(Repo *r) {
     Head h = {0};
-    String8 s = Str8Trim(OS_FileRead(r->arena, Str8PathJoin(r->arena, r->dir, Str8Lit("HEAD"))));
+    String8 s = ref_read_raw(r->arena, r, Str8Lit("HEAD"));
     if (Str8HasPrefix(s, Str8Lit("ref: refs/heads/"))) {
         h.branch     = Str8Skip(s, 16);
         h.has_commit = Repo_ReadBranch(r, h.branch, &h.commit);
@@ -386,7 +461,7 @@ Head Repo_Head(Repo *r) {
 internal Hash head_commit_now(Repo *r) {
     Hash id = {0};
     ArenaTemp t = ScratchGet(0, 0);
-    String8 s = Str8Trim(OS_FileRead(t.arena, Str8PathJoin(t.arena, r->dir, Str8Lit("HEAD"))));
+    String8 s = ref_read_raw(t.arena, r, Str8Lit("HEAD"));
     if (Str8HasPrefix(s, Str8Lit("ref: "))) { if (!Repo_ReadRef(r, Str8Skip(s, 5), &id)) MemZero(&id, sizeof(id)); }
     else if (!HashFromHex(s, &id)) MemZero(&id, sizeof(id));
     ScratchRelease(t);
@@ -398,9 +473,9 @@ void Repo_SetHeadBranch(Repo *r, String8 name) {
     Store_Durable(r);
     ArenaTemp scratch = ScratchGet(0, 0);
     Hash old = head_commit_now(r), neu = {0};
-    b32 same = Str8Match(head_target(scratch.arena, r), Str8F(scratch.arena, "refs/heads/%.*s", Str8Expand(name)));
-    String8 body = Str8F(scratch.arena, "ref: refs/heads/%.*s\n", Str8Expand(name));
-    OS_FileWriteAtomic(Str8PathJoin(scratch.arena, r->dir, Str8Lit("HEAD")), body, 0644);
+    String8 cur, lock = ref_lock(scratch.arena, r, Str8Lit("HEAD"), &cur);
+    b32 same = Str8Match(cur, Str8F(scratch.arena, "ref: refs/heads/%.*s", Str8Expand(name)));
+    ref_write_locked(r, Str8Lit("HEAD"), lock, Str8F(scratch.arena, "ref: refs/heads/%.*s\n", Str8Expand(name)));
     if (!same && Repo_ReadBranch(r, name, &neu)) Repo_AppendReflog(r, Str8Lit("HEAD"), old, neu);   /* even between branches at one commit */
     ScratchRelease(scratch);
 }
@@ -409,8 +484,8 @@ void Repo_SetHeadDetached(Repo *r, Hash id) {
     Store_Durable(r);
     ArenaTemp scratch = ScratchGet(0, 0);
     Hash old = head_commit_now(r);
-    String8 body = Str8Cat2(scratch.arena, HashToHex(scratch.arena, id), Str8Lit("\n"));
-    OS_FileWriteAtomic(Str8PathJoin(scratch.arena, r->dir, Str8Lit("HEAD")), body, 0644);
+    String8 cur, lock = ref_lock(scratch.arena, r, Str8Lit("HEAD"), &cur);
+    ref_write_locked(r, Str8Lit("HEAD"), lock, Str8Cat2(scratch.arena, HashToHex(scratch.arena, id), Str8Lit("\n")));
     Repo_AppendReflog(r, Str8Lit("HEAD"), old, id);
     ScratchRelease(scratch);
 }

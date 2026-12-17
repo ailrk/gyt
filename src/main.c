@@ -151,7 +151,14 @@ int main(int argc, char **argv) {
         }
     }
     Repo_SetReflogDefault(Str8C(cmd->name));
+    /* commands that change the index hold .gyt/index.lock from their first
+     * read of it to the end, as git's do: a status running meanwhile then
+     * skips its own (optional) write instead of racing them */
+    static char const *writers[] = { "add", "rm", "mv", "commit", "restore", "reset", "checkout", "switch", "merge",
+                                     "stash", "rebase", "cherry-pick", "revert", "sparse-checkout", "clone", "pull" };
+    for (u32 w = 0; w < ArrayCount(writers); w++) if (Str8Match(name, Str8C(writers[w]))) Index_HoldForCommand();
     i32 rc = cmd->fn(arena, args, count);
+    OS_ExitCleanup();
     OS_SyncBatchEnd();
     OS_PagerFinish();
     return rc;

@@ -410,8 +410,12 @@ internal i32 run(Arena *arena, Repo *r, b32 quiet) {
             case Todo_Exec: {
                 OS_EPrintF("Executing: %.*s\n", Str8Expand(it.arg));
                 String8 argv[3] = { Str8Lit("/bin/sh"), Str8Lit("-c"), it.arg };
+                Index_Save(r);                    /* the command may run gyt: hand it the index, */
+                Index_Unlock(r);
                 i64 pid = OS_SpawnWithStdio(argv, 3, OS_STDIN, OS_STDOUT);
                 i32 code = pid ? OS_ChildWait(pid) : 127;
+                Index_Reread(r);                  /* and read back whatever it did to it and to the refs */
+                Repo_ForgetRefs(r);
                 if (code) {
                     OS_EPrintF("warning: execution failed: %.*s\nYou can fix the problem, and then run\n\n  gyt rebase --continue\n\n", Str8Expand(it.arg));
                     return 1;
