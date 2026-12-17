@@ -170,6 +170,79 @@ internal void reflogs_expire(Arena *arena, Repo *r, u64 cutoff_unix) {
 /* every object reachable from refs, HEAD and the index. Commits, trees,
  * manifests and nodes are read; chunks are leaves and only marked. Dies
  * if something reachable is missing, before gc has deleted anything. */
+/* Everything reachable is read once, on several threads (a history has
+ * thousands of trees; one thread made gc take half a second on 1000
+ * commits). The seen set and the stack are shared under the lock and live
+ * on the caller's arena, which must not be a scratch arena (workers
+ * allocate on it while the calling thread uses its scratch); objects are
+ * read outside the lock. */
+typedef struct {
+    Repo    *r;
+    Arena   *arena;
+    HashSet *seen;
+    Hash    *stack;
+    u64      top, cap;
+    u32      active, waiting;
+    OS_Sync *sync;
+} ReachCtx;
+
+internal void reach_worker(void *p) {
+    ReachCtx *x = (ReachCtx*)p;
+    Repo *r = x->r;
+    for (;;) {
+        OS_SyncLock(x->sync);
+        Hash id;
+        for (;;) {
+            while (!x->top && x->active) { x->waiting++; OS_SyncWait(x->sync); x->waiting--; }
+            if (!x->top) { OS_SyncWakeAll(x->sync); OS_SyncUnlock(x->sync); return; }
+            id = x->stack[--x->top];
+            if (HashSetInsert(x->arena, x->seen, id)) break;     /* new: read it */
+        }
+        x->active++;
+        OS_SyncUnlock(x->sync);
+
+        ArenaTemp t = ScratchGet(0, 0);
+        ObjKind kind;
+        String8 payload = Store_Get(t.arena, r, id, &kind);
+        /* children: pushed (to read) or only marked (chunks, small files' own chunks) */
+        Hash *push = 0, *mark = 0;
+        u64 npush = 0, nmark = 0;
+        if (kind == Obj_Commit) {
+            Commit c = Commit_Decode(t.arena, payload);
+            push = PushArrayNoZero(t.arena, Hash, c.parent_count + 1);
+            push[npush++] = c.tree;
+            for (u32 i = 0; i < c.parent_count; i++) push[npush++] = c.parents[i];
+        } else if (kind == Obj_Tree) {
+            Tree tr = Tree_Decode(t.arena, payload);
+            push = PushArrayNoZero(t.arena, Hash, tr.count + 1);
+            mark = PushArrayNoZero(t.arena, Hash, tr.count + 1);
+            for (u64 i = 0; i < tr.count; i++) {
+                TreeEntry *e = &tr.entries[i];
+                /* a small file's own chunk: kept, not read (a partial clone may not have it) */
+                if (e->kind != Entry_Dir && Repo_IsWholeFile(r, e->id, e->size)) mark[nmark++] = e->id;
+                else push[npush++] = e->id;
+            }
+        } else if (kind == Obj_Manifest) {
+            Manifest m = Manifest_Decode(t.arena, payload);
+            if (m.depth) { push = PushArrayNoZero(t.arena, Hash, m.top_count + 1); for (u64 i = 0; i < m.top_count; i++) push[npush++] = m.top[i].id; }
+            else         { mark = PushArrayNoZero(t.arena, Hash, m.chunk_count + 1); for (u64 i = 0; i < m.chunk_count; i++) mark[nmark++] = m.chunks[i].id; }
+        } else if (kind == Obj_Node) {
+            Node nd = Node_Decode(t.arena, payload);
+            Hash *dst = PushArrayNoZero(t.arena, Hash, nd.count + 1);
+            for (u64 i = 0; i < nd.count; i++) dst[i] = nd.v[i].id;
+            if (nd.level == 1) { mark = dst; nmark = nd.count; } else { push = dst; npush = nd.count; }
+        }
+
+        OS_SyncLock(x->sync);
+        for (u64 i = 0; i < nmark; i++) HashSetInsert(x->arena, x->seen, mark[i]);
+        for (u64 i = 0; i < npush; i++) walk_push(x->arena, &x->stack, &x->top, &x->cap, push[i]);
+        x->active--;
+        if ((npush && x->waiting) || (!x->top && !x->active)) OS_SyncWakeAll(x->sync);
+        OS_SyncUnlock(x->sync);
+        ScratchRelease(t);
+    }
+}
+
 internal HashSet reachable(Arena *arena, Repo *r, u64 *roots_out) {
     HashSet seen = HashSetMake(arena, set_slots(Pack_Stats(r).objects + loose_estimate(r)));
     u64 cap = 4096, top = 0, roots = 0;
@@ -218,37 +291,10 @@ internal HashSet reachable(Arena *arena, Repo *r, u64 *roots_out) {
         }
     }
 
-    while (top) {
-        Hash id = stack[--top];
-        if (!HashSetInsert(arena, &seen, id)) continue;
-        ArenaTemp t = ScratchGet(&arena, 1);
-        ObjKind kind;
-        String8 payload = Store_Get(t.arena, r, id, &kind);
-        if (kind == Obj_Commit) {
-            Commit c = Commit_Decode(t.arena, payload);
-            walk_push(arena, &stack, &top, &cap, c.tree);
-            for (u32 i = 0; i < c.parent_count; i++) walk_push(arena, &stack, &top, &cap, c.parents[i]);
-        } else if (kind == Obj_Tree) {
-            Tree tr = Tree_Decode(t.arena, payload);
-            for (u64 i = 0; i < tr.count; i++) {
-                TreeEntry *e = &tr.entries[i];
-                /* a small file's own chunk: kept, not read (a partial clone may not have it) */
-                if (e->kind != Entry_Dir && Repo_IsWholeFile(r, e->id, e->size)) HashSetInsert(arena, &seen, e->id);
-                else walk_push(arena, &stack, &top, &cap, e->id);
-            }
-        } else if (kind == Obj_Manifest) {
-            Manifest m = Manifest_Decode(t.arena, payload);
-            if (m.depth) for (u64 i = 0; i < m.top_count; i++) walk_push(arena, &stack, &top, &cap, m.top[i].id);
-            else         for (u64 i = 0; i < m.chunk_count; i++) HashSetInsert(arena, &seen, m.chunks[i].id);
-        } else if (kind == Obj_Node) {
-            Node nd = Node_Decode(t.arena, payload);
-            for (u64 i = 0; i < nd.count; i++) {
-                if (nd.level == 1) HashSetInsert(arena, &seen, nd.v[i].id);
-                else walk_push(arena, &stack, &top, &cap, nd.v[i].id);
-            }
-        }
-        ScratchRelease(t);
-    }
+    ReachCtx x = { .r = r, .arena = arena, .seen = &seen, .stack = stack, .top = top, .cap = cap };
+    x.sync = OS_SyncAlloc();
+    OS_ParallelRun((u32)Clamp(1, (u64)r->threads, 8), reach_worker, &x);
+    OS_SyncFree(x.sync);
     *roots_out = roots;
     return seen;
 }
