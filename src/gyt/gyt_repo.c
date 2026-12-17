@@ -158,6 +158,15 @@ b32 Repo_ValidRefName(String8 n) {
     return b_true;
 }
 
+/* every ref written or deleted is "refs/<valid name>": the path is joined
+ * onto .gyt, so a bad name (from a remote, say) must never reach the disk */
+internal void ref_name_check(String8 full) {
+    if (!Str8HasPrefix(full, Str8Lit("refs/")) || !Repo_ValidRefName(Str8Skip(full, 5))) {
+        ArenaTemp t = ScratchGet(0, 0);
+        OS_DieF("refusing to write a ref with a bad name: %.*s", Str8Expand(Path_Quote(t.arena, full)));
+    }
+}
+
 /* ------------------------------------------------------------------ */
 /* reflogs */
 
@@ -267,6 +276,8 @@ b32 Repo_ReadRef(Repo *r, String8 full, Hash *out) {
 }
 
 void Repo_WriteSymref(Repo *r, String8 full, String8 target) {
+    ref_name_check(full);
+    ref_name_check(target);
     Store_Durable(r);
     ArenaTemp scratch = ScratchGet(0, 0);
     String8 path = Str8PathJoin(scratch.arena, r->dir, full);
@@ -276,6 +287,7 @@ void Repo_WriteSymref(Repo *r, String8 full, String8 target) {
 }
 
 b32 Repo_UpdateRef(Repo *r, String8 full, Hash old, Hash neu, String8 *why) {
+    ref_name_check(full);
     Store_Durable(r);
     ArenaTemp scratch = ScratchGet(0, 0);
     String8 path = Str8PathJoin(scratch.arena, r->dir, full);
@@ -313,6 +325,7 @@ b32 Repo_UpdateRef(Repo *r, String8 full, Hash old, Hash neu, String8 *why) {
 }
 
 void Repo_WriteRef(Repo *r, String8 full, Hash id) {
+    ref_name_check(full);
     Store_Durable(r);
     ArenaTemp scratch = ScratchGet(0, 0);
     String8 path = Str8PathJoin(scratch.arena, r->dir, full);
@@ -327,6 +340,7 @@ void Repo_WriteRef(Repo *r, String8 full, Hash id) {
 }
 
 b32 Repo_DeleteRef(Repo *r, String8 full) {
+    ref_name_check(full);
     ArenaTemp scratch = ScratchGet(0, 0);
     String8 path = Str8PathJoin(scratch.arena, r->dir, full);
     b32 had = OS_StatPath(path).kind == OS_Kind_File;
@@ -380,6 +394,7 @@ internal Hash head_commit_now(Repo *r) {
 }
 
 void Repo_SetHeadBranch(Repo *r, String8 name) {
+    ref_name_check(Str8F(r->arena, "refs/heads/%.*s", Str8Expand(name)));
     Store_Durable(r);
     ArenaTemp scratch = ScratchGet(0, 0);
     Hash old = head_commit_now(r), neu = {0};

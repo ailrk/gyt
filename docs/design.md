@@ -989,6 +989,9 @@ repository).
   or forged object stops the transfer.
 - **Trees are checked for unsafe names** (3.5) during the connectivity
   check, before any ref moves or any file is written.
+- **Ref names from a server are checked** like git's `check-ref-format`
+  before they become files under `.gyt/refs`; bad ones are ignored with a
+  warning. Every ref write also refuses a name that isn't `refs/<valid>`.
 - **Connectivity check.** Refs move only after gyt verifies that everything
   reachable from the new commits is present. The walk stops at commits that
   existing refs already point to, so it only checks what is new.

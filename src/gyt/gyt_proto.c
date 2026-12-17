@@ -769,7 +769,11 @@ RefAd Proto_ParseAdvert(Arena *arena, String8 text) {
     if (!Str8Match(first, Str8Lit("gyt-protocol 1"))) OS_DieF("remote speaks an unknown protocol: '%.*s'", Str8Expand(first));
     while (text.size) {
         String8 line = Str8Eat(&text, '\n');
-        if (Str8HasPrefix(line, Str8Lit("symref HEAD "))) { ad.head_target = Str8Copy(arena, Str8Skip(line, 12)); continue; }
+        if (Str8HasPrefix(line, Str8Lit("symref HEAD "))) {
+            String8 target = Str8Skip(line, 12);
+            if (Str8HasPrefix(target, Str8Lit("refs/heads/")) && Repo_ValidRefName(Str8Skip(target, 11))) ad.head_target = Str8Copy(arena, target);
+            continue;
+        }
         if (Str8HasPrefix(line, Str8Lit("caps "))) {
             String8 caps = Str8Cat2(arena, line, Str8Lit(" "));
             ad.caps_lz      |= Str8FindSubstr(caps, Str8Lit(" lz ")) != STR8_NOT_FOUND;
@@ -781,6 +785,12 @@ RefAd Proto_ParseAdvert(Arena *arena, String8 text) {
         Hash id;
         if (!HashFromHex(hex, &id)) continue;
         if (Str8Match(line, Str8Lit("HEAD"))) { ad.head_detached = id; continue; }
+        /* names become files under .gyt/refs: a server could otherwise
+         * write anywhere with "refs/tags/../../x" */
+        if (!Str8HasPrefix(line, Str8Lit("refs/")) || !Repo_ValidRefName(Str8Skip(line, 5))) {
+            OS_EPrintF("warning: ignoring a ref with a bad name from the remote: %.*s\n", Str8Expand(Path_Quote(arena, line)));
+            continue;
+        }
         ad.names[ad.count] = Str8Copy(arena, line);
         ad.ids[ad.count]   = id;
         ad.count++;

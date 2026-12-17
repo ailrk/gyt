@@ -318,4 +318,25 @@ sed "1s/.*/tree $nonl/" commit.txt > c1; echo "$(put K c1)" > .gyt/refs/heads/ma
 gyt ls-tree HEAD | grep -q "	x$" || fail "a tree without its last newline"
 ok "hostile trees refused"
 
+# --- a hostile server: ref names that would write outside .gyt/refs
+cd "$T" && gyt init -q prey && cd prey && echo x > a && gyt add a && gyt commit -qm one
+C=$(gyt rev-parse HEAD)
+cat > "$T/evilssh" <<SSH
+#!/bin/sh
+payload=\$(printf 'gyt-protocol 1\ncaps lz\nsymref HEAD refs/heads/../../../h\n%s refs/tags/../../../escaped\n%s refs/heads/../../x\n%s refs/heads/fine\n' $C $C $C)
+n=\$(printf '%s\n' "\$payload" | wc -c)
+printf "M\\\\\$(printf %03o \$((n % 256)))\\\\\$(printf %03o \$((n / 256)))\\\\000\\\\000"; printf '%s\n' "\$payload"
+cat > /dev/null
+SSH
+chmod +x "$T/evilssh"
+gyt remote add origin host:/srv
+GYT_SSH="$T/evilssh" gyt fetch -q 2>err.txt </dev/null || fail "fetch from a server with bad ref names"
+grep -q "ignoring a ref with a bad name" err.txt || fail "bad ref names are reported"
+[ ! -e escaped ] && [ ! -e .gyt/refs/x ] && [ ! -e .gyt/refs/remotes/origin/HEAD ] || fail "bad ref names write nothing"
+[ "$(gyt rev-parse origin/fine)" = "$C" ] || fail "good refs still arrive"
+rm err.txt
+expect_tag() { if gyt tag "$1" 2>/dev/null; then fail "tag '$1' refused"; fi; }
+expect_tag "../../x"; expect_tag "a..b"
+ok "hostile ref names ignored"
+
 printf '%d passed\n' "$pass"
