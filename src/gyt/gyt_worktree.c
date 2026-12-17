@@ -88,7 +88,7 @@ internal void materialize_batch(Repo *r, FileRef **files, u64 count) {
     for (u64 i = 0; i < count; i++) {
         OutFile *o = &c.files[i];
         o->f    = files[i];
-        o->m    = Repo_ReadManifest(ba, r, o->f->manifest);
+        o->m    = Repo_FileManifest(ba, r, o->f->manifest, o->f->size, o->f->content);
         o->abs  = Str8PathJoin(ba, r->root, o->f->path);
         o->tmp  = Str8F(ba, "%.*s.gyt-tmp%d", Str8Expand(o->abs), OS_GetPid());
         o->offs = PushArrayNoZero(ba, u64, o->m.chunk_count + 1);

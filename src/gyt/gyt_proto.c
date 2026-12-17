@@ -270,7 +270,8 @@ internal void walk_node(Walk *w, Hash id, b32 skip) {
     ScratchRelease(t);
 }
 
-internal void walk_manifest(Walk *w, Hash id) {
+internal void walk_manifest(Walk *w, Hash id, u64 size) {
+    if (Repo_IsWholeFile(w->r, id, size)) { walk_chunk(w, id, size > w->chunk_limit); return; }   /* a small file: its chunk */
     if (!walk_take(w, id)) return;
     hv_push(w->arena, &w->manifests, id);
     ArenaTemp t = ScratchGet(&w->arena, 1);
@@ -288,7 +289,7 @@ internal void walk_tree(Walk *w, Hash id) {
     Tree tree = Repo_ReadTree(t.arena, w->r, id);
     for (u64 i = 0; i < tree.count; i++) {
         if (tree.entries[i].kind == Entry_Dir) walk_tree(w, tree.entries[i].id);
-        else walk_manifest(w, tree.entries[i].id);
+        else walk_manifest(w, tree.entries[i].id, tree.entries[i].size);
     }
     ScratchRelease(t);
 }

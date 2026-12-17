@@ -382,7 +382,7 @@ internal b32 lookup_rev_path(Arena *arena, Repo *r, String8 spec, FileRef *out) 
 
 /* stream a stored file to stdout chunk by chunk */
 internal void print_file(Arena *arena, Repo *r, FileRef *f) {
-    Manifest m = Repo_ReadManifest(arena, r, f->manifest);
+    Manifest m = Repo_FileManifest(arena, r, f->manifest, f->size, f->content);
     for (u64 i = 0; i < m.chunk_count; i++) {
         ArenaTemp t = ScratchGet(&arena, 1);
         OS_Print(Store_GetKind(t.arena, r, m.chunks[i].id, Obj_Chunk));

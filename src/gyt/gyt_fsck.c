@@ -159,6 +159,15 @@ global jmp_buf g_fsck_jmp;
 global String8 g_fsck_die;
 internal void fsck_die_hook(String8 msg) { g_fsck_die = msg; longjmp(g_fsck_jmp, 1); }
 
+
+/* what a file entry (from a tree or the index) names: small files are their
+ * one chunk, unless the object is a manifest from before that rule */
+internal ObjKind file_want(Fsck *f, Hash id, u64 size) {
+    if (size > f->r->whole_max) return Obj_Manifest;
+    Known *k = known_find(f->known, f->nknown, id);
+    return k && k->kind == Obj_Manifest ? Obj_Manifest : Obj_Chunk;
+}
+
 internal void visit(Fsck *f, WalkItem *it) {
     Arena *a = f->arena;
     String8 hex = HashToHex(a, it->id);
@@ -170,9 +179,19 @@ internal void visit(Fsck *f, WalkItem *it) {
         return;
     }
     if (it->want == Obj_Chunk) {
+        b32 file = !HashIsZero(it->content);         /* a small file's own chunk (named by a tree or the index) */
         if (it->check_size && k->size != it->size) {
-            report(f, "error: chunk %.*s is %llu bytes, its manifest says %llu%.*s", Str8Expand(hex),
-                   (unsigned long long)k->size, (unsigned long long)it->size, Str8Expand(who(f, it)));
+            report(f, "error: chunk %.*s is %llu bytes, its %s says %llu%.*s", Str8Expand(hex),
+                   (unsigned long long)k->size, file ? "entry" : "manifest", (unsigned long long)it->size, Str8Expand(who(f, it)));
+        }
+        if (file && f->deep && k->size == it->size) {   /* the content hash, from the bytes */
+            ArenaTemp ct = ScratchGet(&a, 1);
+            String8 data = Store_GetKind(ct.arena, f->r, it->id, Obj_Chunk);
+            ContentCtx cc;
+            ContentBegin(&cc, data.size);
+            ContentUpdate(&cc, data);
+            if (!HashMatch(ContentEnd(&cc), it->content)) report(f, "error: chunk %.*s: content hash doesn't match its entry%.*s", Str8Expand(hex), Str8Expand(who(f, it)));
+            ScratchRelease(ct);
         }
         HashSetInsert(a, &f->seen, it->id);
         return;
@@ -192,7 +211,7 @@ internal void visit(Fsck *f, WalkItem *it) {
         for (u64 i = 0; i < tr.count; i++) {
             TreeEntry *e = &tr.entries[i];
             if (e->kind == Entry_Dir) push(f, (WalkItem){ .id = e->id, .want = Obj_Tree, .from = it->id });
-            else push(f, (WalkItem){ .id = e->id, .want = Obj_Manifest, .from = it->id, .check_size = b_true, .size = e->size, .content = e->content });
+            else push(f, (WalkItem){ .id = e->id, .want = file_want(f, e->id, e->size), .from = it->id, .check_size = b_true, .size = e->size, .content = e->content });
         }
     } else if (it->want == Obj_Manifest) {
         Manifest m = Manifest_Decode(t.arena, payload);
@@ -391,7 +410,7 @@ i32 Cmd_Fsck(Arena *arena, String8 *args, u32 count) {
         for (u64 i = 0; i < r->index.count; i++) {
             FileRef *e = &r->index.v[i];
             if (HashIsZero(e->manifest)) continue;
-            push(&f, (WalkItem){ .id = e->manifest, .want = Obj_Manifest, .root = Str8F(arena, "index: %.*s", Str8Expand(e->path)),
+            push(&f, (WalkItem){ .id = e->manifest, .want = file_want(&f, e->manifest, e->size), .root = Str8F(arena, "index: %.*s", Str8Expand(e->path)),
                                  .check_size = b_true, .size = e->size, .content = e->content });
         }
     }

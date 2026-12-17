@@ -204,7 +204,11 @@ internal HashSet reachable(Arena *arena, Repo *r, u64 *roots_out) {
     if (!r->bare) {
         Index_Load(r);
         for (u64 i = 0; i < r->index.count; i++) {
-            if (!HashIsZero(r->index.v[i].manifest)) { walk_push(arena, &stack, &top, &cap, r->index.v[i].manifest); roots++; }
+            FileRef *e = &r->index.v[i];
+            if (HashIsZero(e->manifest)) continue;
+            if (Repo_IsWholeFile(r, e->manifest, e->size)) HashSetInsert(arena, &seen, e->manifest);
+            else walk_push(arena, &stack, &top, &cap, e->manifest);
+            roots++;
         }
         /* and the trees it remembers, which the next commit reuses (as git keeps the cache-tree's) */
         if (r->index_tree_ok && Store_Exists(r, r->index_tree)) { walk_push(arena, &stack, &top, &cap, r->index_tree); roots++; }
@@ -226,7 +230,12 @@ internal HashSet reachable(Arena *arena, Repo *r, u64 *roots_out) {
             for (u32 i = 0; i < c.parent_count; i++) walk_push(arena, &stack, &top, &cap, c.parents[i]);
         } else if (kind == Obj_Tree) {
             Tree tr = Tree_Decode(t.arena, payload);
-            for (u64 i = 0; i < tr.count; i++) walk_push(arena, &stack, &top, &cap, tr.entries[i].id);
+            for (u64 i = 0; i < tr.count; i++) {
+                TreeEntry *e = &tr.entries[i];
+                /* a small file's own chunk: kept, not read (a partial clone may not have it) */
+                if (e->kind != Entry_Dir && Repo_IsWholeFile(r, e->id, e->size)) HashSetInsert(arena, &seen, e->id);
+                else walk_push(arena, &stack, &top, &cap, e->id);
+            }
         } else if (kind == Obj_Manifest) {
             Manifest m = Manifest_Decode(t.arena, payload);
             if (m.depth) for (u64 i = 0; i < m.top_count; i++) walk_push(arena, &stack, &top, &cap, m.top[i].id);

@@ -844,7 +844,9 @@ internal void snapshot_batch(Repo *r, FileRef **files, u64 count, b32 write) {
         SnapFile *sf = &c.files[i];
         FileRef  *f  = sf->f;
         f->content = ContentFromBlocks(sf->map.data.size, sf->blocks, sf->block_count);
-        if (write) {
+        if (write && sf->map.data.size <= r->whole_max) {     /* a small file is its one chunk */
+            f->manifest = sf->chunk_count ? sf->chunks[0].id : Store_Put(r, Obj_Chunk, Str8(0, 0));
+        } else if (write) {
             ArenaTemp scratch = ScratchGet(&ba, 1);
             Manifest m = {0};
             m.chunker     = sf->map.data.size <= r->whole_max ? Str8Lit("whole") : Str8C(sf->ck.id);
@@ -864,13 +866,14 @@ internal void snapshot_batch(Repo *r, FileRef **files, u64 count, b32 write) {
  * mapped bytes and open files */
 void Repo_HashFiles(Repo *r, FileRef **todo, u64 todo_count, b32 store) {
     /* many new objects: one pack file instead of a file per object. The
-     * estimate counts a chunk and a manifest per file plus a chunk per
-     * average chunk size; already stored objects make it an overestimate. */
+     * estimate counts one object per small file, and a manifest plus a
+     * chunk per average chunk size for bigger ones; already stored objects
+     * make it an overestimate. */
     b32 packing = b_false;
     if (store) {
-        u64 bytes = 0;
-        for (u64 i = 0; i < todo_count; i++) bytes += todo[i]->size;
-        packing = Pack_Wanted(r, 2 * todo_count + bytes / CDC_AVG) && Pack_Begin(r);
+        u64 objects = 0;
+        for (u64 i = 0; i < todo_count; i++) objects += todo[i]->size <= r->whole_max ? 1 : 2 + todo[i]->size / CDC_AVG;
+        packing = Pack_Wanted(r, objects) && Pack_Begin(r);
     }
     for (u64 lo = 0; lo < todo_count;) {
         u64 hi = lo, bytes = 0;
@@ -911,8 +914,13 @@ FileRef Repo_StoreBytes(Repo *r, String8 path, String8 data, b32 exec) {
     ContentBegin(&cc, data.size);
     ContentUpdate(&cc, data);
     f.content = ContentEnd(&cc);
+    if (whole) {                                  /* a small file is its one chunk */
+        f.manifest = lens.count ? chunks[0].id : Store_Put(r, Obj_Chunk, Str8(0, 0));
+        ScratchRelease(t);
+        return f;
+    }
     Manifest m = {0};
-    m.chunker     = whole ? Str8Lit("whole") : Str8C(ck.id);
+    m.chunker     = Str8C(ck.id);
     m.content     = f.content;
     m.size        = data.size;
     m.chunks      = chunks;

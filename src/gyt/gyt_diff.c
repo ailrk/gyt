@@ -38,11 +38,11 @@ Blob Blob_FromBytes(String8 data) {
     return b;
 }
 
-Blob Blob_FromManifest(Arena *arena, Repo *r, Hash manifest) {
+Blob Blob_FromFile(Arena *arena, Repo *r, FileRef *f) {
     Blob b = {0};
     b.present = b_true;
     b.stored  = b_true;
-    b.m       = Repo_ReadManifest(arena, r, manifest);
+    b.m       = Repo_FileManifest(arena, r, f->manifest, f->size, f->content);
     b.size    = b.m.size;
     b.offs    = PushArrayNoZero(arena, u64, b.m.chunk_count + 1);
     u64 at = 0;
@@ -582,7 +582,7 @@ internal Blob side_blob(Arena *arena, Repo *r, FileRef *f, b32 working) {
         if (!map.ok) OS_DieF("cannot read %.*s", Str8Expand(abs));
         b = Blob_FromBytes(map.data);
     } else {
-        b = Blob_FromManifest(arena, r, f->manifest);
+        b = Blob_FromFile(arena, r, f);
     }
     b.exec = f->exec;
     return b;

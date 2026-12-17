@@ -194,8 +194,8 @@ internal TextRule merge_rule(Repo *r, String8 path) {
 internal b32 merge_text(Arena *arena, Repo *r, String8 path, FileRef *b, FileRef *o, FileRef *t, MergeLabels *lb, Merge3Result *out) {
     TextRule rule = merge_rule(r, path);
     if (rule == Text_No) return b_false;
-    Blob bb = b ? Blob_FromManifest(arena, r, b->manifest) : Blob_FromBytes(Str8(0, 0));
-    Blob bo = Blob_FromManifest(arena, r, o->manifest), bt = Blob_FromManifest(arena, r, t->manifest);
+    Blob bb = b ? Blob_FromFile(arena, r, b) : Blob_FromBytes(Str8(0, 0));
+    Blob bo = Blob_FromFile(arena, r, o), bt = Blob_FromFile(arena, r, t);
     if (rule == Text_Sniff && !(Diff_IsText(arena, r, path, &bo, &bt) && Diff_IsText(arena, r, path, &bb, &bb))) return b_false;
     Merge3Opts opts = { lb->ours_label, lb->base_label, lb->theirs_label, lb->diff3 };
     *out = Merge3(arena, Blob_Read(arena, r, &bb, 0, bb.size), Blob_Read(arena, r, &bo, 0, bo.size),

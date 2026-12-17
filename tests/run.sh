@@ -39,16 +39,24 @@ gyt config --global user.email tester@example.com
 gyt config user.name Local && [ "$(gyt config user.name)" = Local ] || fail "repo config overrides global"
 ok "init / config / identity"
 
-# --- object format: chunk ids are sha256("C" || bytes); both SHA paths
-head -c 50000 /dev/urandom > mid.bin
+# --- object format: chunk ids are sha256("C" || bytes); both SHA paths.
+# A file up to 64 KiB is its one chunk (the tree names it, as git's names a
+# blob); a bigger one has a manifest listing its chunks.
+head -c 50000 /dev/urandom > mid.bin && head -c 100000 /dev/urandom > over.bin
 for mode in "" portable; do
     rm -rf .gyt && GYT_SHA=$mode gyt init -q && gyt add -A && GYT_SHA=$mode gyt commit -qm first
     for f in hello.txt mid.bin; do
         want=$({ printf C; cat "$f"; } | sha256sum | cut -d' ' -f1)
-        man=$(gyt ls-tree HEAD "$f" | awk '{ print $3 }')
-        gyt cat-file -p "$man" | grep -q "^$want $(wc -c < "$f")$" || fail "sha256 ($mode) of $f"
+        [ "$(gyt ls-tree HEAD "$f" | awk '{ print $3 }')" = "$want" ] || fail "sha256 ($mode) of $f: the tree names its chunk"
     done
+    man=$(gyt ls-tree HEAD over.bin | awk '{ print $3 }')
+    [ "$(gyt cat-file -t "$man")" = manifest ] && gyt cat-file -p "$man" | grep -q "^size 100000$" || fail "over 64 KiB: a manifest ($mode)"
 done
+[ "$(gyt cat-file -p "$(gyt ls-tree HEAD hello.txt | awk '{ print $3 }')")" = "hello gyt" ] || fail "cat-file of a small file's chunk"
+gyt rm -q over.bin                             # (committed with mid.bin's removal below)
+: > empty && gyt add empty && rm empty && gyt restore empty && [ -f empty ] && [ ! -s empty ] || fail "an empty file round-trips"
+gyt fsck --deep -q || fail "fsck --deep of small files and an empty one"
+gyt rm -q --cached empty && rm empty
 [ "$(gyt cat-file -t HEAD)" = commit ] || fail "cat-file -t"
 gyt cat-file -p HEAD | grep -q "^author Tester <tester@example.com> " || fail "commit records the author (repo config was recreated, so global)"
 gyt rm -q mid.bin && gyt commit -qm "drop mid"
@@ -582,13 +590,13 @@ ok "parallel working-tree scan"
 # --- packs: an operation writing many objects puts them in one pack file
 cd "$T" && rm -rf pk && mkdir pk && cd pk && gyt init -q
 loose() { find .gyt/objects -type f ! -path '*/pack/*' | wc -l; }
-mkdir many && i=0; while [ $i -lt 600 ]; do printf 'file %d\n' $i > many/f$i; i=$((i + 1)); done
+mkdir many && i=0; while [ $i -lt 1100 ]; do printf 'file %d\n' $i > many/f$i; i=$((i + 1)); done
 head -c 3000000 /dev/urandom > big.bin
-gyt add -A                                            # ~1250 objects: packed by size
+gyt add -A                                            # ~1150 objects (a small file is one): packed by size
 [ "$(ls .gyt/objects/pack/*.idx | wc -l)" = 1 ] || fail "big add writes one pack"
 [ "$(loose)" = 0 ] || fail "big add writes no loose objects"
 gyt commit -qm packed
-printf 'one more\n' > small.txt && gyt add small.txt   # 2 objects: loose
+printf 'one more\n' > small.txt && gyt add small.txt   # 1 object: loose
 [ "$(ls .gyt/objects/pack/*.idx | wc -l)" = 1 ] || fail "small add stays loose"
 gyt commit -qm small
 [ -z "$(gyt status --short)" ] || fail "clean after packed commit"

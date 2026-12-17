@@ -60,7 +60,8 @@ gyt keeps git's data model and adds one level below files: chunks.
 
 - A **commit** points to a **tree** and to its parent commits.
 - A **tree** is a directory listing. Each entry points to another tree or to
-  a file's **manifest**.
+  a file: a small file's one **chunk** (as git's points to a blob), or a
+  bigger file's **manifest**.
 - A **manifest** describes one version of one file: its size, a hash of its
   whole content, and the ordered list of **chunks** that make it up. For
   big files, that list is stored as a small tree of **nodes**.
@@ -321,7 +322,25 @@ segmentations. On 24 threads it chunks at 20-35 GB/s, against 4-5 GB/s for
 one thread.
 
 **Small files** (64 KiB or less) are stored as a single chunk: chunking them
-would only add overhead.
+would only add overhead. The tree entry and the index name that chunk
+directly, with no manifest, so a small file is one object, as in git (its
+id is SHA-256 of "C" and the bytes, much like a git blob id). A manifest
+would add nothing the entry doesn't already hold: the size and content
+hash are in the entry, and the chunk list would have one item. For 20,000
+small files this halves the objects an `add` writes and a clone sends
+(`add -A` 407 -> 314 ms, `commit` 72 -> 53 ms, a clone 870 -> 724 ms, the
+store 39 -> 31 MB).
+
+The size decides which kind an entry names, so nothing records it, and the
+64 KiB limit is part of the format: if it could change, the same file could
+be stored two ways and identical trees would get different ids.
+Repositories written before this rule have manifests for small files too.
+Readers tell the two apart by the object's kind, from its header alone,
+and files keep their manifest until they change, so old and new entries mix
+freely. (In a partial clone a missing small object is a chunk left out by
+the filter: manifests are always fetched.) Older gyt binaries can't read
+the new entries: they stop with "object ... is a 'C', expected 'M'" and
+change nothing.
 
 **Other chunkers** are available behind the same interface and can be
 chosen per path: plain `fastcdc`, `ultracdc`, `ram` (the algorithm

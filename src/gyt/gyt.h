@@ -16,7 +16,13 @@
  *
  * Data model (git's DAG, with files split into content-defined chunks):
  *
- *   ref -> Commit -> Tree -> { Tree | Manifest } ; Manifest -> [Node] -> [Chunk]
+ *   ref -> Commit -> Tree -> { Tree | Manifest | Chunk } ; Manifest -> [Node] -> [Chunk]
+ *
+ * A file of at most WHOLE_MAX bytes (64 KiB) is its one chunk: the tree
+ * entry (and the index) names the chunk itself, as git's names a blob.
+ * Bigger files have a manifest. The size decides, so nothing records which;
+ * repositories from before have manifests for small files too, which the
+ * readers recognise by the object's kind.
  *
  * Every object is stored once, keyed by SHA-256(kind_byte || payload):
  * loose under .gyt/objects/ab/cdef..., or in .gyt/objects/pack/ when one
@@ -310,7 +316,11 @@ Commit   Commit_Decode(Arena *arena, String8 s);
 String8  Ident_Format(Arena *arena, Ident id);                   /* "Name <email> 123 +0100" */
 
 Node     Node_Decode(Arena *arena, String8 payload);           /* dies if malformed */
-Manifest Repo_ReadManifest(Arena *arena, Repo *r, Hash id);   /* expands the tree */
+Manifest Repo_ReadManifest(Arena *arena, Repo *r, Hash id);   /* expands the tree; a chunk id gives a one-chunk manifest */
+/* the manifest of a file entry (id, size and content from a tree or the
+ * index): for small files, made up from the entry without reading data */
+Manifest Repo_FileManifest(Arena *arena, Repo *r, Hash id, u64 size, Hash content);
+b32      Repo_IsWholeFile(Repo *r, Hash id, u64 size);         /* the entry names a chunk, not a manifest */
 Hash     Repo_PutManifest(Repo *r, Manifest *m);               /* builds the tree; uses chunks */
 Tree     Repo_ReadTree(Arena *arena, Repo *r, Hash id);
 TreeCacheNode *Repo_TreeCached(Repo *r, Hash id);   /* decoded once per process; read-only */
@@ -580,7 +590,7 @@ typedef struct {
 } BinDiff;
 
 Blob    Blob_FromBytes(String8 data);
-Blob    Blob_FromManifest(Arena *arena, Repo *r, Hash manifest);
+Blob    Blob_FromFile(Arena *arena, Repo *r, FileRef *f);       /* a stored file (manifest or whole chunk) */
 String8 Blob_Read(Arena *arena, Repo *r, Blob *b, u64 lo, u64 hi);
 b32     Diff_IsText(Arena *arena, Repo *r, String8 path, Blob *a, Blob *b);   /* attributes, then a NUL sniff */
 BinDiff BinDiff_Compute(Arena *arena, Repo *r, Blob *a, Blob *b);

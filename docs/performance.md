@@ -219,6 +219,8 @@ Writing new objects costs more because each is flushed:
    old and new trees as git's diff-tree does, skipping subtrees with the
    same id, and reads HEAD's whole file list only when it prints a status:
    a one-file commit 50 -> 26 ms (15 ms with `-q`), against git's 35.
+   Small files are now one object each instead of two (design.md 3.2):
+   `add -A` of 20,000 files 407 -> 314 ms, a clone 870 -> 724 ms.
 3. **No deltas for text.** Delta-compressing similar chunks when packing
    would close the storage gap on large text files.
 4. **Rebase, cherry-pick and revert scan the working tree on every step.**

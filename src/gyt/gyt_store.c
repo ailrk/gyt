@@ -83,7 +83,7 @@ String8 Store_EncodeRecord(Arena *arena, Repo *r, ObjKind kind, String8 payload)
     }
     u8 *buf = (u8*)ArenaPushAligned(arena, OBJ_HEADER + payload.size, 1);
     buf[0] = OBJ_MAGIC[0]; buf[1] = OBJ_MAGIC[1]; buf[2] = OBJ_MAGIC[2]; buf[3] = (u8)kind;
-    MemCopy(buf + OBJ_HEADER, payload.str, payload.size);
+    if (payload.size) MemCopy(buf + OBJ_HEADER, payload.str, payload.size);
     return Str8(buf, OBJ_HEADER + payload.size);
 }
 
@@ -663,7 +663,41 @@ Commit Commit_Decode(Arena *arena, String8 s) {
     return c;
 }
 
+internal Manifest whole_manifest(Arena *arena, Hash id, u64 size, Hash content) {
+    Manifest m = {0};
+    m.chunker = Str8Lit("whole");
+    m.content = content;
+    m.size    = size;
+    m.chunks  = PushArrayNoZero(arena, ChunkRef, 1);
+    if (size) { m.chunks[0] = (ChunkRef){ id, (u32)size }; m.chunk_count = 1; }
+    return m;
+}
+
+/* small entries name a chunk (now) or a manifest (repositories from
+ * before): the object's kind says which, from its header alone. In a
+ * partial clone a missing one is a chunk: manifests are always fetched. */
+b32 Repo_IsWholeFile(Repo *r, Hash id, u64 size) {
+    if (size > r->whole_max) return b_false;
+    ObjKind k = Store_KindOf(r, id);
+    return k == Obj_Chunk || (k == 0 && r->partial_remote.size);
+}
+
+Manifest Repo_FileManifest(Arena *arena, Repo *r, Hash id, u64 size, Hash content) {
+    if (Repo_IsWholeFile(r, id, size)) return whole_manifest(arena, id, size, content);
+    return Repo_ReadManifest(arena, r, id);
+}
+
 Manifest Repo_ReadManifest(Arena *arena, Repo *r, Hash id) {
+    if (Store_KindOf(r, id) == Obj_Chunk) {           /* a whole file: its size and content from the bytes */
+        ArenaTemp t = ScratchGet(&arena, 1);
+        String8 data = Store_GetKind(t.arena, r, id, Obj_Chunk);
+        ContentCtx cc;
+        ContentBegin(&cc, data.size);
+        ContentUpdate(&cc, data);
+        Manifest m = whole_manifest(arena, id, data.size, ContentEnd(&cc));
+        ScratchRelease(t);
+        return m;
+    }
     ArenaTemp scratch = ScratchGet(&arena, 1);
     Manifest m = Manifest_Decode(arena, Store_GetKind(scratch.arena, r, id, Obj_Manifest));
     ScratchRelease(scratch);

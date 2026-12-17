@@ -210,6 +210,7 @@ void HashBegin(HashCtx *ctx) {
 void HashUpdate(HashCtx *ctx, String8 data) {
     u8 const *p = data.str;
     usize     n = data.size;
+    if (!n) return;                               /* (an empty string may have no pointer) */
     ctx->total += n;
     if (ctx->buf_len) {
         usize take = Min(n, 64 - ctx->buf_len);
