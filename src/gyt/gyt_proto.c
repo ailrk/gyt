@@ -715,10 +715,8 @@ TransferStats Proto_RecvStream(Conn *c, Repo *r, u64 nwant, char const *label) {
     x.ready_q = PushArrayNoZero(t.arena, u32, x.nslots);
     for (u32 i = 0; i < x.nslots; i++) x.free_q[x.nfree++] = i;
     x.sync = OS_SyncAlloc();
-    /* received objects go into a pack from a handful on: one pack is two
-     * files to flush, against a flush per loose object (or a syncfs of the
-     * whole filesystem, whose cost depends on what else is writing) */
-    x.packing = (Pack_Wanted(r, nwant) || (r->pack_mode >= 0 && nwant > RECV_PACK_MIN_OBJECTS)) && Pack_Begin(r);
+    /* received objects go into a pack from a handful on (Pack_Wanted) */
+    x.packing = Pack_Wanted(r, nwant) && Pack_Begin(r);
     OS_ParallelRun(Max(2u, threads + 1), recv_worker, &x);
     if (x.packing) Pack_End(r);
     OS_SyncFree(x.sync);

@@ -83,7 +83,9 @@ internal String8 pack_dir(Arena *arena, Repo *r) { return Str8PathJoin(arena, r-
 
 b32 Pack_Wanted(Repo *r, u64 objects) {
     if (r->dry_store || r->pack_mode < 0) return b_false;
-    return r->pack_mode > 0 || objects >= PACK_MIN_OBJECTS;
+    /* with flushing on, a pack is two flushes where loose objects are one
+     * each (and a commit waits for them): worth it from a handful */
+    return r->pack_mode > 0 || objects >= (OS_FsyncOn() ? PACK_MIN_OBJECTS_FSYNC : PACK_MIN_OBJECTS);
 }
 
 /* ------------------------------------------------------------------ */

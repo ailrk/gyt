@@ -205,8 +205,8 @@ peers (7.2).
 Creating a file per object is the slow part of storing a lot of data: a
 1.3 GB directory is about 37,000 objects, and the filesystem spends more
 time creating inodes and directory entries than gyt spends hashing. So an
-operation that will write many objects (`PACK_MIN_OBJECTS`, 1024)
-appends them to one pack file instead:
+operation that will write many objects appends them to one pack file
+instead:
 
 ```
 objects/pack/pack-<hex>.pack   "gypack1\n", then objects back to back,
@@ -217,11 +217,14 @@ objects/pack/pack-<hex>.idx    "gyidx1\n\0", u64 count, u32 fanout[256],
 
 `<hex>` is the hash of the sorted ids. Two places pack: the hashing
 pipeline (`add`, `commit -a`) when its estimate of new objects is over the
-threshold, and receiving objects (`clone`, `fetch`, `push` to a server),
-from 16 objects on: a pack is two files to flush, where loose objects need
-a flush each.
-Small operations keep writing loose objects, so a pack is never a handful
-of objects. `GYT_PACK=always` / `never` overrides the choice.
+threshold, and receiving objects (`clone`, `fetch`, `push` to a server).
+The threshold is 16 objects while objects are flushed (`core.fsync`, the
+default): a pack is two files to flush, where loose objects need a flush
+each, and on a slow disk staging 200 changed files spent most of its 0.75 s
+flushing. With flushing off it is 1024 (`PACK_MIN_OBJECTS`), where the cost
+is creating files. Smaller operations write loose objects, and automatic gc
+merges small packs (3.1.2). `GYT_PACK=always` / `never` overrides the
+choice.
 
 - **Writing.** `Pack_Begin` opens `objects/pack/tmp-<pid>-<n>.pack`;
   while it is open `Store_Put` reserves an offset under a spinlock and
