@@ -84,7 +84,7 @@ internal i32 sparse_reapply(Arena *arena, Repo *r) {
     Index_Load(r);
     for (u64 i = 0; i < nw; i++) {                  /* fresh stat info for what was written */
         FileRef *ix = FileList_Find(r->index, writes[i]->path);
-        if (ix && File_Same(ix, writes[i])) { ix->size = writes[i]->size; ix->mtime_ns = writes[i]->mtime_ns; r->index_dirty = b_true; }
+        if (ix && File_Same(ix, writes[i])) { ix->size = writes[i]->size; ix->mtime_ns = writes[i]->mtime_ns; ix->statfp = writes[i]->statfp; r->index_dirty = b_true; }
     }
     Index_Save(r);
     return kept ? 1 : 0;

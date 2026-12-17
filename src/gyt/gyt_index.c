@@ -533,7 +533,8 @@ internal String8 index_path(Arena *arena, Repo *r) { return Str8PathJoin(arena, 
  *   header   "gytindex3\0\0\0" | u32 flags (1: root tree valid) | u32 entries
  *            | u32 dirs | u32 path bytes | root tree (32)
  *   entries  96 bytes each, sorted by path: u64 size | u64 mtime_ns
- *            | u32 flags (1: exec) | u32 path offset | u32 path length | u32 0
+ *            | u32 flags (1: exec) | u32 path offset | u32 path length
+ *            | u32 ctime/inode fingerprint (0: unknown; indexes before had 0)
  *            | manifest (32) | content (32)
  *   dirs     40 bytes each, sorted: u32 path offset | u32 path length | tree (32)
  *   paths    the strings, back to back
@@ -613,6 +614,7 @@ internal void index_load_binary(Repo *r, String8 s, u64 index_mtime) {
         f->mtime_ns = get64(ent + 8);
         if (f->mtime_ns >= index_mtime) f->mtime_ns = 0;
         f->exec     = (get32(ent + 16) & 1) != 0;
+        f->statfp   = get32(ent + 28);
         MemCopy(f->manifest.b, ent + 32, 32);
         MemCopy(f->content.b, ent + 64, 32);
         f->path     = Str8((u8*)paths + off, len);
@@ -771,6 +773,7 @@ void Index_Save(Repo *r) {
         put32(ent + 16, f->exec ? 1 : 0);
         put32(ent + 20, off);
         put32(ent + 24, (u32)f->path.size);
+        put32(ent + 28, f->mtime_ns ? f->statfp : 0);
         MemCopy(ent + 32, f->manifest.b, 32);
         MemCopy(ent + 64, f->content.b, 32);
         MemCopy(paths + off, f->path.str, f->path.size);
@@ -1000,9 +1003,13 @@ FileList Repo_ScanWorktree(Repo *r, ScanOpts opts) {
         FileRef *ix = j.v[i]->ix;
         f.size     = st.size;
         f.mtime_ns = st.mtime_ns;
+        f.statfp   = st.fp;
         f.exec     = (st.mode & 0100) != 0;
-        /* the index doubles as the stat cache */
-        if (ix && !r->no_stat_cache && ix->mtime_ns && ix->size == st.size && ix->mtime_ns == st.mtime_ns) {
+        /* the index doubles as the stat cache; like git, ctime and the
+         * inode count too, so a write that kept size and mtime (touch -r,
+         * rsync -t) is still seen */
+        if (ix && !r->no_stat_cache && ix->mtime_ns && ix->size == st.size && ix->mtime_ns == st.mtime_ns &&
+            (!ix->statfp || r->check_stat_minimal || ix->statfp == st.fp)) {
             f.content  = ix->content;
             f.manifest = ix->manifest;
         }
@@ -1057,6 +1064,7 @@ WorkState Repo_State(Repo *r, ScanOpts opts) {
             if (ix->exec == w->exec) {
                 ix->size = w->size;
                 ix->mtime_ns = w->mtime_ns;
+                ix->statfp = w->statfp;
                 r->index_dirty = b_true;
             }
         }

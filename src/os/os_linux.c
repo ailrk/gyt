@@ -175,6 +175,9 @@ OS_Stat OS_StatPath(String8 path) {
     result.size     = (u64)st.st_size;
     result.mtime_ns = (u64)st.st_mtim.tv_sec * 1000000000ull + (u64)st.st_mtim.tv_nsec;
     result.mode     = (u32)st.st_mode & 07777;
+    u64 x = ((u64)st.st_ctim.tv_sec * 1000000000ull + (u64)st.st_ctim.tv_nsec) ^ ((u64)st.st_ino * 0x9e3779b97f4a7c15ull);
+    x ^= x >> 29; x *= 0xbf58476d1ce4e5b9ull; x ^= x >> 32;
+    result.fp       = (u32)x ? (u32)x : 1;
     return result;
 }
 

@@ -549,6 +549,13 @@ and the index. Entries in each directory are visited in the order their
 full paths sort (directories as `name/`), so the result is sorted without
 a global sort.
 
+A tracked file counts as unchanged when its size, mtime and a 32-bit
+fingerprint of its ctime and inode all match the index, as in git. The
+fingerprint catches a write that keeps size and mtime (`touch -r`,
+`rsync -t`). It sits in a field that indexes written before it had as 0,
+and 0 means "not recorded". `core.checkStat=minimal` compares size and
+mtime only, for filesystems whose inode numbers aren't stable.
+
 Ignore rules follow git exactly:
 
 - Sources, from lowest to highest priority: the global excludes file

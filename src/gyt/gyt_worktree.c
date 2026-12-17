@@ -173,7 +173,9 @@ internal void materialize_batch(Repo *r, FileRef **files, u64 count) {
              * 1 GiB file to reach the disk */
             OS_FileDelete(o->abs);
             if (!OS_Rename(o->tmp, o->abs)) OS_DieF("cannot replace %.*s", Str8Expand(o->abs));
-            o->f->mtime_ns = OS_StatPath(o->abs).mtime_ns;
+            OS_Stat st = OS_StatPath(o->abs);
+            o->f->mtime_ns = st.mtime_ns;
+            o->f->statfp = st.fp;
             attrs |= is_attr;
         }
         if (pass == 0 && attrs) r->rules = 0;          /* reread the rules */
@@ -316,7 +318,7 @@ internal b32 move_to(Repo *r, WorkState *ws, FileList target, b32 force, MoveVer
             if (!File_SameOpt(ix, t)) { FileRef e = *t; e.mtime_ns = 0; Index_Put(r, e); }
         } else if (t) {
             if (!(wt && File_Same(wt, t))) writes[nw++] = t;
-            else if (!File_SameOpt(ix, t)) { FileRef e = *t; e.size = wt->size; e.mtime_ns = wt->mtime_ns; Index_Put(r, e); }
+            else if (!File_SameOpt(ix, t)) { FileRef e = *t; e.size = wt->size; e.mtime_ns = wt->mtime_ns; e.statfp = wt->statfp; Index_Put(r, e); }
         } else if (ix || h) {
             removes[nr++] = p;
         }
@@ -417,7 +419,7 @@ i32 Worktree_RestorePaths(Repo *r, Pathspec *ps, FileList *source, b32 to_index,
         /* where the index has exactly what was written, take the new stat */
         for (u64 i = 0; i < nw; i++) {
             FileRef *ix = FileList_Find(r->index, writes[i]->path);
-            if (ix && File_Same(ix, writes[i])) { ix->size = writes[i]->size; ix->mtime_ns = writes[i]->mtime_ns; r->index_dirty = b_true; }
+            if (ix && File_Same(ix, writes[i])) { ix->size = writes[i]->size; ix->mtime_ns = writes[i]->mtime_ns; ix->statfp = writes[i]->statfp; r->index_dirty = b_true; }
         }
     }
     Index_Save(r);

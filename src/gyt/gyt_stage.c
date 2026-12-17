@@ -77,7 +77,7 @@ i32 Cmd_Add(Arena *arena, String8 *args, u32 count) {
     for (u64 i = 0; i < n; i++) {
         FileRef *ix = FileList_Find(r->index, todo[i]->path);
         if (ix && !dry && File_Same(ix, todo[i])) {                          /* touched, not changed */
-            ix->size = todo[i]->size; ix->mtime_ns = todo[i]->mtime_ns;
+            ix->size = todo[i]->size; ix->mtime_ns = todo[i]->mtime_ns; ix->statfp = todo[i]->statfp;
             r->index_dirty = b_true;
             continue;
         }
@@ -529,7 +529,7 @@ i32 Cmd_Reset(Arena *arena, String8 *args, u32 count) {
             FileRef e = tf.v[i];
             FileRef *o = FileList_Find(old, e.path);
             e.mtime_ns = 0;
-            if (o && File_Same(o, &e)) { e.size = o->size; e.mtime_ns = o->mtime_ns; }
+            if (o && File_Same(o, &e)) { e.size = o->size; e.mtime_ns = o->mtime_ns; e.statfp = o->statfp; }
             Index_Put(r, e);
         }
         r->index_dirty = b_true;

@@ -158,6 +158,7 @@ typedef struct {
     Hash    content;       /* zero if not known (working dir, not hashed yet) */
     u64     size;
     u64     mtime_ns;      /* working dir / index stat info (0 = don't trust) */
+    u32     statfp;        /* stat info too: ctime and inode (OS_Stat.fp); 0 = unknown, not compared */
     b32     exec;
     b32     tracked;       /* working dir: has an index entry */
     b32     ignored;       /* working dir: untracked and ignored */
@@ -234,6 +235,7 @@ typedef struct {
     Hash      *dur_ids;       /* grows in dur_arena (any thread, under dur_lock) */
     Arena     *dur_arena;
     b32        no_stat_cache; /* GYT_NO_CACHE: re-hash tracked files instead of trusting stat info */
+    b32        check_stat_minimal; /* core.checkStat=minimal: size and mtime only (unstable inodes) */
     SnapStats  stats;         /* updated atomically */
 } Repo;
 

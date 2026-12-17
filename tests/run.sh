@@ -680,6 +680,13 @@ expect_fail merge md
 gyt merge --abort
 ok "rm patterns, status in conflicts"
 
+# --- a write that keeps size and mtime is still seen (ctime and inode, as git)
+cd "$T" && mkdir cs && cd cs && gyt init -q && echo aaaa > f && touch -d '1 hour ago' f && gyt add f && gyt commit -qm one
+cp -p f keep && echo bbbb > f && touch -r keep f && rm keep
+[ "$(gyt status --short)" = " M f" ] || fail "same size and mtime, new content"
+gyt add f && [ "$(gyt status --short)" = "M  f" ] && [ "$(gyt status --short)" = "M  f" ] || fail "stat info settles after add"
+ok "stat info: ctime and inode"
+
 # --- several gyt processes at once: index.lock and ref compare-and-swap
 cd "$T" && mkdir lk && cd lk && gyt init -q && echo a > a && gyt add a && gyt commit -qm base
 : > .gyt/index.lock

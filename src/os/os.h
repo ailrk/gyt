@@ -21,6 +21,7 @@ typedef struct {
     u64     size;
     u64     mtime_ns;
     u32     mode;       /* permission bits */
+    u32     fp;         /* ctime and inode, mixed (never 0): changes when a write keeps size and mtime */
 } OS_Stat;
 
 /* read-only view of a whole file; size 0 files have data.str == 0 */

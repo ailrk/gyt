@@ -36,6 +36,7 @@ void Repo_SetupParams(Repo *r) {
     u64 ram = r->sys.ram_total ? r->sys.ram_total : GB(4);
     r->batch_bytes = Clamp(MB(64), ram / 4, GB(4));
     r->no_stat_cache = OS_GetEnv(Str8Lit("GYT_NO_CACHE")).size > 0;
+    if (r->dir.size) r->check_stat_minimal = Str8Match(Config_GetOr(r->arena, r, Str8Lit("core.checkstat"), Str8Lit("")), Str8Lit("minimal"));
     String8 cz   = OS_GetEnv(Str8Lit("GYT_COMPRESS"));
     if (!cz.size && r->dir.size) cz = Config_GetOr(r->arena, r, Str8Lit("core.compression"), Str8Lit(""));
     r->compress  = !cz.size ? 1 : Str8Match(cz, Str8Lit("false")) || Str8Match(cz, Str8Lit("off")) ? 0
