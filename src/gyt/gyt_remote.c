@@ -352,10 +352,11 @@ i32 Cmd_Clone(Arena *arena, String8 *args, u32 count) {
     Repo_SetHeadBranch(r, branch);
     set_upstream(arena, r, branch, Str8Lit("origin"), branch);
     if (!bare && !no_checkout) {
-        ScanOpts so = { .untracked = b_true };
+        ScanOpts so = { .untracked = b_true, .no_head = b_true };   /* nothing checked out yet */
         WorkState ws = Repo_State(r, so);
-        ws.head = (FileList){0};               /* nothing checked out yet */
         Worktree_MoveTo(r, &ws, Repo_CommitFiles(r, tip), b_false, Move_Checkout);
+        Index_PrimeTree(r, Repo_ReadCommit(arena, r, tip).tree);
+        Index_Save(r);
     }
     return 0;
 }

@@ -110,6 +110,7 @@ found, with the numbers before and after the fix.
 | `log -- <path>` over 1,000 commits | 527 ms, 515 MB | 60 ms, 39 MB | compares the two trees directly, skipping identical subtrees, instead of listing every file of both commits |
 | `ls-files` | 217 ms | 16 ms | reads the index only, unless `-m`, `-d` or `-o` ask about the working tree |
 | `status`, 20,000 files | 80 ms | 52 ms | the index records the tree it equals, so status doesn't re-read HEAD's tree after a commit |
+| `switch`, 20,000 files, 200 of them changed | 85 ms | 39 ms (git 24 ms) | reads only the subtrees that differ; the index then records the new tree, and the list of carried changes reuses the state the switch just made instead of scanning again |
 | clone, 20,000 small objects | 0.91 s, a million context switches | 0.49 s | 24 transfer threads spent their time waking each other; now at most 6 |
 | re-reading the same trees | a rebase step read and verified the whole tree about five times | once per process | decoded trees and file lists are cached by id |
 
@@ -152,7 +153,7 @@ Writing new objects costs more because each is flushed:
 - `add -u` of 200 changed files takes 0.75 s, against 41 ms for git.
 - `commit` takes 0.58 s against 30 ms, since it writes about 100 trees.
 
-`stash`, `switch` and `sparse-checkout` take 2-5x git's time. `gc` and
+`stash` and `sparse-checkout` take 2-5x git's time, `switch` about 1.5x. `gc` and
 `fsck` are as fast as git's or faster.
 
 ### Long history (1,000 commits)

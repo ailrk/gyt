@@ -110,7 +110,7 @@ ok "branch / switch / checkout"
 printf 'dirty\n' >> hello.txt
 gyt switch -q feature 2>/dev/null || fail "unrelated local change should carry over"
 grep -q dirty hello.txt || fail "local change kept"
-gyt switch -q master
+[ "$(gyt switch master 2>/dev/null)" = "$(printf 'M\thello.txt')" ] || fail "switch lists the local changes it carried"
 printf 'x\n' > notes.txt
 expect_fail switch feature                       # untracked file in the way
 rm notes.txt

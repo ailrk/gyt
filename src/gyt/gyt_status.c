@@ -343,9 +343,10 @@ i32 Cmd_Status(Arena *arena, String8 *args, u32 count) {
 }
 
 /* "M\tpath" for local changes that survived a switch, like git */
-void Status_PrintLocalChanges(Arena *arena, Repo *r) {
-    ScanOpts so = { .untracked = b_false };
-    WorkState ws = Repo_State(r, so);
+void Status_PrintLocalChanges(Arena *arena, Repo *r, WorkState *known) {
+    WorkState ws;
+    if (known && known->r) ws = *known;
+    else { ScanOpts so = { .untracked = b_false }; ws = Repo_State(r, so); }
     Status st = Status_Compute(arena, &ws, 0, b_false);
     u64 i = 0, j = 0;
     while (i < st.staged.count || j < st.unstaged.count) {

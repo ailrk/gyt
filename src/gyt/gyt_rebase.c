@@ -658,9 +658,7 @@ i32 Cmd_Rebase(Arena *arena, String8 *args, u32 count) {
     todo_save(arena, r, "todo", todo.v, todo.count);
 
     /* start: HEAD detached at the new base */
-    ScanOpts so = { .untracked = b_true };
-    WorkState ws = Repo_State(r, so);
-    if (!Worktree_MoveTo(r, &ws, Repo_CommitFiles(r, onto), b_false, Move_Checkout)) { rb_clear(arena, r); return 1; }
+    if (!Worktree_MoveToCommit(r, onto, b_false, Move_Checkout, 0)) { rb_clear(arena, r); return 1; }
     Repo_SetReflogMsg(r, Str8F(arena, "rebase (start): checkout %.*s", Str8Expand(onto_arg.size ? onto_arg : pos[0])));
     Repo_SetHeadDetached(r, onto);
     return run_steps(arena, r, quiet);

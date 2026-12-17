@@ -456,6 +456,8 @@ typedef enum { Move_Checkout, Move_Merge } MoveVerb;          /* only changes th
 void     Worktree_Write(Repo *r, FileRef **files, u64 count);  /* materialize, sets mtime_ns */
 void     Worktree_Remove(Repo *r, String8 path);              /* delete file, prune empty dirs */
 b32      Worktree_MoveTo(Repo *r, WorkState *ws, FileList target, b32 force, MoveVerb verb);
+b32      Worktree_MoveToCommit(Repo *r, Hash target, b32 force, MoveVerb verb, WorkState *after);
+void     Index_PrimeTree(Repo *r, Hash tree);                 /* the index now equals `tree`? remember it */
 i32      Worktree_RestorePaths(Repo *r, Pathspec *ps, FileList *source, b32 to_index, b32 to_work);
 String8 *FileList_UnionPaths(Arena *arena, FileList a, FileList b, FileList c, u64 *out_n);
 
@@ -634,7 +636,7 @@ typedef struct {
 } Status;
 Status   Status_Compute(Arena *arena, WorkState *ws, Pathspec *ps, b32 all_untracked);
 void     Status_PrintLong(Out *o, Repo *r, Head h, Status *st, b32 for_commit);
-void     Status_PrintLocalChanges(Arena *arena, Repo *r);    /* "M\tpath" after a switch */
+void     Status_PrintLocalChanges(Arena *arena, Repo *r, WorkState *ws);   /* "M\tpath" after a switch; ws 0 (or unset) = scan */
 void     Status_AddMerge(Arena *arena, Repo *r, Status *st);  /* unmerged paths move out of the other lists */
 
 /* sparse checkout (gyt_sparse.c): which tracked files are in the working tree */

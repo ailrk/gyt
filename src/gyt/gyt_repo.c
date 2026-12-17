@@ -1021,6 +1021,20 @@ Hash Repo_BuildTree(Repo *r, FileList files) {
     return tree;
 }
 
+/* after moving the index to `tree`: if it now is exactly that tree (no
+ * staged change was kept), remember so, as a commit would, and status
+ * needn't read the tree. Only directories that changed are hashed again,
+ * and nothing is written. (git primes its cache-tree the same way.) */
+void Index_PrimeTree(Repo *r, Hash tree) {
+    for (u64 i = 0; i < r->index.count; i++) if (HashIsZero(r->index.v[i].manifest)) return;
+    b32 dry = r->dry_store;
+    r->dry_store = b_true;
+    Hash got = Repo_BuildTree(r, r->index);
+    r->dry_store = dry;
+    if (!HashMatch(got, tree)) r->index_tree_ok = b_false;   /* the directory trees it hashed stay: they're checked before reuse */
+    else r->index_dirty = b_true;
+}
+
 internal void flatten_into(Repo *r, Hash tree, String8 prefix, WalkList *out) {
     Tree t = Repo_TreeCached(r, tree)->tree;
     for (u64 i = 0; i < t.count; i++) {

@@ -5,6 +5,7 @@
  *
  *   Worktree_Write          materialize files from the store, in parallel
  *   Worktree_MoveTo         HEAD -> another tree with git's two-way rule
+ *   Worktree_MoveToCommit   the same, reading only the subtrees that differ
  *                           (checkout, switch, reset --hard, merge)
  *   Worktree_RestorePaths   copy paths from the index or a tree into the
  *                           index and/or working tree (restore, checkout --,
@@ -237,11 +238,54 @@ String8 *FileList_UnionPaths(Arena *arena, FileList a, FileList b, FileList c, u
 /* git's two-way rule from HEAD (ws->head) to `target`: paths that differ
  * between them are updated unless they carry local changes (then nothing is
  * touched and 0 is returned); local changes elsewhere are kept. `force`
- * discards local changes to tracked files everywhere. */
+ * discards local changes to tracked files everywhere. Without force a path
+ * where HEAD and the target agree is skipped, so ws->head and `target` may
+ * hold only the paths that differ (Worktree_MoveToCommit). */
+internal b32 move_to(Repo *r, WorkState *ws, FileList target, b32 force, MoveVerb verb, Hash tree, WorkState *after);
+
 b32 Worktree_MoveTo(Repo *r, WorkState *ws, FileList target, b32 force, MoveVerb verb) {
+    return move_to(r, ws, target, force, verb, (Hash){0}, 0);
+}
+
+/* the state after a move, without scanning again: written paths are clean,
+ * removed ones are gone, the rest is as it was */
+internal void state_after(Repo *r, WorkState *ws, FileRef **writes, u64 nw, String8 *removes, u64 nr, Hash tree, WorkState *out) {
+    Arena *arena = r->arena;
+    FileList work = { PushArrayNoZero(arena, FileRef, ws->work.count + nw + 1), 0 };
+    u64 a = 0, w = 0, d = 0;                 /* writes and removes are in path order */
+    while (a < ws->work.count || w < nw) {
+        FileRef *o = a < ws->work.count ? &ws->work.v[a] : 0;
+        i32 c = !o ? 1 : w == nw ? -1 : Str8Cmp(o->path, writes[w]->path);
+        if (c >= 0) {
+            FileRef f = *writes[w++];
+            f.tracked = b_true; f.ignored = b_false;
+            work.v[work.count++] = f;
+            if (c == 0) a++;
+            continue;
+        }
+        while (d < nr && Str8Cmp(removes[d], o->path) < 0) d++;
+        if (!(d < nr && Str8Match(removes[d], o->path))) work.v[work.count++] = *o;
+        a++;
+    }
+    *out = (WorkState){ .r = r, .work = work, .index = r->index, .has_head = b_true };
+    if (r->index_tree_ok && HashMatch(r->index_tree, tree)) {
+        out->head.v = PushArrayNoZero(arena, FileRef, r->index.count + 1);
+        for (u64 i = 0; i < r->index.count; i++) {
+            FileRef f = r->index.v[i];
+            f.mtime_ns = 0; f.tracked = b_false; f.ignored = b_false;
+            out->head.v[out->head.count++] = f;
+        }
+    } else {
+        out->head = Repo_FlattenTree(r, tree);
+    }
+}
+
+/* `tree`, if known, is the target's tree id; with it, `after` (if given)
+ * gets the state after the move (it isn't set under sparse checkout) */
+internal b32 move_to(Repo *r, WorkState *ws, FileList target, b32 force, MoveVerb verb, Hash tree, WorkState *after) {
     Arena *arena = r->arena;
     u64 n;
-    String8 *paths = FileList_UnionPaths(arena, ws->head, target, ws->index, &n);
+    String8 *paths = FileList_UnionPaths(arena, ws->head, target, force ? ws->index : (FileList){0}, &n);
     FileRef **writes = PushArrayNoZero(arena, FileRef*, n + 1);
     String8 *removes = PushArrayNoZero(arena, String8, n + 1);
     u64 nw = 0, nr = 0;
@@ -301,8 +345,27 @@ b32 Worktree_MoveTo(Repo *r, WorkState *ws, FileList target, b32 force, MoveVerb
     }
     Worktree_Write(r, writes, nw);
     for (u64 k = 0; k < nw; k++) Index_Put(r, *writes[k]);
+    if (!HashIsZero(tree)) Index_PrimeTree(r, tree);
     Index_Save(r);
+    if (after && !HashIsZero(tree) && !Sparse_On(r)) state_after(r, ws, writes, nw, removes, nr, tree, after);
     return b_true;
+}
+
+/* HEAD's commit -> the `target` commit. Without force only the paths that
+ * differ matter, so only the subtrees whose ids differ are read. `after`,
+ * if given, gets the state afterwards, or stays zero (r == 0) if unknown. */
+b32 Worktree_MoveToCommit(Repo *r, Hash target, b32 force, MoveVerb verb, WorkState *after) {
+    Head h = Repo_Head(r);
+    ScanOpts so = { .untracked = b_true, .no_head = h.has_commit && !force };
+    WorkState ws = Repo_State(r, so);
+    ArenaTemp t = ScratchGet(&r->arena, 1);
+    Hash tt = Repo_ReadCommit(t.arena, r, target).tree;
+    Hash ht = so.no_head ? Repo_ReadCommit(t.arena, r, h.commit).tree : (Hash){0};
+    ScratchRelease(t);
+    FileList tl;
+    if (so.no_head) Repo_TreeDiffFiles(r, ht, tt, &ws.head, &tl);
+    else tl = Repo_FlattenTree(r, tt);
+    return move_to(r, &ws, tl, force, verb, tt, after);
 }
 
 /* ------------------------------------------------------------------ */

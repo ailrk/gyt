@@ -45,14 +45,13 @@ internal i32 do_switch(Arena *arena, Repo *r, String8 branch, b32 create, b32 re
         if (!Repo_ReadBranch(r, branch, &target)) OS_DieF("invalid reference: %.*s", Str8Expand(branch));
         have_target = b_true;
         if (!h.detached && Str8Match(h.branch, branch) && !force) {
-            if (!quiet) { Status_PrintLocalChanges(arena, r); OS_EPrintF("Already on '%.*s'\n", Str8Expand(branch)); }
+            if (!quiet) { Status_PrintLocalChanges(arena, r, 0); OS_EPrintF("Already on '%.*s'\n", Str8Expand(branch)); }
             return 0;
         }
     }
+    WorkState after = {0};                    /* the state after the move, so the report needn't scan again */
     if (have_target && (force || !(h.has_commit && HashMatch(target, h.commit)))) {
-        ScanOpts so = { .untracked = b_true };
-        WorkState ws = Repo_State(r, so);
-        if (!Worktree_MoveTo(r, &ws, Repo_CommitFiles(r, target), force, Move_Checkout)) return 1;
+        if (!Worktree_MoveToCommit(r, target, force, Move_Checkout, &after)) return 1;
     }
     if (h.detached && !detach && !quiet && !(have_target && HashMatch(h.commit, target))) {
         Commit pc = Repo_ReadCommit(arena, r, h.commit);
@@ -66,15 +65,15 @@ internal i32 do_switch(Arena *arena, Repo *r, String8 branch, b32 create, b32 re
         if (have_target) Repo_WriteBranch(r, branch, target);
         Repo_SetReflogMsg(r, Str8F(arena, "checkout: moving from %.*s to %.*s", Str8Expand(from), Str8Expand(to)));
         Repo_SetHeadBranch(r, branch);
-        if (!quiet) { Status_PrintLocalChanges(arena, r); OS_EPrintF(reset_existing ? "Switched to and reset branch '%.*s'\n" : "Switched to a new branch '%.*s'\n", Str8Expand(branch)); }
+        if (!quiet) { Status_PrintLocalChanges(arena, r, &after); OS_EPrintF(reset_existing ? "Switched to and reset branch '%.*s'\n" : "Switched to a new branch '%.*s'\n", Str8Expand(branch)); }
     } else if (detach) {
         Repo_SetReflogMsg(r, Str8F(arena, "checkout: moving from %.*s to %.*s", Str8Expand(from), Str8Expand(to)));
         Repo_SetHeadDetached(r, target);
-        if (!quiet) { Status_PrintLocalChanges(arena, r); detached_advice(arena, r, start, target); }
+        if (!quiet) { Status_PrintLocalChanges(arena, r, &after); detached_advice(arena, r, start, target); }
     } else {
         Repo_SetReflogMsg(r, Str8F(arena, "checkout: moving from %.*s to %.*s", Str8Expand(from), Str8Expand(to)));
         Repo_SetHeadBranch(r, branch);
-        if (!quiet) { Status_PrintLocalChanges(arena, r); OS_EPrintF("Switched to branch '%.*s'\n", Str8Expand(branch)); }
+        if (!quiet) { Status_PrintLocalChanges(arena, r, &after); OS_EPrintF("Switched to branch '%.*s'\n", Str8Expand(branch)); }
     }
     return 0;
 }
