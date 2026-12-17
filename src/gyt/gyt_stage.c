@@ -332,8 +332,9 @@ i32 Cmd_Commit(Arena *arena, String8 *args, u32 count) {
         OS_Die(Str8Lit("Exiting because of an unresolved conflict."));
     }
 
-    /* -a: stage changes to tracked files first */
-    ScanOpts so = { .untracked = b_true };
+    /* -a: stage changes to tracked files first. HEAD's file list is read
+     * only if status is printed: the summary compares trees instead */
+    ScanOpts so = { .untracked = b_true, .no_head = b_true };
     WorkState ws = Repo_State(r, so);
     if (all) {
         FileRef **todo = PushArrayNoZero(arena, FileRef*, ws.work.count + 1);
@@ -355,12 +356,13 @@ i32 Cmd_Commit(Arena *arena, String8 *args, u32 count) {
     Commit parent = {0};
     if (h.has_commit) parent = Repo_ReadCommit(arena, r, h.commit);
     Hash tree = Repo_BuildTree(r, r->index);
-    FileList before = {0};
+    Hash base_tree = {0};                         /* what the summary compares against (zero: the empty tree) */
     Hash base_commit = amend && parent.parent_count ? parent.parents[0] : h.commit;
-    if (h.has_commit && !(amend && !parent.parent_count)) before = Repo_CommitFiles(r, base_commit);
+    if (h.has_commit && !(amend && !parent.parent_count)) base_tree = Repo_ReadCommit(arena, r, base_commit).tree;
     /* nothing staged: git prints the status and exits 1 */
     b32 unchanged = h.has_commit ? HashMatch(tree, parent.tree) : r->index.count == 0;
     if (unchanged && !amend && !allow_empty && !ms.active) {
+        if (h.has_commit) ws.head = Repo_CommitFiles(r, h.commit);   /* status needs HEAD's files */
         Status st = Status_Compute(arena, &ws, 0, b_false);
         Status_AddMerge(arena, r, &st);
         Out o = Out_Make(arena, r);
@@ -375,6 +377,7 @@ i32 Cmd_Commit(Arena *arena, String8 *args, u32 count) {
     else if (amend && no_edit) msg = parent.message;
     else if (ms.active && no_edit) msg = Message_Clean(arena, ms.msg, b_true);
     else {
+        if (h.has_commit) ws.head = Repo_CommitFiles(r, h.commit);   /* status needs HEAD's files */
         Status st = Status_Compute(arena, &ws, 0, b_false);
         Status_AddMerge(arena, r, &st);
         Out o = Out_Make(arena, r);
@@ -411,7 +414,9 @@ i32 Cmd_Commit(Arena *arena, String8 *args, u32 count) {
     Out o = Out_Make(arena, r);
     OutF(&o, "[%.*s%s %.*s] %.*s\n", Str8Expand(h.detached ? Str8Lit("detached HEAD") : h.branch),
          c.parent_count ? "" : " (root-commit)", Str8Expand(Hash_Short(arena, id)), Str8Expand(Message_Subject(msg)));
-    commit_summary(&o, r, before, r->index);
+    FileList before, after;                       /* only what differs: unchanged subtrees aren't read */
+    Repo_TreeDiffFiles(r, base_tree, tree, &before, &after);
+    commit_summary(&o, r, before, after);
     Out_Flush(&o);
     return 0;
 }

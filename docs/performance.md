@@ -214,9 +214,11 @@ Writing new objects costs more because each is flushed:
    the kernel). The scan now takes each entry's kind from the directory
    listing and stats only the files, on several threads, as git's
    preload-index does: `status` 40 -> 15 ms, `add -u` -> 28 ms.
-   `commit` (about 50 ms against git's 35) still decompresses and decodes
-   every tree of HEAD to list what changed; comparing the old and new trees
-   and skipping identical subtrees would read only the changed ones.
+   `commit` then spent three quarters of its time decompressing and
+   decoding every tree of HEAD to list what changed. It now compares the
+   old and new trees as git's diff-tree does, skipping subtrees with the
+   same id, and reads HEAD's whole file list only when it prints a status:
+   a one-file commit 50 -> 26 ms (15 ms with `-q`), against git's 35.
 3. **No deltas for text.** Delta-compressing similar chunks when packing
    would close the storage gap on large text files.
 4. **Rebase, cherry-pick and revert scan the working tree on every step.**

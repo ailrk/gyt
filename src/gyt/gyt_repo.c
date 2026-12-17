@@ -1053,6 +1053,94 @@ FileList Repo_FlattenTree(Repo *r, Hash tree) {
     return out;
 }
 
+/* Tree comparison, as git's diff-tree: walk both trees together by entry
+ * name; equal ids are skipped whole, differing directories are descended
+ * into, and a directory facing a file (or nothing) contributes every file
+ * under it. A one-file commit in a 100-directory tree reads 2 trees, not 101. */
+typedef struct { FileRef *v; u64 count, cap; } FileVec;
+
+internal void filevec_push(Repo *r, FileVec *l, FileRef f) {
+    if (l->count == l->cap) {
+        u64 cap = l->cap ? l->cap * 2 : 64;
+        FileRef *v = PushArrayNoZero(r->arena, FileRef, cap);
+        if (l->count) MemCopy(v, l->v, sizeof(FileRef) * l->count);
+        l->v = v; l->cap = cap;
+    }
+    l->v[l->count++] = f;
+}
+
+internal FileRef entry_file(String8 path, TreeEntry *e) {
+    FileRef f = {0};
+    f.path = path; f.manifest = e->id; f.content = e->content; f.size = e->size; f.exec = e->kind == Entry_Exec;
+    return f;
+}
+
+internal void tree_all(Repo *r, Hash tree, String8 prefix, FileVec *out) {
+    FileList l = Repo_FlattenTree(r, tree);
+    for (u64 i = 0; i < l.count; i++) {
+        FileRef f = l.v[i];
+        f.path = Str8PathJoin(r->arena, prefix, f.path);
+        filevec_push(r, out, f);
+    }
+}
+
+/* one side's entry: a file, or every file of a directory */
+internal void entry_all(Repo *r, TreeEntry *e, String8 path, FileVec *out) {
+    if (e->kind == Entry_Dir) tree_all(r, e->id, path, out);
+    else filevec_push(r, out, entry_file(path, e));
+}
+
+internal i32 entry_key_cmp(TreeEntry *x, TreeEntry *y) {
+    usize n = Min(x->name.size, y->name.size);
+    i32 c = MemCmp(x->name.str, y->name.str, n);
+    if (c) return c;
+    /* one name is a prefix of the other: the next byte is '/' for a directory, nothing for a file */
+    i32 bx = x->name.size > n ? x->name.str[n] : x->kind == Entry_Dir ? '/' : -1;
+    i32 by = y->name.size > n ? y->name.str[n] : y->kind == Entry_Dir ? '/' : -1;
+    return bx < by ? -1 : bx > by ? 1 : 0;
+}
+
+internal b32 tree_in_order(Tree *t) {
+    for (u64 k = 1; k < t->count; k++) if (entry_key_cmp(&t->entries[k - 1], &t->entries[k]) >= 0) return b_false;
+    return b_true;
+}
+
+internal void tree_diff(Repo *r, Hash a, Hash b, String8 prefix, FileVec *oa, FileVec *ob) {
+    Tree ta = HashIsZero(a) ? (Tree){0} : Repo_TreeCached(r, a)->tree;
+    Tree tb = HashIsZero(b) ? (Tree){0} : Repo_TreeCached(r, b)->tree;
+    if (!tree_in_order(&ta) || !tree_in_order(&tb)) {   /* (gyt never writes one) list both whole: still right, just slower */
+        if (!HashIsZero(a)) tree_all(r, a, prefix, oa);
+        if (!HashIsZero(b)) tree_all(r, b, prefix, ob);
+        return;
+    }
+    /* entries are written in path order, a directory sorting as "name/"
+     * (build_tree): merge the two lists by that key. A name that is a file
+     * on one side and a directory on the other has two keys, and comes out
+     * as one file removed and the directory's files added, which it is. */
+    u64 i = 0, j = 0;
+    while (i < ta.count || j < tb.count) {
+        i32 c = i >= ta.count ? 1 : j >= tb.count ? -1 : entry_key_cmp(&ta.entries[i], &tb.entries[j]);
+        if (c < 0) { TreeEntry *e = &ta.entries[i++]; entry_all(r, e, Str8PathJoin(r->arena, prefix, e->name), oa); continue; }
+        if (c > 0) { TreeEntry *e = &tb.entries[j++]; entry_all(r, e, Str8PathJoin(r->arena, prefix, e->name), ob); continue; }
+        TreeEntry *ea = &ta.entries[i++], *eb = &tb.entries[j++];
+        b32 dira = ea->kind == Entry_Dir, dirb = eb->kind == Entry_Dir;
+        if (HashMatch(ea->id, eb->id) && ea->kind == eb->kind) continue;
+        String8 path = Str8PathJoin(r->arena, prefix, ea->name);
+        if (dira && dirb) { tree_diff(r, ea->id, eb->id, path, oa, ob); continue; }
+        entry_all(r, ea, path, oa);
+        entry_all(r, eb, path, ob);
+    }
+}
+
+void Repo_TreeDiffFiles(Repo *r, Hash a, Hash b, FileList *out_a, FileList *out_b) {
+    FileVec oa = {0}, ob = {0};
+    if (!HashMatch(a, b)) tree_diff(r, a, b, Str8(0, 0), &oa, &ob);
+    *out_a = (FileList){ oa.v, oa.count };
+    *out_b = (FileList){ ob.v, ob.count };
+    filelist_ensure_sorted(*out_a);
+    filelist_ensure_sorted(*out_b);
+}
+
 FileList Repo_CommitFiles(Repo *r, Hash commit) {
     ArenaTemp t = ScratchGet(&r->arena, 1);
     Hash tree = Repo_ReadCommit(t.arena, r, commit).tree;

@@ -559,6 +559,12 @@ gyt rm -rq a/b && gyt commit -qm rmdir && fulltree || fail "cache-tree: a remove
 gyt checkout -q HEAD~3 -- a && gyt commit -qm restore && fulltree || fail "cache-tree: checkout of a path"
 gyt switch -q -c other HEAD~2 && echo y >> e/5 && gyt commit -qam other && fulltree || fail "cache-tree: after switch"
 gyt fsck -q || fail "cache-tree: fsck"
+# the commit summary compares trees, reading only the subtrees that differ
+gyt rm -rq top && echo back > top && gyt add top && gyt commit -m d2f > out.txt
+grep -q "create mode 100644 top$" out.txt && grep -q "delete mode 100644 top/t$" out.txt || fail "summary: a directory became a file"
+rm -f out.txt
+mkdir -p g/h && seq 1 50 > g/h/s.txt && gyt add g && gyt commit -qm g && gyt mv g/h/s.txt e/s.txt && echo more >> e/s.txt && gyt add -A
+gyt commit -m mv | grep -q "rename {g/h => e}/s.txt (9[0-9]%)" || fail "summary: a rename across directories"
 flip .gyt/index 70
 gyt status 2>&1 | grep -q "index file is corrupt" || fail "index: damage is detected"
 rm .gyt/index && gyt reset -q && [ -z "$(gyt status --short)" ] || fail "index: rebuilt by reset"

@@ -374,6 +374,9 @@ void     Repo_HashFiles(Repo *r, FileRef **files, u64 count, b32 store); /* fill
 FileRef  Repo_StoreBytes(Repo *r, String8 path, String8 data, b32 exec); /* bytes in memory, stored as that file */
 FileList Repo_FlattenTree(Repo *r, Hash tree);
 FileList Repo_CommitFiles(Repo *r, Hash commit);             /* flattened tree of a commit */
+/* the files that differ between two trees (zero id: the empty tree), as two
+ * sorted lists; subtrees with the same id on both sides aren't read */
+void     Repo_TreeDiffFiles(Repo *r, Hash a, Hash b, FileList *out_a, FileList *out_b);
 Hash     Repo_BuildTree(Repo *r, FileList files);
 FileRef *FileList_Find(FileList l, String8 path);
 
@@ -427,6 +430,7 @@ typedef struct {
     b32       include_ignored;    /* also list untracked ignored files */
     b32       untracked;          /* list untracked files at all */
     Pathspec *ps;                 /* limit to these paths (0 = all) */
+    b32       no_head;            /* Repo_State: leave ws.head empty (the caller reads it if it needs it) */
 } ScanOpts;
 FileList Repo_ScanWorktree(Repo *r, ScanOpts opts);           /* stat only; content from index if clean */
 

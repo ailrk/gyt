@@ -918,7 +918,9 @@ WorkState Repo_State(Repo *r, ScanOpts opts) {
     ws.r = r;
     Head h = Repo_Head(r);
     Index_Load(r);
-    if (h.has_commit) {
+    if (h.has_commit && opts.no_head) {
+        ws.has_head = b_true;
+    } else if (h.has_commit) {
         /* right after a commit the index is HEAD's tree: no need to read it */
         ArenaTemp t = ScratchGet(&r->arena, 1);
         Hash tree = Repo_ReadCommit(t.arena, r, h.commit).tree;
