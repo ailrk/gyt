@@ -258,40 +258,112 @@ internal void walk_chunk(Walk *w, Hash id, b32 skip) {
     if (walk_take(w, id)) hv_push(w->arena, &w->chunks, id);
 }
 
-internal void walk_node(Walk *w, Hash id, b32 skip) {
-    if (!walk_take(w, id)) return;
-    hv_push(w->arena, &w->nodes, id);
-    ArenaTemp t = ScratchGet(&w->arena, 1);
-    Node n = Node_Decode(t.arena, Store_GetKind(t.arena, w->r, id, Obj_Node));
-    for (u64 i = 0; i < n.count; i++) {
-        if (n.level > 1) walk_node(w, n.v[i].id, skip);
-        else walk_chunk(w, n.v[i].id, skip);
+/* The content under the commits (trees, manifests, nodes) is walked by
+ * several threads: reading an object (decompress, hash, decode) is the
+ * cost, and a history has thousands of trees; one thread made a clone
+ * wait half a second on each side. The seen set and the result lists are
+ * shared under one lock; objects are read outside it. */
+typedef struct { Hash id; u64 size; u8 kind; u8 skip; } WalkItem;   /* kind: Obj_Tree, Obj_Manifest, Obj_Node */
+
+typedef struct {
+    Walk     *w;
+    OS_Sync  *sync;
+    WalkItem *q;
+    u64       count, cap;
+    u32       active, waiting;
+} WalkPar;
+
+/* with the lock held */
+internal void wp_push(WalkPar *p, WalkItem it) {
+    if (p->count == p->cap) {
+        u64 cap = p->cap ? p->cap * 2 : 1024;
+        WalkItem *v = PushArrayNoZero(p->w->arena, WalkItem, cap);
+        if (p->count) MemCopy(v, p->q, sizeof(WalkItem) * p->count);
+        p->q = v; p->cap = cap;
     }
-    ScratchRelease(t);
+    p->q[p->count++] = it;
 }
 
-internal void walk_manifest(Walk *w, Hash id, u64 size) {
-    if (Repo_IsWholeFile(w->r, id, size)) { walk_chunk(w, id, size > w->chunk_limit); return; }   /* a small file: its chunk */
+/* with the lock held: a file entry (whole: a small file stored as its one chunk) */
+internal void wp_file(WalkPar *p, Hash id, u64 size, b32 whole) {
+    Walk *w = p->w;
+    if (whole) { walk_chunk(w, id, size > w->chunk_limit); return; }
     if (!walk_take(w, id)) return;
     hv_push(w->arena, &w->manifests, id);
-    ArenaTemp t = ScratchGet(&w->arena, 1);
-    Manifest m = Manifest_Decode(t.arena, Store_GetKind(t.arena, w->r, id, Obj_Manifest));
-    b32 skip = m.size > w->chunk_limit;
-    if (m.depth) for (u64 i = 0; i < m.top_count; i++) walk_node(w, m.top[i].id, skip);
-    else for (u64 i = 0; i < m.chunk_count; i++) walk_chunk(w, m.chunks[i].id, skip);
-    ScratchRelease(t);
+    wp_push(p, (WalkItem){ id, size, Obj_Manifest, 0 });
 }
 
-internal void walk_tree(Walk *w, Hash id) {
+internal void wp_tree(WalkPar *p, Hash id) {
+    Walk *w = p->w;
     if (!walk_take(w, id)) return;
     hv_push(w->arena, &w->trees, id);
-    ArenaTemp t = ScratchGet(&w->arena, 1);
-    Tree tree = Repo_ReadTree(t.arena, w->r, id);
-    for (u64 i = 0; i < tree.count; i++) {
-        if (tree.entries[i].kind == Entry_Dir) walk_tree(w, tree.entries[i].id);
-        else walk_manifest(w, tree.entries[i].id, tree.entries[i].size);
+    wp_push(p, (WalkItem){ id, 0, Obj_Tree, 0 });
+}
+
+internal void wp_node(WalkPar *p, Hash id, b32 skip) {
+    Walk *w = p->w;
+    if (!walk_take(w, id)) return;
+    hv_push(w->arena, &w->nodes, id);
+    wp_push(p, (WalkItem){ id, 0, Obj_Node, (u8)skip });
+}
+
+internal void walk_worker(void *arg) {
+    WalkPar *p = (WalkPar*)arg;
+    Walk *w = p->w;
+    for (;;) {
+        OS_SyncLock(p->sync);
+        while (!p->count && p->active) { p->waiting++; OS_SyncWait(p->sync); p->waiting--; }
+        if (!p->count) { OS_SyncWakeAll(p->sync); OS_SyncUnlock(p->sync); return; }   /* nothing queued, nobody working: done */
+        WalkItem it = p->q[--p->count];
+        p->active++;
+        OS_SyncUnlock(p->sync);
+
+        ArenaTemp t = ScratchGet(0, 0);
+        Tree tree = {0};
+        Manifest m = {0};
+        Node n = {0};
+        u8 *whole = 0;
+        if (it.kind == Obj_Tree) {
+            tree = Tree_Decode(t.arena, Store_GetKind(t.arena, w->r, it.id, Obj_Tree));
+            whole = PushArrayNoZero(t.arena, u8, tree.count + 1);       /* object headers are read outside the lock */
+            for (u64 i = 0; i < tree.count; i++) {
+                whole[i] = tree.entries[i].kind != Entry_Dir && Repo_IsWholeFile(w->r, tree.entries[i].id, tree.entries[i].size);
+            }
+        }
+        else if (it.kind == Obj_Manifest) m = Manifest_Decode(t.arena, Store_GetKind(t.arena, w->r, it.id, Obj_Manifest));
+        else n = Node_Decode(t.arena, Store_GetKind(t.arena, w->r, it.id, Obj_Node));
+
+        OS_SyncLock(p->sync);
+        u64 before = p->count;
+        if (it.kind == Obj_Tree) {
+            for (u64 i = 0; i < tree.count; i++) {
+                if (tree.entries[i].kind == Entry_Dir) wp_tree(p, tree.entries[i].id);
+                else wp_file(p, tree.entries[i].id, tree.entries[i].size, whole[i]);
+            }
+        } else if (it.kind == Obj_Manifest) {
+            b32 skip = m.size > w->chunk_limit;
+            if (m.depth) for (u64 i = 0; i < m.top_count; i++) wp_node(p, m.top[i].id, skip);
+            else for (u64 i = 0; i < m.chunk_count; i++) walk_chunk(w, m.chunks[i].id, skip);
+        } else {
+            for (u64 i = 0; i < n.count; i++) {
+                if (n.level > 1) wp_node(p, n.v[i].id, it.skip);
+                else walk_chunk(w, n.v[i].id, it.skip);
+            }
+        }
+        p->active--;
+        if ((p->count > before && p->waiting) || (!p->count && !p->active)) OS_SyncWakeAll(p->sync);
+        OS_SyncUnlock(p->sync);
+        ScratchRelease(t);
     }
-    ScratchRelease(t);
+}
+
+/* everything under the queued roots */
+internal void walk_content(WalkPar *p) {
+    if (!p->count) return;
+    p->sync = OS_SyncAlloc();
+    u32 threads = (u32)Clamp(1, (u64)p->w->r->threads, 8);
+    OS_ParallelRun(threads, walk_worker, p);
+    OS_SyncFree(p->sync);
 }
 
 /* tree and manifest ids under a tree we know the other side has: mark seen */
@@ -327,6 +399,7 @@ internal void walk_run(Walk *w, Hash *tips, u64 ntips, Hash *haves, u64 nhaves) 
         for (u32 k = 0; k < c.parent_count; k++) if (Store_Exists(r, c.parents[k])) hv_push(w->arena, &stack, c.parents[k]);
         ScratchRelease(t);
     }
+    WalkPar par = { .w = w };
     for (u64 i = 0; i < ntips; i++) if (!HashIsZero(tips[i])) hv_push(w->arena, &stack, tips[i]);
     while (stack.count) {
         Hash id = stack.v[--stack.count];
@@ -335,17 +408,23 @@ internal void walk_run(Walk *w, Hash *tips, u64 ntips, Hash *haves, u64 nhaves) 
         ArenaTemp t = ScratchGet(&w->arena, 1);
         Commit c = Repo_ReadCommit(t.arena, r, id);
         for (u32 k = 0; k < c.parent_count; k++) hv_push(w->arena, &stack, c.parents[k]);
-        walk_tree(w, c.tree);
+        wp_tree(&par, c.tree);                    /* queued; walked below, in parallel */
         ScratchRelease(t);
     }
+    walk_content(&par);
 }
 
 ObjList Proto_Needed(Arena *arena, Repo *r, Hash *tips, u64 ntips, Hash *haves, u64 nhaves) {
     return Proto_NeededFiltered(arena, r, tips, ntips, haves, nhaves, ~(u64)0);
 }
 
+/* The walk's own data (seen set, lists, queue) lives on an arena of its
+ * own, never a scratch arena: worker threads allocate on it under the lock
+ * while the calling thread, working too, opens and rolls back temp scopes
+ * on its scratch arenas, which would throw their allocations away. */
 ObjList Proto_NeededFiltered(Arena *arena, Repo *r, Hash *tips, u64 ntips, Hash *haves, u64 nhaves, u64 chunk_limit) {
-    Walk w = { .r = r, .arena = arena, .seen = HashSetMake(arena, 1 << 16), .chunk_limit = chunk_limit };
+    Arena *wa = ArenaAlloc(GB(4));
+    Walk w = { .r = r, .arena = wa, .seen = HashSetMake(wa, 1 << 16), .chunk_limit = chunk_limit };
     walk_run(&w, tips, ntips, haves, nhaves);
     ObjList l = {0};
     l.count = w.chunks.count + w.nodes.count + w.manifests.count + w.trees.count + w.commits.count;
@@ -355,17 +434,18 @@ ObjList Proto_NeededFiltered(Arena *arena, Repo *r, Hash *tips, u64 ntips, Hash 
     ObjKind kinds[] = { Obj_Chunk, Obj_Node, Obj_Manifest, Obj_Tree };
     for (u32 g = 0; g < 4; g++) for (u64 i = 0; i < groups[g]->count; i++) l.v[k++] = (ObjRef){ groups[g]->v[i], kinds[g] };
     for (u64 i = w.commits.count; i > 0; i--) l.v[k++] = (ObjRef){ w.commits.v[i - 1], Obj_Commit };   /* oldest first */
+    ArenaRelease(wa);
     return l;
 }
 
 b32 Proto_Connected(Repo *r, Hash *tips, u64 ntips, Hash *haves, u64 nhaves) {
-    ArenaTemp t = ScratchGet(0, 0);
-    Walk w = { .r = r, .arena = t.arena, .verify = b_true, .seen = HashSetMake(t.arena, 1 << 16), .chunk_limit = ~(u64)0,
+    Arena *wa = ArenaAlloc(GB(4));                /* not scratch: see Proto_NeededFiltered */
+    Walk w = { .r = r, .arena = wa, .verify = b_true, .seen = HashSetMake(wa, 1 << 16), .chunk_limit = ~(u64)0,
                .promised = r->partial_remote.size > 0 };
     for (u64 i = 0; i < ntips; i++) if (!HashIsZero(tips[i]) && !Store_Exists(r, tips[i])) w.missing = b_true;
     if (!w.missing) walk_run(&w, tips, ntips, haves, nhaves);
     b32 ok = !w.missing;
-    ScratchRelease(t);
+    ArenaRelease(wa);
     return ok;
 }
 
@@ -432,12 +512,16 @@ typedef struct {
     u64        next_load;    /* next order[] index a loader takes */
     u64        sent;         /* how many have been sent */
     u32        role;
-    OS_Sync   *sync;
+    OS_Sync   *sync;             /* C_READY: the sender waits for a slot; C_SPACE: loaders wait for room */
+    u64        sender_wait;      /* slot index + 1 the sender sleeps on, 0 if it doesn't */
+    u32        loaders_waiting;
     TransferStats st;
     char const *label;
     u64        t0;
     b32        lz;
 } SendCtx;
+
+enum { C_READY = 0, C_SPACE = 1, C_FREE = 1 };
 
 /* Objects are small (a chunk is ~64 KiB): a few threads keep up with
  * the connection, and every hand-off wakes them all, so more threads only
@@ -451,7 +535,8 @@ internal void send_worker(void *p) {
         for (u64 k = 0; k < x->n; k++) {
             SendSlot *s = &x->slots[k % x->window];
             OS_SyncLock(x->sync);
-            while (!s->ready) OS_SyncWait(x->sync);
+            while (!s->ready) { x->sender_wait = k + 1; OS_SyncWaitOn(x->sync, C_READY); }
+            x->sender_wait = 0;
             OS_SyncUnlock(x->sync);
             if (s->z) Conn_Send(x->c, F_ZOBJ, Str8(s->id.b, 32), Str8(s->buf, s->len), Str8(0, 0));
             else {
@@ -465,7 +550,7 @@ internal void send_worker(void *p) {
             OS_SyncLock(x->sync);
             s->ready = b_false;
             x->sent = k + 1;
-            OS_SyncWakeAll(x->sync);
+            if (x->loaders_waiting) OS_SyncWakeAllOn(x->sync, C_SPACE);
             OS_SyncUnlock(x->sync);
         }
         return;
@@ -475,7 +560,11 @@ internal void send_worker(void *p) {
         u64 k = x->next_load;
         if (k >= x->n) { OS_SyncUnlock(x->sync); return; }
         x->next_load++;
-        while (k >= x->sent + x->window) OS_SyncWait(x->sync);   /* its slot is still being sent */
+        while (k >= x->sent + x->window) {                /* its slot is still being sent */
+            x->loaders_waiting++;
+            OS_SyncWaitOn(x->sync, C_SPACE);
+            x->loaders_waiting--;
+        }
         OS_SyncUnlock(x->sync);
         ArenaTemp t = ScratchGet(0, 0);
         ObjRef *o = &x->objs.v[x->order[k]];
@@ -483,7 +572,7 @@ internal void send_worker(void *p) {
         String8 payload;
         b32 z = b_false;
         if (x->lz) {                                    /* a compressed record goes as stored */
-            String8 rec = Store_GetRecord(t.arena, x->r, o->id, &kind);
+            String8 rec = Store_GetRecordUnchecked(t.arena, x->r, o->id, &kind);   /* the receiver verifies */
             z = Store_RecordIsCompressed(rec);
             if (z) payload = rec;
             else if (!Store_DecodeRecord(t.arena, rec, &kind, &payload)) OS_Die(Str8Lit("internal: record changed"));
@@ -502,7 +591,7 @@ internal void send_worker(void *p) {
         ScratchRelease(t);
         OS_SyncLock(x->sync);
         s->ready = b_true;
-        OS_SyncWakeAll(x->sync);
+        if (x->sender_wait == k + 1) OS_SyncWakeOne(x->sync, C_READY);
         OS_SyncUnlock(x->sync);
     }
 }
@@ -594,7 +683,9 @@ typedef struct {
     u32        busy;                 /* slots being stored right now */
     b32        done;
     u32        role;
-    OS_Sync   *sync;
+    OS_Sync   *sync;                 /* C_READY: storers wait for work; C_FREE: the reader waits for a slot or a drain */
+    u32        idle;                 /* storers waiting */
+    b32        reader_waiting;
     TransferStats st;
     u64        nwant, t0;
     char const *label;
@@ -632,7 +723,7 @@ internal void recv_worker(void *p) {
     if (!reader) {
         for (;;) {
             OS_SyncLock(x->sync);
-            while (!x->nready && !x->done) OS_SyncWait(x->sync);
+            while (!x->nready && !x->done) { x->idle++; OS_SyncWaitOn(x->sync, C_READY); x->idle--; }
             if (!x->nready) { OS_SyncUnlock(x->sync); return; }
             u32 k = x->ready_q[--x->nready];
             x->busy++;
@@ -641,7 +732,7 @@ internal void recv_worker(void *p) {
             OS_SyncLock(x->sync);
             x->busy--;
             x->free_q[x->nfree++] = k;
-            OS_SyncWakeAll(x->sync);
+            if (x->reader_waiting) OS_SyncWakeOne(x->sync, C_FREE);
             OS_SyncUnlock(x->sync);
         }
     }
@@ -649,14 +740,16 @@ internal void recv_worker(void *p) {
     for (;;) {
         if (x->packing && since_seal >= PACK_ROLL) {
             OS_SyncLock(x->sync);
-            while (x->nready || x->busy) OS_SyncWait(x->sync);
+            while (x->nready || x->busy) { x->reader_waiting = b_true; OS_SyncWaitOn(x->sync, C_FREE); }
+            x->reader_waiting = b_false;
             Pack_End(x->r);
             x->packing = Pack_Begin(x->r);
             OS_SyncUnlock(x->sync);
             since_seal = 0;
         }
         OS_SyncLock(x->sync);
-        while (!x->nfree) OS_SyncWait(x->sync);
+        while (!x->nfree) { x->reader_waiting = b_true; OS_SyncWaitOn(x->sync, C_FREE); }
+        x->reader_waiting = b_false;
         u32 k = x->free_q[--x->nfree];
         OS_SyncUnlock(x->sync);
         RecvSlot *s = &x->slots[k];
@@ -677,12 +770,15 @@ internal void recv_worker(void *p) {
         b32 last = h[0] == F_DONE;
         if (!last && h[0] != F_OBJ && h[0] != F_ZOBJ) OS_Die(Str8Lit("protocol error: expected an object"));
         OS_SyncLock(x->sync);
-        if (last) { x->free_q[x->nfree++] = k; x->done = b_true; }
-        else {
+        if (last) {
+            x->free_q[x->nfree++] = k;
+            x->done = b_true;
+            OS_SyncWakeAllOn(x->sync, C_READY);
+        } else {
             x->ready_q[x->nready++] = k;
             x->st.objects++; x->st.bytes += len - Min(len, 33u);
+            if (x->idle) OS_SyncWakeOne(x->sync, C_READY);
         }
-        OS_SyncWakeAll(x->sync);
         OS_SyncUnlock(x->sync);
         if (last) break;
         since_seal += len;
@@ -691,7 +787,12 @@ internal void recv_worker(void *p) {
     /* the reader helps store what's left */
     for (;;) {
         OS_SyncLock(x->sync);
-        if (!x->nready) { while (x->busy) OS_SyncWait(x->sync); OS_SyncUnlock(x->sync); return; }
+        if (!x->nready) {
+            while (x->busy) { x->reader_waiting = b_true; OS_SyncWaitOn(x->sync, C_FREE); }
+            x->reader_waiting = b_false;
+            OS_SyncUnlock(x->sync);
+            return;
+        }
         u32 k = x->ready_q[--x->nready];
         x->busy++;
         OS_SyncUnlock(x->sync);
@@ -699,7 +800,6 @@ internal void recv_worker(void *p) {
         OS_SyncLock(x->sync);
         x->busy--;
         x->free_q[x->nfree++] = k;
-        OS_SyncWakeAll(x->sync);
         OS_SyncUnlock(x->sync);
     }
 }

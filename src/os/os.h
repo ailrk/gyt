@@ -118,6 +118,11 @@ void    OS_SyncLock(OS_Sync *s);
 void    OS_SyncUnlock(OS_Sync *s);
 void    OS_SyncWait(OS_Sync *s);       /* with the lock held: release, sleep until woken, relock */
 void    OS_SyncWakeAll(OS_Sync *s);
+/* several conditions on one lock, so a hand-off wakes only who waits for it */
+#define OS_SYNC_CONDS 2
+void    OS_SyncWaitOn(OS_Sync *s, u32 cond);
+void    OS_SyncWakeOne(OS_Sync *s, u32 cond);
+void    OS_SyncWakeAllOn(OS_Sync *s, u32 cond);
 
 /* CPU features for picking hardware backends (detection is OS-specific on ARM) */
 typedef enum {

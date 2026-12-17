@@ -269,6 +269,7 @@ String8  Store_EncodeRecord(Arena *arena, Repo *r, ObjKind kind, String8 payload
 b32      Store_DecodeRecord(Arena *arena, String8 rec, ObjKind *kind, String8 *payload);
 b32      Store_RecordIsCompressed(String8 rec);
 String8  Store_GetRecord(Arena *arena, Repo *r, Hash id, ObjKind *kind);   /* checked, as stored */
+String8  Store_GetRecordUnchecked(Arena *arena, Repo *r, Hash id, ObjKind *kind);   /* as stored; the receiver checks */
 Hash     Store_PutRecord(Repo *r, String8 rec);              /* checked, stored as is; zero id if malformed */
 void     Store_Durable(Repo *r);       /* loose objects written so far reach the disk; before refs/index point at them */
 void     Repo_SyncBatchBegin(Repo *r);   /* rebase etc.: one flush at the end, not per step (main ends it) */

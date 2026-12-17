@@ -181,13 +181,15 @@ internal b32 have_packed(Repo *r, Hash id) {
     return b_true;
 }
 
-/* a record whose id is known (and checked by the caller): loose, or into
- * the open pack. True if it was new. */
-internal b32 put_record(Repo *r, Hash id, ObjKind kind, String8 rec) {
+/* a record whose id is known (and checked by the caller): into the open
+ * pack, or loose. True if it was new. The loose file is looked for once
+ * (not_loose: the caller already did); it used to be stat'ed twice. */
+internal b32 put_record(Repo *r, Hash id, ObjKind kind, String8 rec, b32 not_loose) {
     ArenaTemp scratch = ScratchGet(0, 0);
-    String8 path = Store_ObjPath(scratch.arena, r, id);
     b32 fresh = b_false;
-    OS_Stat st = OS_StatPath(path);
+    String8 path = Store_ObjPath(scratch.arena, r, id);
+    OS_Stat st = {0};
+    if (!not_loose) st = OS_StatPath(path);       /* once: Store_Put may have looked already */
     if (st.kind == OS_Kind_File) {
         freshen_loose(path, st.mtime_ns);          /* already loose */
     } else if (r->packs.w) {
@@ -213,10 +215,12 @@ Hash Store_Put(Repo *r, ObjKind kind, String8 payload) {
     if (r->dry_store) return id;
     if (have_packed(r, id)) return id;
     ArenaTemp scratch = ScratchGet(0, 0);
-    String8 path = Store_ObjPath(scratch.arena, r, id);
-    OS_Stat st = OS_StatPath(path);
-    if (st.kind == OS_Kind_File) freshen_loose(path, st.mtime_ns);
-    else put_record(r, id, kind, Store_EncodeRecord(scratch.arena, r, kind, payload));
+    {                                             /* before compressing: maybe it's stored already */
+        String8 path = Store_ObjPath(scratch.arena, r, id);
+        OS_Stat st = OS_StatPath(path);
+        if (st.kind == OS_Kind_File) { freshen_loose(path, st.mtime_ns); ScratchRelease(scratch); return id; }
+    }
+    put_record(r, id, kind, Store_EncodeRecord(scratch.arena, r, kind, payload), b_true);
     ScratchRelease(scratch);
     return id;
 }
@@ -230,7 +234,7 @@ Hash Store_PutRecord(Repo *r, String8 rec) {
     String8 payload;
     if (!Store_DecodeRecord(scratch.arena, rec, &kind, &payload)) { ScratchRelease(scratch); return zero; }
     Hash id = obj_id(kind, payload);
-    if (!r->dry_store && !have_packed(r, id)) put_record(r, id, kind, rec);
+    if (!r->dry_store && !have_packed(r, id)) put_record(r, id, kind, rec, b_false);
     ScratchRelease(scratch);
     return id;
 }
@@ -336,6 +340,17 @@ String8 Store_GetRecord(Arena *arena, Repo *r, Hash id, ObjKind *out_kind) {
     if (!HashMatch(obj_id(kind, payload), id)) OS_DieF("object %.*s is corrupt (hash mismatch)", Str8Expand(HashToHex(scratch.arena, id)));
     ScratchRelease(scratch);
     if (out_kind) *out_kind = kind;
+    return rec;
+}
+
+/* as stored, without decoding or hashing it: for sending, where the
+ * receiver decodes and hashes every object anyway (checking here too made
+ * each object cost a decompression and a hash on both ends) */
+String8 Store_GetRecordUnchecked(Arena *arena, Repo *r, Hash id, ObjKind *out_kind) {
+    String8 rec = read_record(arena, r, id);
+    b32 ok = rec.size >= OBJ_HEADER && (MemMatch(rec.str, OBJ_MAGIC, 3) || MemMatch(rec.str, LZ_MAGIC, 3));
+    if (!ok) OS_DieF("missing or malformed object %.*s", Str8Expand(HashToHex(arena, id)));
+    if (out_kind) *out_kind = (ObjKind)rec.str[3];
     return rec;
 }
 

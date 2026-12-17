@@ -580,10 +580,15 @@ internal void *os_thread_main(void *p) {
     return 0;
 }
 
+/* fn runs on count threads, this one included. The thread handles are not
+ * kept on a scratch arena: fn may allocate on the caller's scratch (shared
+ * results under a lock), and releasing a temp scope here afterwards would
+ * free those allocations from under the caller. */
 void OS_ParallelRun(u32 count, OS_ThreadFn *fn, void *ctx) {
     if (count <= 1) { fn(ctx); return; }
-    ArenaTemp scratch = ScratchGet(0, 0);
-    pthread_t *threads = PushArray(scratch.arena, pthread_t, count);
+    pthread_t local[64];
+    pthread_t *threads = count <= 64 ? local : (pthread_t*)malloc(sizeof(pthread_t) * count);
+    if (!threads) OS_Die(Str8Lit("out of memory"));
     os_thread_start st = { fn, ctx };
     u32 started = 0;
     for (u32 i = 1; i < count; i++) {
@@ -591,23 +596,30 @@ void OS_ParallelRun(u32 count, OS_ThreadFn *fn, void *ctx) {
     }
     fn(ctx);
     for (u32 i = 0; i < started; i++) pthread_join(threads[i], 0);
-    ScratchRelease(scratch);
+    if (threads != local) free(threads);
 }
 
-struct OS_Sync { pthread_mutex_t m; pthread_cond_t c; };
+struct OS_Sync { pthread_mutex_t m; pthread_cond_t c[OS_SYNC_CONDS]; };
 
 OS_Sync *OS_SyncAlloc(void) {
     OS_Sync *s = (OS_Sync*)malloc(sizeof(OS_Sync));
     if (!s) OS_Die(Str8Lit("out of memory"));
     pthread_mutex_init(&s->m, 0);
-    pthread_cond_init(&s->c, 0);
+    for (u32 i = 0; i < OS_SYNC_CONDS; i++) pthread_cond_init(&s->c[i], 0);
     return s;
 }
-void OS_SyncFree(OS_Sync *s)    { pthread_cond_destroy(&s->c); pthread_mutex_destroy(&s->m); free(s); }
+void OS_SyncFree(OS_Sync *s) {
+    for (u32 i = 0; i < OS_SYNC_CONDS; i++) pthread_cond_destroy(&s->c[i]);
+    pthread_mutex_destroy(&s->m);
+    free(s);
+}
 void OS_SyncLock(OS_Sync *s)    { pthread_mutex_lock(&s->m); }
 void OS_SyncUnlock(OS_Sync *s)  { pthread_mutex_unlock(&s->m); }
-void OS_SyncWait(OS_Sync *s)    { pthread_cond_wait(&s->c, &s->m); }
-void OS_SyncWakeAll(OS_Sync *s) { pthread_cond_broadcast(&s->c); }
+void OS_SyncWait(OS_Sync *s)    { pthread_cond_wait(&s->c[0], &s->m); }
+void OS_SyncWakeAll(OS_Sync *s) { pthread_cond_broadcast(&s->c[0]); }
+void OS_SyncWaitOn(OS_Sync *s, u32 cond)    { pthread_cond_wait(&s->c[cond], &s->m); }
+void OS_SyncWakeOne(OS_Sync *s, u32 cond)   { pthread_cond_signal(&s->c[cond]); }
+void OS_SyncWakeAllOn(OS_Sync *s, u32 cond) { pthread_cond_broadcast(&s->c[cond]); }
 
 u32 OS_CoreCount(void) {
     cpu_set_t set;
