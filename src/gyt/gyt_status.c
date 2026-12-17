@@ -14,16 +14,25 @@ Status Status_Compute(Arena *arena, WorkState *ws, Pathspec *ps, b32 all_untrack
     if (ws->r) Changes_Similar(arena, ws->r, &st.staged, b_false, b_false);
     st.unstaged = Changes_Compute(arena, ws->index, FileList_Tracked(arena, ws->work), b_false, ps);
     st.untracked = PushArrayNoZero(arena, String8, ws->work.count + 1);
+    /* a conflicted path missing from the index (deleted by us, their version
+     * in the tree) counts as tracked: it is listed as unmerged, and the
+     * directory holding it isn't an untracked one */
+    MergeState ms = ws->r ? Merge_Load(arena, ws->r) : (MergeState){0};
     for (u64 i = 0; i < ws->work.count; i++) {
         FileRef *f = &ws->work.v[i];
         if (f->tracked || f->ignored) continue;
+        b32 conflicted = b_false;
+        for (u64 k = 0; k < ms.count && !conflicted; k++) conflicted = Str8Match(ms.v[k].path, f->path);
+        if (conflicted) continue;
         String8 shown = f->path;
         if (!all_untracked) {
             /* the topmost directory with nothing tracked in it stands for its files */
             for (usize k = 0; k < f->path.size; k++) {
                 if (f->path.str[k] != '/') continue;
                 String8 dir = Str8Prefix(f->path, k + 1);
-                if (!FileList_HasPrefix(ws->index, dir)) { shown = dir; break; }
+                b32 holds = FileList_HasPrefix(ws->index, dir);
+                for (u64 c = 0; c < ms.count && !holds; c++) holds = Str8HasPrefix(ms.v[c].path, dir);
+                if (!holds) { shown = dir; break; }
             }
         }
         if (st.untracked_count && Str8Match(st.untracked[st.untracked_count - 1], shown)) continue;

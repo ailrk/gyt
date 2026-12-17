@@ -207,6 +207,7 @@ internal b32 has_glob(String8 s) {
     for (usize i = 0; i < s.size; i++) if (s.str[i] == '*' || s.str[i] == '?' || s.str[i] == '[' || s.str[i] == '\\') return b_true;
     return b_false;
 }
+b32 Glob_Has(String8 s) { return has_glob(s); }
 
 /* ------------------------------------------------------------------ */
 /* pathspecs */

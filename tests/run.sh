@@ -669,6 +669,17 @@ touch -d '30 days ago' .gyt/objects/pack/*.pack && gyt hash-object -w o >/dev/nu
 gyt gc -q --prune=1.hour.ago && gyt cat-file -p "$id" | grep -q orphan || fail "gc keeps an object in a freshened pack"
 ok "gc"
 
+# --- rm with a pattern; status during a modify/delete conflict
+cd "$T" && mkdir rmg && cd rmg && gyt init -q && mkdir d && echo 1 > d/f && echo s > x.sh && gyt add -A && gyt commit -qm base
+gyt rm -q --cached '*.sh' && [ "$(gyt status --short | tr "\n" " ")" = "D  x.sh ?? x.sh " ] || fail "rm --cached with a glob, no -r"
+expect_fail rm -q --cached d                     # a directory still needs -r
+gyt commit -qm rmx && rm x.sh
+gyt switch -q -c md && echo mod >> d/f && gyt commit -qam mod && gyt switch -q master && gyt rm -q d/f && gyt commit -qm del
+expect_fail merge md
+[ "$(gyt status --short)" = "DU d/f" ] || fail "a conflicted file's directory isn't untracked"
+gyt merge --abort
+ok "rm patterns, status in conflicts"
+
 # --- several gyt processes at once: index.lock and ref compare-and-swap
 cd "$T" && mkdir lk && cd lk && gyt init -q && echo a > a && gyt add a && gyt commit -qm base
 : > .gyt/index.lock

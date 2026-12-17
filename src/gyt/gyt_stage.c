@@ -142,6 +142,7 @@ i32 Cmd_Rm(Arena *arena, String8 *args, u32 count) {
     Pathspec_RequireUsed(&ps, b_true);
     if (!recursive) {
         for (u32 i = 0; i < ps.count; i++) {
+            if (Glob_Has(ps.v[i])) continue;      /* a pattern matches whole paths, never as a directory */
             b32 conflict = b_false;
             for (u64 k = 0; k < nlc && !conflict; k++) conflict = Str8Match(loose_conf[k], ps.v[i]);
             if (!conflict && !FileList_Find(ws.index, ps.v[i])) OS_DieF("not removing '%.*s' recursively without -r", Str8Expand(Repo_ShowPath(arena, r, ps.v[i])));
@@ -522,6 +523,7 @@ i32 Cmd_Reset(Arena *arena, String8 *args, u32 count) {
         FileList old = r->index;
         r->index.v = PushArrayNoZero(arena, FileRef, tf.count + 1);
         r->index.count = 0;
+        r->index_cap = tf.count + 1;              /* Index_Put grows from here */
         Index_ForgetTrees(r);
         for (u64 i = 0; i < tf.count; i++) {
             FileRef e = tf.v[i];

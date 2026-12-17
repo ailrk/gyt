@@ -420,6 +420,7 @@ String8  Path_Quote(Arena *arena, String8 path);              /* git's C-style q
 String8  Path_QuoteEx(Arena *arena, String8 path, b32 quote_space);
 String8  Path_Show(Arena *arena, Repo *r, String8 path);      /* cwd-relative and quoted, for messages */
 b32      Glob_Match(String8 pattern, String8 text, b32 pathname); /* wildmatch: *, ?, [..], ** */
+b32      Glob_Has(String8 s);                                  /* has glob characters (a pathspec that matches by pattern) */
 
 Pathspec Pathspec_Make(Arena *arena, Repo *r, String8 *args, u32 n);
 b32      Pathspec_Match(Pathspec *ps, String8 path);          /* marks the matching spec used */
