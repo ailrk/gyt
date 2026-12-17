@@ -70,13 +70,13 @@ global u32 g_exit_lock;
 
 internal void cleanup_run(void) {
     for (u32 i = 0; i < CLEANUP_MAX; i++) if (g_cleanup_used[i]) { unlink(g_cleanup[i]); g_cleanup_used[i] = 0; }
-    while (__atomic_exchange_n(&g_exit_lock, 1, __ATOMIC_ACQUIRE)) {}   /* one thread runs them, once */
+    SpinLock(&g_exit_lock);                       /* one thread runs them, once */
     for (u32 i = 0; i < ArrayCount(g_exit_calls); i++) {
         ExitCall c = g_exit_calls[i];
         g_exit_calls[i].fn = 0;
         if (c.fn) c.fn(c.ctx);
     }
-    __atomic_store_n(&g_exit_lock, 0, __ATOMIC_RELEASE);
+    SpinUnlock(&g_exit_lock);
 }
 
 void OS_OnExit(OS_ExitFn *fn, void *ctx) {

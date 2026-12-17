@@ -129,7 +129,7 @@ internal void write_loose(String8 path, String8 rec) {
 
 internal void durable_note(Repo *r, Hash id) {
     if (!OS_FsyncOn()) return;
-    while (__atomic_exchange_n(&r->dur_lock, 1, __ATOMIC_ACQUIRE)) {}
+    SpinLock(&r->dur_lock);
     if (r->dur_count == r->dur_cap) {
         if (!r->dur_arena) r->dur_arena = ArenaAlloc(GB(1));
         u64 cap = r->dur_cap ? r->dur_cap * 2 : 256;
@@ -139,7 +139,7 @@ internal void durable_note(Repo *r, Hash id) {
         r->dur_cap = cap;
     }
     r->dur_ids[r->dur_count++] = id;
-    __atomic_store_n(&r->dur_lock, 0, __ATOMIC_RELEASE);
+    SpinUnlock(&r->dur_lock);
 }
 
 void Store_Durable(Repo *r) {
@@ -510,8 +510,6 @@ internal b32 tree_boundary(Hash id) {
     return k % TREE_TARGET == 0;
 }
 
-internal void put_le(u8 *p, u64 v, u32 n) { for (u32 i = 0; i < n; i++) p[i] = (u8)(v >> (8*i)); }
-internal u64  get_le(u8 const *p, u32 n) { u64 v = 0; for (u32 i = 0; i < n; i++) v |= (u64)p[i] << (8*i); return v; }
 
 Hash Repo_PutManifest(Repo *r, Manifest *m) {
     ArenaTemp scratch = ScratchGet(&r->arena, 1);
@@ -538,8 +536,8 @@ Hash Repo_PutManifest(Repo *r, Manifest *m) {
                 NodeRef ref = {0};
                 for (u64 k = start; k <= i; k++) {
                     MemCopy(p, cur[k].id.b, 32);
-                    if (level == 1) put_le(p + 32, cur[k].bytes, 4);
-                    else { put_le(p + 32, cur[k].bytes, 8); put_le(p + 40, cur[k].chunks, 8); }
+                    if (level == 1) PutLE(p + 32, cur[k].bytes, 4);
+                    else { PutLE(p + 32, cur[k].bytes, 8); PutLE(p + 40, cur[k].chunks, 8); }
                     p += esize;
                     ref.bytes  += cur[k].bytes;
                     ref.chunks += cur[k].chunks;
@@ -570,8 +568,8 @@ Node Node_Decode(Arena *arena, String8 payload) {
     for (u8 *p = payload.str + 1; p < payload.str + payload.size; p += esize) {
         NodeRef *e = &n.v[n.count++];
         MemCopy(e->id.b, p, 32);
-        if (n.level == 1) { e->bytes = get_le(p + 32, 4); e->chunks = 1; }
-        else { e->bytes = get_le(p + 32, 8); e->chunks = get_le(p + 40, 8); }
+        if (n.level == 1) { e->bytes = GetLE(p + 32, 4); e->chunks = 1; }
+        else { e->bytes = GetLE(p + 32, 8); e->chunks = GetLE(p + 40, 8); }
     }
     return n;
 }

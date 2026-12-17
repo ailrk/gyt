@@ -270,13 +270,13 @@ b32      Store_DecodeRecord(Arena *arena, String8 rec, ObjKind *kind, String8 *p
 b32      Store_RecordIsCompressed(String8 rec);
 String8  Store_GetRecord(Arena *arena, Repo *r, Hash id, ObjKind *kind);   /* checked, as stored */
 Hash     Store_PutRecord(Repo *r, String8 rec);              /* checked, stored as is; zero id if malformed */
-void     Store_Durable(Repo *r);
+void     Store_Durable(Repo *r);       /* loose objects written so far reach the disk; before refs/index point at them */
 void     Repo_SyncBatchBegin(Repo *r);   /* rebase etc.: one flush at the end, not per step (main ends it) */
 /* partial clones: fetch whichever of these are missing, in one request
  * (before checking out or reading many objects); single misses are
  * fetched on demand by the readers too */
 void     Store_Prefetch(Repo *r, Hash *ids, u64 n);
-void     Promisor_Fetch(Repo *r, Hash *ids, u64 n);         /* gyt_remote.c */   /* loose objects written so far reach the disk; before refs/index point at them */
+void     Promisor_Fetch(Repo *r, Hash *ids, u64 n);         /* gyt_remote.c */
 u64      Store_FindPrefix(Arena *arena, Repo *r, String8 hex, Hash **out);  /* loose and packed ids starting with hex */
 
 /* packs (gyt_pack.c). An operation that writes many objects brackets its

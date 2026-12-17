@@ -63,15 +63,6 @@ struct PackWriter {
 /* ------------------------------------------------------------------ */
 /* small helpers */
 
-internal void spin_lock(u32 *l) {
-    while (__atomic_exchange_n(l, 1, __ATOMIC_ACQUIRE)) {
-        while (__atomic_load_n(l, __ATOMIC_RELAXED)) {}
-    }
-}
-internal void spin_unlock(u32 *l) { __atomic_store_n(l, 0, __ATOMIC_RELEASE); }
-
-internal void put_le(u8 *p, u64 v, u32 n) { for (u32 i = 0; i < n; i++) p[i] = (u8)(v >> (8*i)); }
-internal u64  get_le(u8 const *p, u32 n) { u64 v = 0; for (u32 i = 0; i < n; i++) v |= (u64)p[i] << (8*i); return v; }
 
 internal u64 hash_slot(Hash id) { u64 k; MemCopy(&k, id.b, 8); return k; }
 
@@ -105,9 +96,9 @@ internal b32 pack_open(Arena *arena, String8 dir, String8 name, PackFile *out) {
     p.idx  = OS_FileMap(Str8F(t.arena, "%.*s/%.*s.idx", Str8Expand(dir), Str8Expand(name)));
     b32 ok = p.idx.ok && p.idx.data.size >= IDX_HEADER && MemMatch(p.idx.data.str, IDX_MAGIC, 8);
     if (ok) {
-        p.count = get_le(p.idx.data.str + 8, 8);
+        p.count = GetLE(p.idx.data.str + 8, 8);
         ok = p.idx.data.size == IDX_HEADER + p.count * IDX_ENTRY &&
-             get_le(p.idx.data.str + 16 + 255 * 4, 4) == p.count;
+             GetLE(p.idx.data.str + 16 + 255 * 4, 4) == p.count;
     }
     if (ok) {
         p.pack = OS_FileMap(Str8F(t.arena, "%.*s/%.*s.pack", Str8Expand(dir), Str8Expand(name)));
@@ -159,15 +150,15 @@ internal void packs_scan_locked(Repo *r) {
 
 internal void packs_ensure(Repo *r) {
     if (__atomic_load_n(&r->packs.loaded, __ATOMIC_ACQUIRE)) return;
-    spin_lock(&r->packs.lock);
+    SpinLock(&r->packs.lock);
     if (!r->packs.loaded) packs_scan_locked(r);
-    spin_unlock(&r->packs.lock);
+    SpinUnlock(&r->packs.lock);
 }
 
 void Pack_Reload(Repo *r) {
-    spin_lock(&r->packs.lock);
+    SpinLock(&r->packs.lock);
     packs_scan_locked(r);
-    spin_unlock(&r->packs.lock);
+    SpinUnlock(&r->packs.lock);
 }
 
 /* index of id in p, or -1 */
@@ -175,7 +166,7 @@ internal i64 pack_find(PackFile *p, Hash id) {
     u8 const *fan = p->idx.data.str + 16;
     u8 const *ent = p->idx.data.str + IDX_HEADER;
     u32 b = id.b[0];
-    u64 lo = b ? get_le(fan + (b - 1) * 4, 4) : 0, hi = get_le(fan + b * 4, 4);
+    u64 lo = b ? GetLE(fan + (b - 1) * 4, 4) : 0, hi = GetLE(fan + b * 4, 4);
     if (hi > p->count || lo > hi) return -1;
     while (lo < hi) {
         u64 mid = lo + (hi - lo) / 2;
@@ -195,8 +186,8 @@ internal PackFile *sealed_find(Repo *r, Hash id, u64 *offset, u64 *len) {
         i64 k = pack_find(&list[i], id);
         if (k < 0) continue;
         u8 const *e = list[i].idx.data.str + IDX_HEADER + (u64)k * IDX_ENTRY;
-        *offset = get_le(e + 32, 8);
-        *len    = get_le(e + 40, 8);
+        *offset = GetLE(e + 32, 8);
+        *len    = GetLE(e + 40, 8);
         return &list[i];
     }
     return 0;
@@ -285,13 +276,13 @@ b32 Pack_Begin(Repo *r) {
 i32 Pack_Put(Repo *r, Hash id, String8 rec) {
     PackWriter *w = r->packs.w;
     if (!w) return -1;
-    spin_lock(&r->packs.lock);
-    if (wtable_find(w, id)) { spin_unlock(&r->packs.lock); return 0; }
+    SpinLock(&r->packs.lock);
+    if (wtable_find(w, id)) { SpinUnlock(&r->packs.lock); return 0; }
     WEntry *e = wtable_add(w, id);
     e->offset = w->end;
     e->len    = rec.size;
     w->end   += rec.size;
-    spin_unlock(&r->packs.lock);
+    SpinUnlock(&r->packs.lock);
     if (!OS_FileWriteAt(w->fd, rec, e->offset)) OS_DieF("cannot write %.*s", Str8Expand(w->tmp_path));
     __atomic_store_n(&e->ready, 1, __ATOMIC_RELEASE);
     return 1;
@@ -318,18 +309,18 @@ String8 Pack_End(Repo *r) {
         for (u64 i = 0; i < n; i++) {
             u8 *e = ent + i * IDX_ENTRY;
             MemCopy(e, w->entries[i].id.b, 32);
-            put_le(e + 32, w->entries[i].offset, 8);
-            put_le(e + 40, w->entries[i].len, 8);
+            PutLE(e + 32, w->entries[i].offset, 8);
+            PutLE(e + 40, w->entries[i].len, 8);
         }
         qsort(ent, n, IDX_ENTRY, idx_entry_cmp);
         MemCopy(idx, IDX_MAGIC, 8);
-        put_le(idx + 8, n, 8);
+        PutLE(idx + 8, n, 8);
         u64 at = 0;
         HashCtx ctx;
         HashBegin(&ctx);
         for (u32 b = 0; b < 256; b++) {
             while (at < n && ent[at * IDX_ENTRY] == b) { HashUpdate(&ctx, Str8(ent + at * IDX_ENTRY, 32)); at++; }
-            put_le(idx + 16 + b * 4, at, 4);
+            PutLE(idx + 16 + b * 4, at, 4);
         }
         String8 hex  = HashToHex(t.arena, HashEnd(&ctx));
         sealed       = Str8F(r->arena, "pack-%.*s", Str8Expand(hex));
@@ -374,9 +365,9 @@ b32 Pack_Has(Repo *r, Hash id) {
     if (sealed_find(r, id, &off, &len)) return b_true;
     PackWriter *w = r->packs.w;
     if (!w) return b_false;
-    spin_lock(&r->packs.lock);
+    SpinLock(&r->packs.lock);
     b32 has = wtable_find(w, id) != 0;
-    spin_unlock(&r->packs.lock);
+    SpinUnlock(&r->packs.lock);
     return has;
 }
 
@@ -396,14 +387,14 @@ b32 Pack_ReadRaw(Arena *arena, Repo *r, Hash id, String8 *out, u64 max) {
     /* an object written earlier in this same operation */
     PackWriter *w = r->packs.w;
     if (!w) return b_false;
-    spin_lock(&r->packs.lock);
+    SpinLock(&r->packs.lock);
     WEntry *e = wtable_find(w, id);
     if (e) {
         off = e->offset; len = e->len;
         if (w->read_fd < 0) w->read_fd = OS_FileOpenRead(w->tmp_path);
     }
     i32 fd = w->read_fd;
-    spin_unlock(&r->packs.lock);
+    SpinUnlock(&r->packs.lock);
     if (!e) return b_false;
     while (!__atomic_load_n(&e->ready, __ATOMIC_ACQUIRE)) {}   /* another thread is still writing it */
     len = Min(len, max);
@@ -427,7 +418,7 @@ u64 Pack_FindPrefix(Arena *arena, Repo *r, String8 hex, Hash **out) {
     for (u32 i = 0; i < count; i++) {
         PackFile *p = &list[i];
         u8 const *fan = p->idx.data.str + 16;
-        u64 lo = b ? get_le(fan + (b - 1) * 4, 4) : 0, hi = get_le(fan + b * 4, 4);
+        u64 lo = b ? GetLE(fan + (b - 1) * 4, 4) : 0, hi = GetLE(fan + b * 4, 4);
         for (u64 k = lo; k < hi && k < p->count; k++) {
             Hash h;
             MemCopy(h.b, p->idx.data.str + IDX_HEADER + k * IDX_ENTRY, 32);
@@ -506,11 +497,11 @@ void Pack_Delete(Repo *r, String8 name) {
     OS_FileDelete(Str8F(t.arena, "%.*s/%.*s.idx", Str8Expand(dir), Str8Expand(name)));
     OS_FileDelete(Str8F(t.arena, "%.*s/%.*s.pack", Str8Expand(dir), Str8Expand(name)));
     ScratchRelease(t);
-    spin_lock(&r->packs.lock);
+    SpinLock(&r->packs.lock);
     PackFile *p = 0;
     for (u32 i = 0; i < r->packs.count && !p; i++) if (Str8Match(r->packs.list[i].name, name)) p = &r->packs.list[i];
     if (p) p->deleted = b_true;
-    spin_unlock(&r->packs.lock);
+    SpinUnlock(&r->packs.lock);
 }
 
 /* leftovers of writers that died: tmp packs and half-written indexes */
@@ -538,7 +529,7 @@ b32 Pack_Entry(Repo *r, String8 name, u64 k, Hash *id, String8 *rec) {
     if (!p || k >= p->count) return b_false;
     u8 const *e = p->idx.data.str + IDX_HEADER + k * IDX_ENTRY;
     MemCopy(id->b, e, 32);
-    u64 off = get_le(e + 32, 8), len = get_le(e + 40, 8);
+    u64 off = GetLE(e + 32, 8), len = GetLE(e + 40, 8);
     if (off < 8 || off > p->pack.data.size || len > p->pack.data.size - off) return b_false;
     *rec = Str8(p->pack.data.str + off, len);
     return b_true;
@@ -553,7 +544,7 @@ String8List Pack_Verify(Arena *arena, Repo *r, String8 name) {
     u8 const *fan = p->idx.data.str + 16, *ent = p->idx.data.str + IDX_HEADER;
     u64 prev_fan = 0;
     for (u32 b = 0; b < 256; b++) {
-        u64 f = get_le(fan + b * 4, 4);
+        u64 f = GetLE(fan + b * 4, 4);
         if (f < prev_fan || f > p->count) { Str8ListPushF(arena, &errs, "%.*s: index fanout is inconsistent", Str8Expand(name)); break; }
         prev_fan = f;
     }
@@ -561,10 +552,10 @@ String8List Pack_Verify(Arena *arena, Repo *r, String8 name) {
     for (u64 k = 0; k < p->count; k++) {
         u8 const *e = ent + k * IDX_ENTRY;
         if (k && MemCmp(e - IDX_ENTRY, e, 32) >= 0) bad_order++;
-        u64 off = get_le(e + 32, 8), len = get_le(e + 40, 8);
+        u64 off = GetLE(e + 32, 8), len = GetLE(e + 40, 8);
         if (off < 8 || off > p->pack.data.size || len > p->pack.data.size - off || len < 4) bad_range++;
         u32 b = e[0];
-        u64 lo = b ? get_le(fan + (b - 1) * 4, 4) : 0, hi = get_le(fan + b * 4, 4);
+        u64 lo = b ? GetLE(fan + (b - 1) * 4, 4) : 0, hi = GetLE(fan + b * 4, 4);
         if (k < lo || k >= hi) bad_bucket++;
     }
     if (bad_order)  Str8ListPushF(arena, &errs, "%.*s: index not sorted (%llu entries)", Str8Expand(name), (unsigned long long)bad_order);

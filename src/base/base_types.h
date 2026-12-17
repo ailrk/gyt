@@ -56,4 +56,18 @@ typedef i32      b32;
 #define SLLQueuePush(f,l,n) ((f)==0 ? ((f)=(l)=(n), (n)->next=0) \
                                     : ((l)->next=(n), (l)=(n), (n)->next=0))
 
+
+/* little-endian integers of n bytes (the on-disk formats) */
+static inline void PutLE(u8 *p, u64 v, u32 n) { for (u32 i = 0; i < n; i++) p[i] = (u8)(v >> (8*i)); }
+static inline u64  GetLE(u8 const *p, u32 n) { u64 v = 0; for (u32 i = 0; i < n; i++) v |= (u64)p[i] << (8*i); return v; }
+
+/* a spinlock for a few instructions' worth of work: never hold one across
+ * a syscall that can block (use OS_Sync) */
+static inline void SpinLock(u32 *l) {
+    while (__atomic_exchange_n(l, 1, __ATOMIC_ACQUIRE)) {
+        while (__atomic_load_n(l, __ATOMIC_RELAXED)) {}
+    }
+}
+static inline void SpinUnlock(u32 *l) { __atomic_store_n(l, 0, __ATOMIC_RELEASE); }
+
 #endif /* BASE_TYPES_H */
