@@ -258,10 +258,20 @@ void Pathspec_RequireUsed(Pathspec *ps, b32 fatal) {
 /* ------------------------------------------------------------------ */
 /* rule files: ignore and attributes, cached per directory */
 
-enum { RULE_NEG = 1, RULE_DIRONLY = 2, RULE_ANCHORED = 4 };
+enum { RULE_NEG = 1, RULE_DIRONLY = 2, RULE_ANCHORED = 4,
+       RULE_LITERAL = 8,      /* no glob characters: compare */
+       RULE_ENDSWITH = 16 };  /* "*" then no glob characters, unanchored: compare the end */
+
 
 typedef struct { String8 pat; u32 flags; String8 attrs; } Rule;
 typedef struct { Rule *v; u32 count; String8 base; } RuleFile;
+
+/* most patterns are a plain name or "*.ext": those skip wildmatch (as git
+ * does), which with a thousand rules was most of a status */
+internal void rule_classify(Rule *r) {
+    if (!has_glob(r->pat)) r->flags |= RULE_LITERAL;
+    else if (!(r->flags & RULE_ANCHORED) && r->pat.size > 1 && r->pat.str[0] == '*' && !has_glob(Str8Skip(r->pat, 1))) r->flags |= RULE_ENDSWITH;
+}
 
 typedef struct DirRules DirRules;
 struct DirRules {
@@ -297,6 +307,7 @@ internal RuleFile parse_ignore(Arena *arena, String8 text, String8 base) {
         if (Str8FindByte(line, '/') != STR8_NOT_FOUND) r.flags |= RULE_ANCHORED;
         if (line.str[0] == '/') line = Str8Skip(line, 1);
         r.pat = Str8Copy(arena, line);
+        rule_classify(&r);
         rf.v[rf.count++] = r;
     }
     return rf;
@@ -330,6 +341,7 @@ internal RuleFile parse_attrs(Arena *arena, String8 text, String8 base) {
         if (pat.size && pat.str[0] == '/') pat = Str8Skip(pat, 1);
         r.pat   = Str8Copy(arena, pat);
         r.attrs = Str8Copy(arena, Str8Trim(line));
+        rule_classify(&r);
         rf.v[rf.count++] = r;
     }
     return rf;
@@ -390,10 +402,17 @@ internal b32 rule_matches(Rule *ru, String8 base, String8 path, b32 is_dir) {
         if (!Str8HasPrefix(path, base) || path.size <= base.size || path.str[base.size] != '/') return b_false;
         rel = Str8Skip(path, base.size + 1);
     }
-    if (ru->flags & RULE_ANCHORED) return Glob_Match(ru->pat, rel, b_true);
-    usize slash = Str8FindByteRev(rel, '/');
-    String8 name = slash == STR8_NOT_FOUND ? rel : Str8Skip(rel, slash + 1);
-    return Glob_Match(ru->pat, name, b_true);
+    String8 target = rel;
+    if (!(ru->flags & RULE_ANCHORED)) {
+        usize slash = Str8FindByteRev(rel, '/');
+        if (slash != STR8_NOT_FOUND) target = Str8Skip(rel, slash + 1);
+    }
+    if (ru->flags & RULE_LITERAL) return Str8Match(ru->pat, target);
+    if (ru->flags & RULE_ENDSWITH) {          /* unanchored: target is a name, '*' matches any prefix of it */
+        String8 tail = Str8Skip(ru->pat, 1);
+        return target.size >= tail.size && MemMatch(target.str + target.size - tail.size, tail.str, tail.size);
+    }
+    return Glob_Match(ru->pat, target, b_true);
 }
 
 /* -1 no rule matched, 0 re-included, 1 ignored; last matching rule wins */

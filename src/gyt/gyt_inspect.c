@@ -615,8 +615,12 @@ i32 Cmd_LsTree(Arena *arena, String8 *args, u32 count) {
             Str8ListPush(arena, &lines, line);
         }
     }
-    /* trees store entries in path order, so this depth-first walk is sorted */
-    for (String8Node *nd = lines.first; nd; nd = nd->next) OS_PrintF("%.*s\n", Str8Expand(nd->string));
+    /* trees store entries in path order, so this depth-first walk is sorted;
+     * buffered: a write per line was most of the time on big trees */
+    Out o = Out_Make(arena, r);
+    o.color = b_false;
+    for (String8Node *nd = lines.first; nd; nd = nd->next) OutF(&o, "%.*s\n", Str8Expand(nd->string));
+    Out_Flush(&o);
     return 0;
 }
 
